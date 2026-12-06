@@ -863,12 +863,13 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     if (!size || size.getInt() != 1)
       return reject("G0_MAPPING_CONFLICT");
   }
+  auto &block = function.getBody().front();
   std::string normalizationReason;
-  if (failed(normalizeBatchMemory(module, diagnosticOp, normalizationReason)))
+  if (failed(normalizeBatchMemory(module, request.cv ? nullptr : &block,
+                                  diagnosticOp, normalizationReason)))
     return reject(normalizationReason);
   normalizeIdentityReductionReshapes(function);
   report.computationJSON = describeBatchComputation(function);
-  auto &block = function.getBody().front();
   SmallVector<Operation *> originals;
   bool axes[3] = {};
   SmallVector<Operation *> validated;

@@ -103,6 +103,9 @@ struct Rate {
 struct Profile {
   std::map<std::string, Rate> costs;
   double localBandwidth = 32, globalBandwidth = 512;
+  // A5 relative model: cycles, and on-chip UB bytes/cycle per Vector core.
+  static constexpr double dmaIssue = 32, hbmLatency = 200;
+  static constexpr double ubBandwidth = 3200.0 / (56 * 1.65);
 
   explicit Profile(bool cv) {
     // Shared relative weights calibrated on A5: 56 Vector cores, 1650 MHz,
@@ -346,6 +349,7 @@ O rankTtir(const O &request) {
 struct TtirWork {
   double vector = 0, vectorPath = 0, cube = 0, scalar = 0;
   double simt = 0;
+  double reductionTemporaryBytes = 0;
   double loads = 0, stores = 0, readBytes = 0, writeBytes = 0;
   int64_t maxDotOutputExtent = 0;
   bool boundedLoops = false;
@@ -528,8 +532,31 @@ static double lastLoopIssue(scf::ForOp loop, double entry, double trips,
   return last;
 }
 
+// Vector fusion can keep a producer private to one reduction. When several
+// row reductions consume the same widened tile, splitting their vector
+// functions materializes that tile in UB.
+static bool feedsMultipleReductions(Value tile) {
+  SmallVector<Operation *> pending(tile.getUsers());
+  DenseSet<Operation *> seen;
+  bool found = false;
+  while (!pending.empty()) {
+    Operation *user = pending.pop_back_val();
+    if (user->getBlock() != tile.getParentBlock() || !seen.insert(user).second)
+      continue;
+    if (isa<triton::ReduceOp>(user)) {
+      if (found)
+        return true;
+      found = true;
+    } else if (user->hasTrait<OpTrait::Elementwise>() &&
+               user->getNumResults() == 1) {
+      llvm::append_range(pending, user->getResult(0).getUsers());
+    }
+  }
+  return false;
+}
+
 static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
-                         bool cv) {
+                         bool cv, double excessLiveBytes) {
   TtirWork work;
   DenseMap<mlir::Value, double> ready;
   DenseSet<Operation *> pipelinedLoops, pipelinedOps;
@@ -604,6 +631,13 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
     Type element = ttirElement(type);
     unsigned bits =
         element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 64;
+    if (excessLiveBytes > 0 && isa<arith::ExtFOp>(op) &&
+        isa<RankedTensorType>(type) &&
+        feedsMultipleReductions(op->getResult(0))) {
+      double bytes = elements * bits / 8.0;
+      work.reductionTemporaryBytes +=
+          2 * iterations * std::min(bytes, excessLiveBytes);
+    }
     unsigned lanes = std::max(1u, 2048u / std::max(8u, bits));
     // Memory and Cube work have separate costs, but a value produced by
     // either can carry a vector dependency through the loop.
@@ -867,18 +901,33 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
           "unsupported automatic selection target");
     Profile profile(cv);
     auto specialized = specializeTtir(module, input);
-    TtirWork work = ttirWork(*specialized, profile, grid, cv);
     auto live = mlir::triton::cfg::estimatePeakLiveBytes(*specialized);
     // TTIR tensor liveness is a pressure estimate, never an actual UB proof.
-    double pressure =
-        live.known ? double(live.peakLiveBytes) / (248 * 1024) : 0;
+    constexpr double ubBytes = 248 * 1024;
+    double liveBytes = live.known ? double(live.peakLiveBytes) : 0;
+    double pressure = liveBytes / ubBytes;
+    // The existing half-UB headroom permits two live tiles. Price only the
+    // overlapping bytes that no longer fit, once for writing and once for
+    // reading.
+    double excess = cv ? 0 : std::max(0.0, 2 * liveBytes - ubBytes);
+    TtirWork work = ttirWork(*specialized, profile, grid, cv, excess);
     // Reuse the A5 lowered model's 32-cycle DMA and 8-cycle VF dispatch
     // costs. Do not assume loads, their dependent compute, and stores overlap.
+    int64_t fields = integer(input, "separate_store_fields");
+    check(fields >= 0, "negative scalar field count");
+    // Each separate column revisits the same short GM sectors. Price a
+    // latency-bound burst per lane in place of one pipelined DMA issue.
+    double fieldStoreCycles =
+        !cv && factor > 1
+            ? fields * (factor * Profile::hbmLatency - Profile::dmaIssue)
+            : 0;
+    double issue =
+        (work.loads + work.stores) * Profile::dmaIssue + fieldStoreCycles;
     double memory =
-        (work.readBytes + work.writeBytes) / profile.localBandwidth +
-        (work.loads + work.stores) * 32;
-    double compute =
-        std::max(work.vector, work.vectorPath) + work.cube + work.simt + 8;
+        (work.readBytes + work.writeBytes) / profile.localBandwidth + issue;
+    double compute = std::max(work.vector, work.vectorPath) + work.cube +
+                     work.simt + 8 +
+                     work.reductionTemporaryBytes / Profile::ubBandwidth;
     double perBlock = memory + compute + work.scalar;
     double waves = std::ceil(double(blocks) / cores);
     double score =
@@ -893,7 +942,7 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
           std::min(profile.globalBandwidth,
                    std::min(blocks, cores) * profile.localBandwidth);
       score = blocks * (work.readBytes + work.writeBytes) / bandwidth +
-              waves * (32 * (work.loads + work.stores) + compute + work.scalar);
+              waves * (issue + compute + work.scalar);
     }
     score *= 1 + std::pow(std::max(0.0, pressure - 0.5), 2);
     update(output, O{{"status", "TTIR_COST_ESTIMATED"},
@@ -914,6 +963,8 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
                      {"bytes_per_program", work.readBytes + work.writeBytes},
                      {"live_bytes_known", live.known},
                      {"estimated_live_bytes", int64_t(live.peakLiveBytes)}});
+    output["separate_field_cycles"] = fieldStoreCycles;
+    output["reduction_temporary_bytes"] = work.reductionTemporaryBytes;
   } catch (const std::exception &error) {
     update(output, O{{"status", "TTIR_MODEL_UNSUPPORTED"},
                      {"error", std::string(error.what())}});

@@ -12,7 +12,10 @@ import hashlib
 import json
 import math
 import os
+import sys
 import threading
+
+from .block_batching_guard import I32_MAX, integer
 
 IMPLEMENTATION_VERSION = 56
 
@@ -79,7 +82,6 @@ class ExecutionContract:
 
 # Prepare launch options before the ordinary JIT cache lookup.
 def _capture_state():
-    import sys
     torch = sys.modules.get("torch")
     query = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
     return query() if query is not None else None
@@ -140,7 +142,8 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     """
     if "block_batching_factor" in fn.arg_names or kwargs.get("block_batching_factor", "auto") != "auto":
         return kwargs, grid, None
-    from .reuse.config import enabled as reuse_enabled
+
+    from .reuse.config import enabled
 
     def baseline():
         # Only an omitted or automatic factor reaches this point, and both mean
@@ -159,7 +162,7 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     # an automatic launch there is an ordinary one rather than a hard error.
     from triton import knobs
 
-    if (reuse_enabled() or getattr(getattr(fn, "ASTSource", None), "frontend_kind", "triton") != "triton"
+    if (enabled() or getattr(getattr(fn, "ASTSource", None), "frontend_kind", "triton") != "triton"
             or not supports_target(backend.target.arch) or _capture_state() is not False or knobs.ascend.compile_only):
         return baseline()
     if prebound is None:
@@ -181,19 +184,30 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
         return baseline()
     # Treat grids within one vector-core wave as already tuned, for VV and CV.
     # Decide before inspecting layouts or compiling anything to discover mode.
-    if math.prod(extents) <= _available_vector_cores(fn, device):
+    cores = _available_vector_cores(fn, device)
+    if math.prod(extents) <= cores:
         return baseline()
     from triton.runtime.jit import compute_cache_key
     kernels, key_cache = fn.device_caches[device][:2]
     baseline_key = compute_cache_key(key_cache, specialization, _baseline_options(raw_options))
-    kernel = kernels.get(baseline_key + ":block_auto")
+    auto_key = baseline_key + ":block_auto"
+    kernel = kernels.get(auto_key)
     # A plain eager specialization also serves later grids. Do not trigger
     # optional auto compilation merely because a warmed grid grows; existing
     # automatic bundles retain their selection and grid-dependent CV policy.
     if kernels.get(baseline_key) is not None and kernel is None:
         return baseline()
+    floor_override = os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR")
     if binding is not None:
-        binding["baseline_key"] = baseline_key
+        # When F4 would leave cores idle, F2 may still cover a full wave.
+        # Cache one decision for that class before the ordinary warm memo hit.
+        contract = vars(kernel).get("_contract") if type(kernel) is BatchKernel else None
+        if contract is not None and kernel._vv_mode and contract.factor == 4 and not contract.preserve_grid:
+            axis = contract.axis
+            floor = cores if floor_override is None else int(floor_override)
+            if _batched_blocks(extents, axis, 4) < floor <= _batched_blocks(extents, axis, 2):
+                auto_key += ":f2_occupancy"
+        binding.update(baseline_key=baseline_key, auto_key=auto_key)
         if not warmup and getattr(kernel, "_block_auto_static_decline", False):
             # A TTIR refusal needs no new tensor-layout or JSON contract.
             # Keep the bundle itself for launch hooks and public diagnostics.
@@ -217,8 +231,8 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
             family = key
         else:
             _generalize_data_arguments(arguments, known)
-    contract = dict(grid=extents, arguments=arguments, argument_order=list(arguments),
-                    core_floor=os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR"), device_limit=os.getenv("NPU_DEVICE_LIMIT"))
+    contract = dict(grid=extents, arguments=arguments, argument_order=list(arguments), core_floor=floor_override,
+                    device_limit=os.getenv("NPU_DEVICE_LIMIT"))
     # Inject the public default before JIT cache selection and the bundle hook.
     # Concrete compilation stages still receive numeric factors only.
     # Raw option order participates in the in-memory JIT key. Canonicalize our
@@ -354,11 +368,30 @@ class _BatchLaunchHandler:
         cache.reset_launch = lambda: setattr(backend, "jit_run", initialize)
         return initialize
 
-    def _auto_memo(self, fn, args, kwargs, grid, device, cache):
+    def _auto_memo(self, fn, args, kwargs, grid, device, cache, knobs):
         """Bind once and look up the contract of an equal previous automatic launch."""
-        from triton import knobs
 
         bound, specialization, options = fn.device_caches[device][4](*args, **kwargs)
+        # Options may be replaced by lighter objects; only their values matter.
+        ascend = getattr(knobs, "ascend", None)
+        common = (
+            "block_auto_prepared",
+            getattr(fn, "cache_key", None),
+            tuple(specialization),
+            str(options),
+            tuple(grid),
+            getattr(ascend, "compile_only", False),
+            getattr(ascend, "npu_compiler_path", None),
+            getattr(getattr(knobs, "cache", None), "dir", None),
+            os.getenv("NPU_DEVICE_LIMIT"),
+            os.getenv("ASCEND_HOME_PATH"),
+            os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR"),
+        )
+        vv = cache.get("block_auto_vv")
+        if vv is not None:
+            resident = vv.get(common)
+            if resident is not None and fn.device_caches[device][0].get(resident[1]) is resident[2]:
+                return common, bound, specialization, options, resident
         layouts = []
         for (name, value), spec in zip(bound.items(), specialization):
             if spec[0] == "constexpr":
@@ -370,13 +403,7 @@ class _BatchLaunchHandler:
                     (name, str(value.dtype), tuple(value.shape), tuple(value.stride()), value.storage_offset()))
             else:
                 layouts.append((name, "unsupported"))
-        # Options may be replaced by lighter objects; only their values matter.
-        ascend = getattr(knobs, "ascend", None)
-        key = ("block_auto_prepared", getattr(fn, "cache_key", None), tuple(specialization), str(options), tuple(grid),
-               tuple(layouts), getattr(ascend, "compile_only",
-                                       False), getattr(ascend, "npu_compiler_path",
-                                                       None), getattr(getattr(knobs, "cache", None), "dir", None),
-               os.getenv("NPU_DEVICE_LIMIT"), os.getenv("ASCEND_HOME_PATH"), os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR"))
+        key = (common, tuple(layouts))
         hit = cache.get(key)
         if hit is not None and hit[0] == "baseline" and hit[2] is not None \
                 and fn.device_caches[device][0].get(hit[1] + ":block_auto") is not hit[2]:
@@ -386,6 +413,8 @@ class _BatchLaunchHandler:
         return key, bound, specialization, options, hit
 
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
+        from .reuse.config import enabled
+
         if (kwargs.get("block_batching_factor", "auto") == "auto" and "block_batching_factor" not in fn.arg_names
                 and type(grid) in (tuple, list) and 1 <= len(grid) <= 3
                 and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
@@ -393,13 +422,10 @@ class _BatchLaunchHandler:
             saved = fn.device_caches[device][1].get("block_auto_vector_cores")
             # Lists and callers without a bound runner retain the snapshot path.
             if blocks == 1 or (saved is not None and blocks <= saved):
-                from .reuse.config import enabled
-
                 if not enabled():
                     # Ordinary JIT still owns binding, cache lookup and launch.
                     return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
         binding = {}
-        from .reuse.config import enabled as _reuse_enabled
 
         from triton import knobs
         from triton.runtime.autotuner import _autotuning_kernel
@@ -407,15 +433,18 @@ class _BatchLaunchHandler:
         memo = None
         # Same entry conditions as _prepare_launch, so nothing extra binds or
         # compiles for manual factors, other frontends, capture or unsupported targets.
-        if (not warmup and type(grid) in (tuple, list) and not _reuse_enabled()
+        if (not warmup and type(grid) in (tuple, list) and not enabled()
                 and kwargs.get("block_batching_factor", "auto") == "auto"
                 and "block_batching_factor" not in fn.arg_names and _autotuning_kernel.get() is not fn.fn
                 and getattr(getattr(fn, "ASTSource", None), "frontend_kind", "triton") == "triton"
                 and supports_target(backend.target.arch) and _capture_state() is False
                 and not getattr(getattr(knobs, "ascend", None), "compile_only", False)):
-            memo = self._auto_memo(fn, args, kwargs, grid, device, fn.device_caches[device][1])
+            memo = self._auto_memo(fn, args, kwargs, grid, device, fn.device_caches[device][1], knobs)
             key, bound, specialization, options, hit = memo
             if hit is not None:
+                if hit[0] == "vv":
+                    return jit_tail(args, kwargs, grid, warmup, device, stream, bound=bound,
+                                    specialization=specialization, raw_options=options, prepared=hit[2])
                 if hit[0] == "baseline":
                     return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream, bound=bound,
                                     specialization=specialization, raw_options=_baseline_options(options),
@@ -452,7 +481,6 @@ class _BatchLaunchHandler:
         # lifetime; executable handles remain in the native kernel cache.
         if "block_batching_factor" not in fn.arg_names and kwargs.get("block_batching_factor", 1) != 1:
             kwargs = backend.prepare_block_compile_options(kwargs, cache=fn.device_caches[device][1])
-        from .reuse.config import enabled
 
         if enabled():
             from .reuse.bridge import get_handler
@@ -470,7 +498,7 @@ class _BatchLaunchHandler:
                 baseline_key = binding["baseline_key"]
                 # Ordinary kernels and automatic bundles must never shadow each
                 # other when the same specialization crosses the core boundary.
-                memory_key = baseline_key + ":block_auto"
+                memory_key = binding["auto_key"]
                 grid_key = ("block_auto_cache_grid", memory_key)
                 selected_grid = cache.get(grid_key)
                 if selected_grid is not None and selected_grid != kwargs["block_batching_grid"]:
@@ -491,8 +519,15 @@ class _BatchLaunchHandler:
             if family is not None and isinstance(kernel, BatchKernel) and hasattr(kernel, "block_auto_data_arguments"):
                 fn.device_caches[device][1][family] = kernel.block_auto_data_arguments
             if memo is not None and kernel is not None and family is None:
-                # Steady-state automatic launches reuse their unchanged contract.
-                cache[key] = (kwargs["block_auto_contract"], family, memory_key, kwargs.get("block_compile_context"))
+                if (type(kernel) is BatchKernel and kernel.candidate is not None and kernel._vv_mode
+                        and "block_auto_cache_grid" not in vars(kernel) and cache.get(
+                            ("block_auto_initialized", kernel)) is kernel):
+                    # The VV bundle already owns its guard for the current pointers,
+                    # strides and scalars. Only its specialization and grid select it.
+                    cache.setdefault("block_auto_vv", {})[key[0]] = ("vv", memory_key, kernel)
+                else:
+                    cache[key] = (kwargs["block_auto_contract"], family, memory_key,
+                                  kwargs.get("block_compile_context"))
             return kernel
         return jit_tail(args, kwargs, grid, warmup, device, stream)
 
@@ -571,11 +606,6 @@ def _batched_blocks(grid, axis, factor):
     return batched[0] * batched[1] * batched[2]
 
 
-def _reduces_blocks(grid, axis, factor):
-    """Whether batching this axis reduces the flattened block count."""
-    return _batched_blocks(grid, axis, factor) < _batched_blocks(grid, axis, 1)
-
-
 def candidate_launch_refusal(request, report, grid, preserve_grid, capture, *, cv):
     """Return a refusal or None, preserving lazy queries and refusal precedence.
 
@@ -587,11 +617,12 @@ def candidate_launch_refusal(request, report, grid, preserve_grid, capture, *, c
     if cv and grid[report["selected_axis"]] % request.factor:
         # VV uses lane masks for tails; CV still requires complete groups.
         return "CV_GRID_NOT_DIVISIBLE"
-    if not preserve_grid and not _reduces_blocks(grid, report["selected_axis"], request.factor):
+    original = math.prod(grid)
+    blocks = original if preserve_grid else _batched_blocks(grid, report["selected_axis"], request.factor)
+    if not preserve_grid and blocks >= original:
         return "GRID_NOT_REDUCED"
     # Manual and automatic CV use the same gates; only VV keeps the core floor.
-    if (not cv
-            and _batched_blocks(grid, report["selected_axis"], 1 if preserve_grid else request.factor) < _core_floor()):
+    if not cv and blocks < _core_floor():
         return "GRID_BELOW_CORE_FLOOR"
     if capture is not False:
         return "CAPTURE_BASELINE" if capture else "CAPTURE_QUERY_UNAVAILABLE"
@@ -692,11 +723,10 @@ class BatchKernel:
 
     def _dispatch(self, *launch):
         from triton import knobs
-        from .block_batching_guard import integer, I32_MAX
-        grid = tuple(integer(x) for x in launch[:3])
-        if any(x < 0 or x > I32_MAX for x in grid):
+        grid = tuple(map(integer, launch[:3]))
+        if grid and (min(grid) < 0 or max(grid) > I32_MAX):
             raise ValueError("original grid must contain nonnegative i32 extents")
-        if any(x == 0 for x in grid):
+        if 0 in grid:
             self._local.launch = {"runtime_status": "EMPTY_GRID", "applied_factor": 1, "original_grid": grid}
             return
         selected = self.baseline

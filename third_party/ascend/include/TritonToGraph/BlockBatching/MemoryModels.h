@@ -10,8 +10,8 @@
 #include <utility>
 namespace mlir::triton::cfg {
 // Candidate-only normalization; discard the clone on rejection.
-LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
-                                   std::string &reason);
+LogicalResult normalizeBatchMemory(ModuleOp module, Block *vvEntry,
+                                   Operation *&failedOp, std::string &reason);
 bool isBatchBoolToByteCast(Operation *op);
 bool isBatchNormalizedBoolLoad(Operation *op);
 // Read-only observation of the lowered candidate. Does not alter its masks,

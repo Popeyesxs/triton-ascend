@@ -8,6 +8,50 @@ from triton.backends.ascend.block_batching_guard import RuntimeGuard
 
 pytestmark = pytest.mark.backend('native')
 
+
+@pytest.mark.parametrize('factor, intervening_read, expected_stores', [
+    (1, False, 3),
+    (2, False, 1),
+    (2, True, 3),
+    (4, False, 1),
+    (4, True, 3),
+    (8, False, 1),
+])
+def test_row_field_stores(tmp_path, factor, intervening_read, expected_stores):
+    # The row pitch may include padding. An intervening read must see field zero.
+    field1 = '%v'
+    read = ''
+    if intervening_read:
+        read = '%loaded = tt.load %base : !tt.ptr<f32>'
+        field1 = '%loaded'
+    module = parse(
+        tmp_path, f"""module {{
+      tt.func public @fields(%out: !tt.ptr<f32>, %pitch: i32) {{
+        %pid = tt.get_program_id x : i32
+        %row = arith.muli %pid, %pitch : i32
+        %base = tt.addptr %out, %row : !tt.ptr<f32>, i32
+        %one = arith.constant 1 : i32
+        %two = arith.constant 2 : i32
+        %v = arith.sitofp %pid : i32 to f32
+        tt.store %base, %v : !tt.ptr<f32>
+        {read}
+        %p1 = tt.addptr %base, %one : !tt.ptr<f32>, i32
+        tt.store %p1, {field1} : !tt.ptr<f32>
+        %p2 = tt.addptr %base, %two : !tt.ptr<f32>, i32
+        tt.store %p2, %v : !tt.ptr<f32>
+        tt.return
+      }}
+    }}""")
+    report = ascend.passes.ttir.rewrite_block_batching(module, factor, 0)
+    assert module.verify()
+    assert str(module).count('tt.store ') == expected_stores
+    if factor > 1 and not intervening_read:
+        assert report['compile_status'] == 'REWRITTEN', report
+        guard = RuntimeGuard(dict(json.loads(report['guard_json']), axis=0), factor)
+        assert guard([0x200000, 3], (641, 1, 1))[0]
+        assert not guard([0x200000, 1], (641, 1, 1))[0]
+
+
 # Rectangular masks and shared origins
 
 
