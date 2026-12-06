@@ -199,6 +199,13 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
                       arch=arch, cores=cores, merge_kind=merge_kind,
                       preserve_grid=report.get("vv_lowering") == "sequential_iterations_v1",
                       separate_store_fields=_separate_store_fields(report))
+        if records := report.get("packed_stores"):
+            config["packed_stores"] = records
+            # F1 executes one scalar store per field per original program.
+            rows[0]["field_stores"] = [
+                dict(root=r["root"], fields=r["fields"], payload_bytes=4 * r["fields"], contiguous_bytes=4,
+                     gm_segments=r["fields"]) for r in records
+            ]
         row = json.loads(ascend.score_block_ttir(module, json.dumps(config, allow_nan=False)))
         row.update(cv=cv, merge_kind=merge_kind, requested_axis=requested_axis)
         rows.append(row)

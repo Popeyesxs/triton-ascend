@@ -22,7 +22,7 @@ bool isPlainScalarStore(triton::StoreOp store) {
   return ptr && ptr.getAddressSpace() == 1;
 }
 
-void packStoreGroup(MutableArrayRef<triton::StoreOp> stores) {
+Operation *packStoreGroup(MutableArrayRef<triton::StoreOp> stores) {
   auto first = stores.front();
   Location loc = first.getLoc();
   OpBuilder builder(stores.back());
@@ -55,14 +55,15 @@ void packStoreGroup(MutableArrayRef<triton::StoreOp> stores) {
   Value mask; // Signed range bounds preserve rectangular store lowering.
   if (fields < width)
     mask = compareField(arith::CmpIPredicate::slt, fields);
-  builder.create<triton::StoreOp>(loc, ptrs, values, mask, first.getCache(),
-                                  first.getEvict());
+  auto packed = builder.create<triton::StoreOp>(
+      loc, ptrs, values, mask, first.getCache(), first.getEvict());
   for (auto store : stores) {
     auto ptr = store.getPtr().getDefiningOp<triton::AddPtrOp>();
     store.erase();
     if (ptr && ptr->use_empty() && ptr->getDiscardableAttrs().empty())
       ptr.erase();
   }
+  return packed;
 }
 bool isNextScalarField(triton::StoreOp store, Value base, unsigned field) {
   auto ptr = store.getPtr().getDefiningOp<triton::AddPtrOp>();
@@ -73,8 +74,10 @@ bool isNextScalarField(triton::StoreOp store, Value base, unsigned field) {
 }
 } // namespace
 
-LogicalResult normalizeBatchMemory(ModuleOp module, Block *vvEntry,
-                                   Operation *&failedOp, std::string &reason) {
+LogicalResult
+normalizeBatchMemory(ModuleOp module, Block *vvEntry,
+                     SmallVectorImpl<std::pair<Operation *, unsigned>> &packed,
+                     Operation *&failedOp, std::string &reason) {
   auto reject = [&](Operation *op, llvm::StringRef why) {
     failedOp = op;
     reason = why.str();
@@ -84,11 +87,13 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Block *vvEntry,
     auto ptr = dyn_cast<triton::PointerType>(type);
     return ptr && isa<RankedTensorType>(ptr.getPointeeType());
   };
-  constexpr unsigned maxFields = 4;
+  // Limit the select tree to one 32-byte block of FP32 fields. If the
+  // complete record is larger, keep its joint scalar-access proof intact.
+  constexpr unsigned maxFields = 32 / sizeof(float);
   SmallVector<triton::StoreOp, maxFields> fields;
   auto finishFields = [&] {
-    if (fields.size() > 1)
-      packStoreGroup(fields);
+    if (fields.size() > 1 && fields.size() <= maxFields)
+      packed.emplace_back(packStoreGroup(fields), fields.size());
     fields.clear();
   };
   bool hasBlockPointers = false;
@@ -120,7 +125,7 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Block *vvEntry,
       if (auto store = dyn_cast<triton::StoreOp>(op)) {
         bool plain = isPlainScalarStore(store);
         if (!fields.empty() &&
-            (!plain || fields.size() == maxFields ||
+            (!plain ||
              !isNextScalarField(store, fields.front().getPtr(), fields.size())))
           finishFields();
         if (plain)

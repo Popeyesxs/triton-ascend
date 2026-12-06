@@ -555,8 +555,64 @@ static bool feedsMultipleReductions(Value tile) {
   return false;
 }
 
+// The record occupies contiguous columns within each row. Count 32-byte
+// transfer blocks over the active footprint; masked power-of-two padding
+// carries no payload. An unspecialized pitch can put every row in its own
+// block, even when the first call happened to use a tightly packed tensor.
+static DenseMap<int64_t, int64_t> recordTraffic(const O &input, O &output,
+                                                int64_t factor) {
+  DenseMap<int64_t, int64_t> traffic;
+  auto *records = input.getArray("packed_stores");
+  if (!records || records->empty())
+    return traffic;
+  A costs;
+  for (const V &v : *records) {
+    const O &record = object(v);
+    int64_t fields = integer(record, "fields"), root = integer(record, "root");
+    int64_t pitch = integer(record, "pitch", -1);
+    check(fields >= 2 && fields <= 8 && factor >= 2 && factor <= 64 &&
+              (pitch == -1 || (pitch >= fields && pitch < (int64_t(1) << 38))),
+          "invalid packed record geometry");
+    int64_t rowBytes = fields * 4;
+    // An unaligned GM span can touch one extra sector. Bound the number
+    // of touched sectors by both the individual rows and the entire span.
+    auto blocks = [](int64_t bytes) {
+      return llvm::divideCeilSigned(bytes + 31, 32);
+    };
+    int64_t sectors = factor * blocks(rowBytes);
+    if (pitch >= fields)
+      sectors = std::min(sectors, blocks((factor - 1) * pitch * 4 + rowBytes));
+    check(traffic.try_emplace(root, sectors * 32).second,
+          "ambiguous packed output");
+    int64_t spans = pitch == fields ? 1 : factor;
+    O cost(record);
+    update(cost, O{{"payload_bytes", factor * rowBytes},
+                   {"gm_segments", spans},
+                   {"contiguous_bytes", factor * rowBytes / spans},
+                   {"transfer_blocks_upper_bound", sectors},
+                   {"dma_bursts_upper_bound", factor}});
+    costs.push_back(std::move(cost));
+  }
+  output["field_stores"] = std::move(costs);
+  return traffic;
+}
+
+static int64_t storeRoot(Value ptr) {
+  while (Operation *op = ptr.getDefiningOp()) {
+    if (!isa<triton::AddPtrOp, triton::SplatOp, triton::BroadcastOp,
+             triton::ExpandDimsOp, triton::ReshapeOp>(op))
+      return -1;
+    ptr = op->getOperand(0);
+  }
+  auto arg = cast<BlockArgument>(ptr);
+  return isa<triton::FuncOp>(arg.getOwner()->getParentOp())
+             ? int64_t(arg.getArgNumber())
+             : -1;
+}
+
 static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
-                         bool cv, double excessLiveBytes) {
+                         bool cv, double excessLiveBytes,
+                         DenseMap<int64_t, int64_t> recordBytes) {
   TtirWork work;
   DenseMap<mlir::Value, double> ready;
   DenseSet<Operation *> pipelinedLoops, pipelinedOps;
@@ -670,6 +726,13 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
         work.readBytes += iterations * bytes;
         work.loads += iterations;
       } else {
+        if (!recordBytes.empty()) {
+          auto it = recordBytes.find(storeRoot(ptr));
+          if (it != recordBytes.end()) {
+            bytes = it->second;
+            recordBytes.erase(it);
+          }
+        }
         work.writeBytes += iterations * bytes;
         work.stores += iterations;
       }
@@ -817,6 +880,7 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
     record(throughput, latency);
     return WalkResult::advance();
   });
+  check(recordBytes.empty(), "packed store missing from costed TTIR");
   return work;
 }
 } // namespace mlir::triton::ascend::blockauto
@@ -910,7 +974,8 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
     // overlapping bytes that no longer fit, once for writing and once for
     // reading.
     double excess = cv ? 0 : std::max(0.0, 2 * liveBytes - ubBytes);
-    TtirWork work = ttirWork(*specialized, profile, grid, cv, excess);
+    TtirWork work = ttirWork(*specialized, profile, grid, cv, excess,
+                             recordTraffic(input, output, factor));
     // Reuse the A5 lowered model's 32-cycle DMA and 8-cycle VF dispatch
     // costs. Do not assume loads, their dependent compute, and stores overlap.
     int64_t fields = integer(input, "separate_store_fields");

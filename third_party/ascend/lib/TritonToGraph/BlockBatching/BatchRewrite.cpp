@@ -865,8 +865,10 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   }
   auto &block = function.getBody().front();
   std::string normalizationReason;
+  SmallVector<std::pair<Operation *, unsigned>> packedStores;
   if (failed(normalizeBatchMemory(module, request.cv ? nullptr : &block,
-                                  diagnosticOp, normalizationReason)))
+                                  packedStores, diagnosticOp,
+                                  normalizationReason)))
     return reject(normalizationReason);
   normalizeIdentityReductionReshapes(function);
   report.computationJSON = describeBatchComputation(function);
@@ -1065,6 +1067,12 @@ rewriteImpl(ModuleOp module, BatchRequest request,
         axis = candidate;
         break;
       }
+  }
+  if (!packedStores.empty()) {
+    auto records = describeBatchStoreDma(workspace, packedStores, axis);
+    if (!records)
+      return reject("VV_RECORD_DMA_NOT_PROVEN");
+    report.packedStoreJSON = std::move(*records);
   }
   report.guardJSON = llvm::formatv("{0}", batchEffectsJSON(*facts)).str();
   for (auto [id, fact] : llvm::enumerate(access.facts->accesses()))
