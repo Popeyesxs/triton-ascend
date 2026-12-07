@@ -1003,6 +1003,42 @@ class TestHostIntegration(unittest.TestCase):
         self.assertIs(self.run_handler((128, )), first)
         self.assertEqual(keys[0], keys[1])
 
+    def test_resident_f1_submits_live_arguments_and_preserves_the_auto_report(self):
+        kernels, cache = self.fn.device_caches[0][:2]
+        submitted = []
+
+        def tail(args, options, grid, *unused, memory_key=None, prepared=None, bound=None, **hooks):
+            if prepared is not None:
+                self.assertIs(bound["x"], args[0])
+                self.assertEqual(grid, (256, 1, 1))
+                submitted.append(prepared)
+                return prepared
+            if memory_key not in kernels:
+                base = SimpleNamespace(hash="f1", metadata=SimpleNamespace(_asdict=dict))
+                kernel = self.batching.BatchKernel(base, None, self.batching.BatchRequest(), {"reason": "score"}, [],
+                                                   publish_manifest=False)
+                kernel.block_auto_selection = {"selected_factor": 1}
+                kernel.block_auto_data_arguments = ()
+                kernels[memory_key] = kernel
+                cache[("block_auto_initialized", kernel)] = kernel
+            return kernels[memory_key]
+
+        self.tail = tail
+        kernel = self.run_handler()
+        self.run_handler()  # Publish the selection after learning the scalar argument family.
+        with patch.object(Tensor, "stride", side_effect=AssertionError("resident F1 layout snapshot")):
+            self.assertIs(self.run_handler(), kernel)
+        self.assertIs(submitted[-1], kernel.baseline)
+        self.assertEqual(kernel.last_launch["reason"], "score")
+        self.assertEqual(kernel.last_launch["batch_grid"], (256, 1, 1))
+        with patch.object(self, "tail", side_effect=RuntimeError("launch failed")):
+            kernel.block_batching["reason"] = "changed"
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                self.run_handler()
+        self.assertEqual(kernel.last_launch["reason"], "score")
+        kernels.clear()
+        self.assertIsNot(self.run_handler(), kernel)
+
     def test_omitted_factor_matches_explicit_auto(self):
         explicit, _ = self.dispatch.prepare_launch(self.fn, (Tensor(), 131072), self.kwargs, (256, ), False, 0,
                                                    self.backend)

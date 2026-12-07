@@ -387,11 +387,9 @@ class _BatchLaunchHandler:
             os.getenv("ASCEND_HOME_PATH"),
             os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR"),
         )
-        vv = cache.get("block_auto_vv")
-        if vv is not None:
-            resident = vv.get(common)
-            if resident is not None and fn.device_caches[device][0].get(resident[1]) is resident[2]:
-                return common, bound, specialization, options, resident
+        resident = cache.get(common)
+        if resident is not None and fn.device_caches[device][0].get(resident[1]) is resident[2]:
+            return common, bound, specialization, options, resident
         layouts = []
         for (name, value), spec in zip(bound.items(), specialization):
             if spec[0] == "constexpr":
@@ -415,9 +413,11 @@ class _BatchLaunchHandler:
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
         from .reuse.config import enabled
 
-        if (kwargs.get("block_batching_factor", "auto") == "auto" and "block_batching_factor" not in fn.arg_names
-                and type(grid) in (tuple, list) and 1 <= len(grid) <= 3
-                and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
+        automatic = kwargs.get("block_batching_factor",
+                               "auto") == "auto" and "block_batching_factor" not in fn.arg_names
+        valid_grid = automatic and type(grid) in (tuple, list) and 1 <= len(grid) <= 3 and all(
+            type(n) is int and 0 < n <= I32_MAX for n in grid)
+        if valid_grid:
             blocks = math.prod(grid)
             saved = fn.device_caches[device][1].get("block_auto_vector_cores")
             # Lists and callers without a bound runner retain the snapshot path.
@@ -433,18 +433,26 @@ class _BatchLaunchHandler:
         memo = None
         # Same entry conditions as _prepare_launch, so nothing extra binds or
         # compiles for manual factors, other frontends, capture or unsupported targets.
-        if (not warmup and type(grid) in (tuple, list) and not enabled()
-                and kwargs.get("block_batching_factor", "auto") == "auto"
-                and "block_batching_factor" not in fn.arg_names and _autotuning_kernel.get() is not fn.fn
+        if (not warmup and automatic and type(grid) in (tuple, list) and not enabled()
+                and _autotuning_kernel.get() is not fn.fn
                 and getattr(getattr(fn, "ASTSource", None), "frontend_kind", "triton") == "triton"
                 and supports_target(backend.target.arch) and _capture_state() is False
                 and not getattr(getattr(knobs, "ascend", None), "compile_only", False)):
             memo = self._auto_memo(fn, args, kwargs, grid, device, fn.device_caches[device][1], knobs)
             key, bound, specialization, options, hit = memo
             if hit is not None:
-                if hit[0] == "vv":
+                if hit[0] == "prepared":
+                    kernel = hit[2]
+                    if kernel.candidate is None and valid_grid:
+                        # The ordinary launcher supplies F1's own metadata and hooks.
+                        # Keep the automatic handle and its per-thread launch report.
+                        extents = tuple(grid) + (1, ) * (3 - len(grid))
+                        reason = kernel.block_batching.get("reason", "CANDIDATE_UNAVAILABLE")
+                        jit_tail(args, kwargs, extents, False, device, stream, bound=bound, prepared=kernel.baseline)
+                        kernel._record_launch(extents, kernel._contract, False, reason)
+                        return kernel
                     return jit_tail(args, kwargs, grid, warmup, device, stream, bound=bound,
-                                    specialization=specialization, raw_options=options, prepared=hit[2])
+                                    specialization=specialization, raw_options=options, prepared=kernel)
                 if hit[0] == "baseline":
                     return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream, bound=bound,
                                     specialization=specialization, raw_options=_baseline_options(options),
@@ -519,12 +527,10 @@ class _BatchLaunchHandler:
             if family is not None and isinstance(kernel, BatchKernel) and hasattr(kernel, "block_auto_data_arguments"):
                 fn.device_caches[device][1][family] = kernel.block_auto_data_arguments
             if memo is not None and kernel is not None and family is None:
-                if (type(kernel) is BatchKernel and kernel.candidate is not None and kernel._vv_mode
-                        and "block_auto_cache_grid" not in vars(kernel) and cache.get(
-                            ("block_auto_initialized", kernel)) is kernel):
-                    # The VV bundle already owns its guard for the current pointers,
-                    # strides and scalars. Only its specialization and grid select it.
-                    cache.setdefault("block_auto_vv", {})[key[0]] = ("vv", memory_key, kernel)
+                if _can_reuse_auto_handle(kernel, cache):
+                    # This native slot holds either F1 alone or a guarded VV candidate.
+                    # Neither needs tensor layouts to find its already selected handle.
+                    cache[key[0]] = ("prepared", memory_key, kernel)
                 else:
                     cache[key] = (kwargs["block_auto_contract"], family, memory_key,
                                   kwargs.get("block_compile_context"))
@@ -537,6 +543,17 @@ _launch_handler = _BatchLaunchHandler()
 
 def get_launch_handler():
     return _launch_handler
+
+
+def _can_reuse_auto_handle(kernel, cache):
+    if (type(kernel) is not BatchKernel or cache.get(("block_auto_initialized", kernel)) is not kernel
+            or "block_auto_cache_grid" in vars(kernel)):
+        return False
+    if kernel.candidate is not None:
+        return kernel._vv_mode
+    selection = kernel.block_auto_selection
+    return (selection.get("selected_factor") == 1 and not selection.get("failure_kind")
+            and not selection.get("compile_rejections"))
 
 
 def _static_auto_decline(kernel):
@@ -714,17 +731,19 @@ class BatchKernel:
 
     @property
     def run(self):
-        self._init_handles()
+        if not self._ready:
+            self._init_handles()
         return self._dispatch
 
     def launch_metadata(self, grid, stream, *arguments):
         # Hooks are constructed in _dispatch, after actual variant selection.
         return None
 
-    def _dispatch(self, *launch):
-        from triton import knobs
-        grid = tuple(map(integer, launch[:3]))
-        if grid and (min(grid) < 0 or max(grid) > I32_MAX):
+    def _dispatch(self, x, y, z, stream, _function, _packed, _metadata, enter_hook, exit_hook, *arguments):
+        grid = (x, y, z)
+        if type(x) is not int or type(y) is not int or type(z) is not int:
+            grid = tuple(map(integer, grid))
+        if min(grid) < 0 or max(grid) > I32_MAX:
             raise ValueError("original grid must contain nonnegative i32 extents")
         if 0 in grid:
             self._local.launch = {"runtime_status": "EMPTY_GRID", "applied_factor": 1, "original_grid": grid}
@@ -732,7 +751,6 @@ class BatchKernel:
         selected = self.baseline
         reason = self.block_batching.get("reason", "CANDIDATE_UNAVAILABLE")
         accepted = False
-        arguments = launch[9:]
         contract = self._contract
         if self.candidate is not None:
             capture = _capture_state()
@@ -746,27 +764,31 @@ class BatchKernel:
                 if accepted:
                     selected = contract.candidate
         # Never mix baseline function/metadata/workspace/layout with candidate.
-        forwarded = list(launch)
-        forwarded[4], forwarded[5] = selected.function, selected.packed_metadata
-        forwarded[6] = selected.launch_metadata(grid, launch[3], *arguments)
-        result = selected.run(*forwarded)
+        metadata = selected.launch_metadata(grid, stream, *arguments)
+        result = selected.run(x, y, z, stream, selected.function, selected.packed_metadata, metadata, enter_hook,
+                              exit_hook, *arguments)
+        self._record_launch(grid, contract, accepted, reason)
+        return result
+
+    def _record_launch(self, grid, contract, accepted, reason):
+        from triton import knobs
         requested_factor = contract.factor if contract is not None else self.request.factor
         preserve_grid = contract.preserve_grid if contract is not None else self._preserve_grid
         axis = contract.axis if contract is not None else self.block_batching.get("selected_axis")
         factor = requested_factor if accepted else 1
-        batch_grid = list(grid)
+        batch_grid = grid
         if accepted and not preserve_grid:
+            batch_grid = list(grid)
             batch_grid[axis] = (grid[axis] + factor - 1) // factor
+            batch_grid = tuple(batch_grid)
         self._local.launch = {
             "runtime_status": "APPLIED" if accepted else "BASELINE_SELECTED", "owner":
             "block_batching" if accepted else "baseline", "requested_factor": requested_factor, "applied_factor":
-            factor, "selected_axis": axis, "original_grid": grid, "batch_grid": tuple(batch_grid), "reason": reason,
-            "plan_id": self.hash
+            factor, "selected_axis": axis, "original_grid": grid, "batch_grid": batch_grid, "reason": reason, "plan_id":
+            self.hash, "grouping": "loop_iterations" if accepted and preserve_grid else "programs"
         }
-        self._local.launch['grouping'] = 'loop_iterations' if accepted and preserve_grid else 'programs'
         if knobs.ascend.compile_only:
             self._local.launch.update(runtime_status="NOT_LAUNCHED", reason="COMPILE_ONLY")
-        return result
 
     def __getitem__(self, grid):
 
