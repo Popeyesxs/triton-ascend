@@ -17,7 +17,7 @@ import threading
 
 from .block_batching_guard import I32_MAX, integer
 
-IMPLEMENTATION_VERSION = 57
+IMPLEMENTATION_VERSION = 56
 
 
 # Requests and the execution state owned by each compiled candidate.
