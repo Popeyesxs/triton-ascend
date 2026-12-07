@@ -1026,8 +1026,11 @@ class TestHostIntegration(unittest.TestCase):
         self.tail = tail
         kernel = self.run_handler()
         self.run_handler()  # Publish the selection after learning the scalar argument family.
+        grid = Mock(side_effect=lambda meta: [meta["size"] // meta["BLOCK"]])
         with patch.object(Tensor, "stride", side_effect=AssertionError("resident F1 layout snapshot")):
             self.assertIs(self.run_handler(), kernel)
+            self.assertIs(self.run_handler(grid), kernel)
+        grid.assert_called_once()
         self.assertIs(submitted[-1], kernel.baseline)
         self.assertEqual(kernel.last_launch["reason"], "score")
         self.assertEqual(kernel.last_launch["batch_grid"], (256, 1, 1))
@@ -1136,6 +1139,17 @@ class TestHostIntegration(unittest.TestCase):
     def test_incomplete_tensor_metadata_does_not_break_default_launch(self):
         wrapper = SimpleNamespace(dtype="fp32", shape=(256, 512), stride=lambda: (512, 1))
         self.assertEqual(self.dispatch._argument(wrapper), dict(kind="unsupported"))
+        grid = Mock(return_value=(256, ))
+        self.batching.get_launch_handler().run(self.fn, (wrapper, 131072), self.kwargs, grid, False, 0, 42,
+                                               self.backend, self.tail)
+        grid.assert_called_once()
+        contract = json.loads(self.calls[-1][0][1]["block_auto_contract"])
+        self.assertEqual(contract["arguments"]["x"], {"kind": "unsupported"})
+
+    def test_resolved_grid_propagates_layout_accessor_errors(self):
+        with patch.object(Tensor, "stride", side_effect=TypeError("layout read failed")):
+            with self.assertRaisesRegex(TypeError, "layout read failed"):
+                self.run_handler(lambda _: (256, ))
 
     def test_float_launch_arguments_keep_finite_values_only(self):
         for value in (0.75, float("inf"), float("nan")):

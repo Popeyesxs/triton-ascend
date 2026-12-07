@@ -87,11 +87,15 @@ def _capture_state():
     return query() if query is not None else None
 
 
+def _has_tensor_layout(value):
+    return (hasattr(value, "dtype") and hasattr(value, "shape") and callable(getattr(value, "stride", None))
+            and callable(getattr(value, "storage_offset", None)))
+
+
 def _argument(value):
     if value is None or type(value) in (bool, int) or type(value) is float and math.isfinite(value):
         return dict(kind="scalar", value=value)
-    if (hasattr(value, "dtype") and hasattr(value, "shape") and callable(getattr(value, "stride", None))
-            and callable(getattr(value, "storage_offset", None))):
+    if _has_tensor_layout(value):
         shape, stride, offset = list(value.shape), list(value.stride()), value.storage_offset()
         if all(type(n) is int for n in (*shape, *stride, offset)):
             return dict(kind="tensor", dtype=str(value.dtype), shape=shape, stride=stride, storage_offset=offset)
@@ -138,7 +142,7 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     ``binding`` optionally collects the argument binding performed here. It is
     taken before any option is injected, so it carries the ordinary cache
     identity, and it stays empty on paths that must not bind, such as capture.
-    ``prebound`` reuses a binding already taken for the same arguments.
+    ``prebound`` carries the binding used to resolve this grid on the warm path.
     """
     if "block_batching_factor" in fn.arg_names or kwargs.get("block_batching_factor", "auto") != "auto":
         return kwargs, grid, None
@@ -171,7 +175,7 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
         bound, specialization, raw_options = prebound
     if binding is not None:
         binding.update(bound=bound, specialization=specialization, options=raw_options)
-    if callable(grid):
+    if prebound is None and callable(grid):
         grid = grid(bound)
     if not isinstance(grid, (tuple, list)) or not 1 <= len(grid) <= 3 or any(
             type(n) is not int or not 0 < n <= 2147483647 for n in grid):
@@ -329,6 +333,17 @@ def _bind_small_grid_launch(jit_tail, fallback, vector_cores):
     return launch
 
 
+def _valid_auto_grid(grid):
+    return type(grid) in (tuple, list) and 1 <= len(grid) <= 3 and all(
+        type(n) is int and 0 < n <= I32_MAX for n in grid)
+
+
+def _within_cached_wave(grid, cache):
+    blocks = math.prod(grid)
+    cores = cache.get("block_auto_vector_cores")
+    return blocks == 1 or (cores is not None and blocks <= cores)
+
+
 class _BatchLaunchHandler:
     """Block-batching policy behind the existing backend JIT continuation."""
 
@@ -368,10 +383,9 @@ class _BatchLaunchHandler:
         cache.reset_launch = lambda: setattr(backend, "jit_run", initialize)
         return initialize
 
-    def _auto_memo(self, fn, args, kwargs, grid, device, cache, knobs):
-        """Bind once and look up the contract of an equal previous automatic launch."""
-
-        bound, specialization, options = fn.device_caches[device][4](*args, **kwargs)
+    def _auto_memo(self, fn, binding, grid, kernels, cache, knobs):
+        """Look up a previous automatic launch using this binding and its resolved grid."""
+        bound, specialization, options = binding
         # Options may be replaced by lighter objects; only their values matter.
         ascend = getattr(knobs, "ascend", None)
         common = (
@@ -388,62 +402,66 @@ class _BatchLaunchHandler:
             os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR"),
         )
         resident = cache.get(common)
-        if resident is not None and fn.device_caches[device][0].get(resident[1]) is resident[2]:
-            return common, bound, specialization, options, resident
+        if resident is not None and kernels.get(resident[1]) is resident[2]:
+            return common, resident
         layouts = []
         for (name, value), spec in zip(bound.items(), specialization):
             if spec[0] == "constexpr":
                 continue
             if value is None or type(value) in (bool, int, float):
                 layouts.append((name, value))
-            elif hasattr(value, "dtype") and hasattr(value, "shape"):
-                layouts.append(
-                    (name, str(value.dtype), tuple(value.shape), tuple(value.stride()), value.storage_offset()))
             else:
-                layouts.append((name, "unsupported"))
+                try:
+                    layout = (name, str(value.dtype), tuple(value.shape), tuple(value.stride()), value.storage_offset())
+                except (AttributeError, TypeError):
+                    if _has_tensor_layout(value):
+                        raise
+                    layout = (name, "unsupported")
+                layouts.append(layout)
         key = (common, tuple(layouts))
         hit = cache.get(key)
         if hit is not None and hit[0] == "baseline" and hit[2] is not None \
-                and fn.device_caches[device][0].get(hit[1] + ":block_auto") is not hit[2]:
+                and kernels.get(hit[1] + ":block_auto") is not hit[2]:
             hit = None  # The declined bundle was evicted; resolve it again.
-        elif hit is not None and hit[0] != "baseline" and fn.device_caches[device][0].get(hit[2]) is None:
+        elif hit is not None and hit[0] != "baseline" and kernels.get(hit[2]) is None:
             hit = None  # The executable was evicted; rebuild through the ordinary path.
-        return key, bound, specialization, options, hit
+        return key, hit
 
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
         from .reuse.config import enabled
 
         automatic = kwargs.get("block_batching_factor",
                                "auto") == "auto" and "block_batching_factor" not in fn.arg_names
-        valid_grid = automatic and type(grid) in (tuple, list) and 1 <= len(grid) <= 3 and all(
-            type(n) is int and 0 < n <= I32_MAX for n in grid)
-        if valid_grid:
-            blocks = math.prod(grid)
-            saved = fn.device_caches[device][1].get("block_auto_vector_cores")
-            # Lists and callers without a bound runner retain the snapshot path.
-            if blocks == 1 or (saved is not None and blocks <= saved):
-                if not enabled():
-                    # Ordinary JIT still owns binding, cache lookup and launch.
-                    return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
+        valid_grid = automatic and _valid_auto_grid(grid)
+        if valid_grid and _within_cached_wave(grid, fn.device_caches[device][1]) and not enabled():
+            return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
         binding = {}
 
         from triton import knobs
         from triton.runtime.autotuner import _autotuning_kernel
 
-        memo = None
+        key = prebound = None
         # Same entry conditions as _prepare_launch, so nothing extra binds or
         # compiles for manual factors, other frontends, capture or unsupported targets.
-        if (not warmup and automatic and type(grid) in (tuple, list) and not enabled()
+        if (not warmup and automatic and (valid_grid or callable(grid)) and not enabled()
                 and _autotuning_kernel.get() is not fn.fn
                 and getattr(getattr(fn, "ASTSource", None), "frontend_kind", "triton") == "triton"
                 and supports_target(backend.target.arch) and _capture_state() is False
                 and not getattr(getattr(knobs, "ascend", None), "compile_only", False)):
-            memo = self._auto_memo(fn, args, kwargs, grid, device, fn.device_caches[device][1], knobs)
-            key, bound, specialization, options, hit = memo
+            kernels, cache, _, _, binder = fn.device_caches[device]
+            prebound = binder(*args, **kwargs)
+            bound, specialization, options = prebound
+            if callable(grid):
+                grid = grid(bound)
+                valid_grid = _valid_auto_grid(grid)
+                if valid_grid and _within_cached_wave(grid, cache):
+                    return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream, bound=bound,
+                                    specialization=specialization, raw_options=_baseline_options(options))
+            key, hit = self._auto_memo(fn, prebound, grid, kernels, cache, knobs) if valid_grid else (None, None)
             if hit is not None:
                 if hit[0] == "prepared":
                     kernel = hit[2]
-                    if kernel.candidate is None and valid_grid:
+                    if kernel.candidate is None:
                         # The ordinary launcher supplies F1's own metadata and hooks.
                         # Keep the automatic handle and its per-thread launch report.
                         extents = tuple(grid) + (1, ) * (3 - len(grid))
@@ -474,9 +492,9 @@ class _BatchLaunchHandler:
                                 memory_key=memory_key,
                                 initialize=lambda kernel: initialize_auto_kernel(fn.device_caches[device][1], kernel))
         kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding,
-                                               prebound=None if memo is None else (bound, specialization, options))
+                                               prebound=prebound)
         if binding and kwargs.get("block_batching_factor", 1) == 1:
-            if memo is not None and _capture_state() is False:
+            if key is not None and _capture_state() is False:
                 fn.device_caches[device][1][key] = ("baseline", binding.get("baseline_key"), binding.get("prepared"))
             return jit_tail(args, kwargs, grid, warmup, device, stream, bound=binding["bound"],
                             specialization=binding["specialization"], raw_options=_baseline_options(binding["options"]),
@@ -526,7 +544,7 @@ class _BatchLaunchHandler:
                 cache.setdefault(grid_key, kernel.block_auto_cache_grid)
             if family is not None and isinstance(kernel, BatchKernel) and hasattr(kernel, "block_auto_data_arguments"):
                 fn.device_caches[device][1][family] = kernel.block_auto_data_arguments
-            if memo is not None and kernel is not None and family is None:
+            if key is not None and kernel is not None and family is None:
                 if _can_reuse_auto_handle(kernel, cache):
                     # This native slot holds either F1 alone or a guarded VV candidate.
                     # Neither needs tensor layouts to find its already selected handle.
