@@ -1,6 +1,6 @@
 # BlockBatching VV 合并中的 MLIR 算子接口复用方案
 
-**基线 `main-dev@92d724b32`，工作分支 `codex/vv-mlir-reuse`。** 本文记录第二版方案和后续整条 VV 合并路径的实现。第 8.1 节的 Ascend 950 结果只覆盖第一阶段。第 9 节列出后续实现的验证范围。
+**基线 `main-dev@92d724b32`，工作分支 `codex/vv-mlir-reuse`。** 本文记录第二版方案和后续整条 VV 合并路径的实现。第 8.1 节的 Ascend 950 结果只覆盖第一阶段。第 9 节记录完整重构的代码量和 Ascend 950 回归结果。
 
 | 环节 | 当前实现及边界 |
 | --- | --- |
@@ -10,7 +10,7 @@
 | 生成 | [rewriteVV](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L544) 选择按迭代分组或按 program 扩展。[LaneEmitter](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLaneRewrite.cpp#L153) 消费已接受的计划。[rewriteCV](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchMatrixRewrite.cpp) 单独选择矩阵策略。只有矩阵批处理与 VV 的向量路径共用 lane 生成器 |
 | 物理布局与发布 | [内存视图](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchMemoryView.cpp) 先证明子图闭合，再构造掩码、指针和访存。归约对应关系保留为对象，退出时序列化一次。只有已验证的重写能发布可执行 guard |
 
-生产代码累计净减 **346 行**，含测试净减 **39 行**，文档另计。保留 TTIR 入口、报告字段和运行时策略。第 1 至 8 节的分批计划用于追溯原始约束。
+生产代码累计净减 **346 行**，含测试及测试配置净减 **17 行**，文档另计。保留 TTIR 入口、报告字段和运行时策略。第 1 至 8 节的分批计划用于追溯原始约束。
 
 ## 1. 从原设计保留什么
 
@@ -359,10 +359,10 @@ git status --short
 
 | 对比范围 | 生产增加 | 生产删除 | 生产净变化 | 测试及测试配置 | 合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 相对第一阶段 `2f26002bb` | 2,847 | 3,191 | −344 | +122 | −222 |
-| 相对 `main-dev@92d724b32` | 2,977 | 3,323 | −346 | +307 | −39 |
+| 相对第一阶段 `2f26002bb` | 2,847 | 3,191 | −344 | +144 | −200 |
+| 相对 `main-dev@92d724b32` | 2,977 | 3,323 | −346 | +329 | −17 |
 
-按 `git diff --numstat 92d724b32 9d2750f03 -- third_party/ascend` 统计。31 个生产文件从 10,193 行降至 9,847 行，扣除空行和整行注释后从 8,656 行降至 8,361 行。6 个测试及测试配置文件单列。
+按 `git diff --numstat 92d724b32 589948f4b -- third_party/ascend` 统计。31 个生产文件从 10,193 行降至 9,847 行，扣除空行和整行注释后从 8,656 行降至 8,361 行。8 个测试及测试配置文件新增 336 行、删除 7 行。源码和测试共新增 3,313 行、删除 3,330 行。设计文档另增 396 行，含文档合计净增 379 行。
 
 | 本机检查 | 结果 |
 | --- | --- |
@@ -371,4 +371,26 @@ git status --short
 | Python | 第一阶段与本轮各有 269 项纯主机测试通过。另有相同 22 项依赖本地缺失的 Triton 绑定。回放基线原生报告中适用于重写准入的 920 个 VV 和 160 个 CV 请求，准入结果、拒绝原因及对应证据一致 |
 | 格式 | 变更文件通过 clang-format、YAPF、Python 语法检查和 `git diff --check` |
 
-**尚待验收。** 需要在独立 Ascend 环境链接本轮 `libtriton` 与 `triton-opt`，运行原生单测、完整主机 pytest、lit、1,944 组原生报告和 TTIR 对比以及 VV/CV 设备回归。新用例覆盖 SCF 回边多轮传播、仿射抵消与限额、共享多根菱形、同值双槽、跨分支捕获的列布局回退。回放旧报告只检验 Python 对同一输入的处理。
+### 9.1 独立编译和回归
+
+2026 年 12 月 18 日，在第 8.1 节的 Ascend 950 环境中，使用独立构建树增量重编并链接 `libtriton.so`、`triton-opt` 和原生测试，随后完成 CMake 的 `all` 目标。启用断言和 `TRITON_BUILD_UT`，关闭 Proton。39 个生产及测试文件逐一通过 SHA-256 校验。再次配置和构建后，库、两处 `triton-opt` 和打包的 4 个 Python 文件校验值均未变化。
+
+| 验证范围 | 结果 |
+| --- | --- |
+| Ascend CTest | 197 个注册入口全部通过，含单独执行的 SCF、workspace、effect、affine 4 个目标。CTest 也会注册部分 GTest 的细分用例 |
+| 主机 pytest | 8 个文件，基线和候选各 635 项通过。两侧分别绑定各自源码、原生库和缓存，使用同一套 Python 测试 |
+| Ascend lit | 相关 24 项全部通过。扩展至全部 466 项，463 项通过，3 项 `ProtonToHIVM` 声明需要 Proton，本次配置不支持 |
+| 原生 TTIR | 对同一输入重复解析，分析和未改写请求均保持输入不变。两版均通过 MLIR 验证，注册表、完整报告和输出 TTIR 文本逐字节相同 |
+| UBSan 循环差分 | 两版分别编译，14,336 组的分布、分块、调度或拒绝原因逐字节相同 |
+| Ascend 950 真机 | 候选用新缓存运行完整 `test_block_batching_e2e.py`，124 项通过，0 失败，0 跳过。覆盖 VV、CV、内存视图和静态拒绝复用 |
+
+**差分口径。** 27 个原始样例加上 `vv-lanes`、`vv-pointwise-region` 和 3 个拒绝场景，分别组合 4 个轴（−1、0、1、2）、6 个 factor（1、2、3、8、64、65）和 3 个入口或策略（`analyze`、`semantic_only`、`auto`）。总计 2,304 组，包含首次校验的 1,944 组。两轮使用同一输入文件路径复核，保留 TTIR 中的源位置。
+
+| 类型 | 已改写 | 仅分析 | 拒绝 | 禁用 | 总计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| VV | 288 | 144 | 1,188 | 324 | 1,944 |
+| CV | 48 | 24 | 228 | 60 | 360 |
+
+**新增覆盖。** 主机及 IR 测试覆盖 SCF 回边多轮传播、仿射抵消与限额、共享多根菱形、同值双槽、跨分支捕获的列布局回退。[真机循环用例](../../third_party/ascend/unittest/pytest_ut/test_block_batching_e2e.py#L635) 让 7 个 program 以 factor 3 合并，循环归纳变量为 i64，最后一轮仅剩 1 个有效元素。断言合并实际生效、网格变为 3、读写均采用 `MemoryView`、计算结果精确相同且前后保护区不变。
+
+**复测记录。** 上游 CMake 会递归扫描构建目录的 `test/`。Ascend lit 生成的子目录曾导致再次配置时注册重名目标。`ff0337fdc` 将输出独立到 `test-ascend/`，全量 lit 后已重新配置并构建通过。另有 3 个成本模型测试入口因 `CCACHE_BASEDIR` 改写 `__FILE__`，从错误的相对路径读取配置。仅对该测试目标关闭 ccache 重编，校验源码不变后重跑全部 CTest 通过。设备测试前后健康状态均为 OK，同时保留了已有的 HBMA RAS 事件 `80F38003`。本次只验证功能和等价性，未测性能和其他硬件。
