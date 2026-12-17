@@ -1,68 +1,12 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/MathExtras.h"
 #include <utility>
 namespace mlir::triton::cfg {
 namespace {
 using E = BatchExprRef;
 using K = BatchExpr;
 } // namespace
-bool BatchAffineForm::Coefficient::addScaled(const Coefficient &other,
-                                             int64_t scale) {
-  int64_t value;
-  if (llvm::MulOverflow(other.constant, scale, value) ||
-      llvm::AddOverflow(constant, value, constant))
-    return false;
-  for (auto [atom, coefficient] : other.parameters) {
-    if (llvm::MulOverflow(coefficient, scale, value) ||
-        llvm::AddOverflow(parameters[atom], value, parameters[atom]))
-      return false;
-    if (!parameters[atom])
-      parameters.erase(atom);
-  }
-  return parameters.size() <= 32;
-}
-std::optional<BatchAffineForm::Coefficient>
-BatchAffineForm::Coefficient::multiply(const Coefficient &other) const {
-  if (!parameters.empty() && !other.parameters.empty())
-    return std::nullopt;
-  Coefficient result;
-  bool ok = parameters.empty() ? result.addScaled(other, constant)
-                               : result.addScaled(*this, other.constant);
-  return ok ? std::optional<Coefficient>(result) : std::nullopt;
-}
-std::optional<BatchAffineForm::Coefficient>
-BatchAffineForm::Coefficient::divide(int64_t divisor) const {
-  if (divisor <= 0 || constant % divisor)
-    return std::nullopt;
-  Coefficient result{constant / divisor, {}};
-  for (auto [atom, coefficient] : parameters) {
-    if (coefficient % divisor)
-      return std::nullopt;
-    result.parameters[atom] = coefficient / divisor;
-  }
-  return result;
-}
-BatchExprRef BatchAffineForm::Coefficient::expression() const {
-  BatchExprRef result = BatchExpr::leaf(BatchExpr::Constant, constant, 64);
-  for (auto [atom, coefficient] : parameters) {
-    auto [kind, id, bits] = atom;
-    BatchExprRef term = BatchExpr::leaf(kind, id, bits);
-    if (bits != 64)
-      term = BatchExpr::node(BatchExpr::ExtSI, 64, term, {}, bits);
-    if (coefficient != 1)
-      term = BatchExpr::node(
-          BatchExpr::Mul, 64, term,
-          BatchExpr::leaf(BatchExpr::Constant, coefficient, 64));
-    if (result->kind == BatchExpr::Constant && result->value == 0)
-      result = term;
-    else
-      result = BatchExpr::node(BatchExpr::Add, 64, result, term);
-  }
-  return result;
-}
-
 bool BatchAffineForm::symbolic() const {
   return !offset.parameters.empty() ||
          llvm::any_of(terms, [](const auto &term) {

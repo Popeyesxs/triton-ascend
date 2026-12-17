@@ -15,6 +15,23 @@ using E = BatchExprRef;
 using K = BatchExpr;
 using Key = BatchAffineForm::Key;
 using Coefficient = BatchAffineForm::Coefficient;
+E toBatchExpr(const Coefficient &c) {
+  E result = K::leaf(K::Constant, c.constant, 64);
+  for (auto [atom, coefficient] : c.parameters) {
+    auto [kind, id, bits] = atom;
+    E term = K::leaf(kind, id, bits);
+    if (bits != 64)
+      term = K::node(K::ExtSI, 64, term, {}, bits);
+    if (coefficient != 1)
+      term = K::node(K::Mul, 64, term, K::leaf(K::Constant, coefficient, 64));
+    if (result->kind == K::Constant && result->value == 0)
+      result = term;
+    else
+      result = K::node(K::Add, 64, result, term);
+  }
+  return result;
+}
+
 bool contains(E e, K::Kind kind, int64_t id = -1) {
   if (!e)
     return false;
@@ -269,8 +286,8 @@ planBatchLayouts(const BatchRewriteWorkspace &scope, int axis, int64_t factor) {
           continue;
         }
         plan.symbolic = address->symbolic();
-        plan.elementOrigin = origin->expression();
-        plan.elementStride = stride->expression();
+        plan.elementOrigin = toBatchExpr(*origin);
+        plan.elementStride = toBatchExpr(*stride);
         // Unit-stride columns can use the same closed pointwise-region map
         // with dynamic row pitches. The emitter preserves those pitches and
         // publishes guards for every new wide address intermediate. Keep
@@ -318,7 +335,7 @@ planBatchLayouts(const BatchRewriteWorkspace &scope, int axis, int64_t factor) {
           // New wide scalar operations use the same layout guard contract.
           plan.symbolic |= uniformDivision;
           int64_t c = scaled->constant;
-          plan.restTerms.push_back({kind, id, scaled->expression(), divisor});
+          plan.restTerms.push_back({kind, id, toBatchExpr(*scaled), divisor});
           magnitude += (__int128(INT32_MAX) + 1) * (c < 0 ? -__int128(c) : c);
         }
         for (auto predicate : predicates)

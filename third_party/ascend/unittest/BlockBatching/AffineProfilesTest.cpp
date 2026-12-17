@@ -1,4 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+#include "TritonToGraph/Analysis/AffineCoefficient.h"
 #include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "TritonToGraph/BlockBatching/BatchLoopLegality.h"
 #include <cassert>
@@ -8,7 +9,55 @@ using namespace mlir::triton::cfg;
 using K = BatchExpr;
 using Profile = BatchAffineForm::Profile;
 
+// The reusable coefficient accepts arbitrary symbols and a caller-chosen cap.
+static void checkCoefficients() {
+  using C = mlir::triton::graph::AffineCoefficient<unsigned, 1>;
+  C stride{6, {{7, -4}}}, half{3, {{7, -2}}};
+  assert(stride.divide(2) == half && !stride.divide(3) && !stride.divide(0));
+  assert(half.multiply(C{2, {}}) == stride && !half.multiply(half));
+  assert(stride.addScaled(half, -2) && stride.isZero());
+  C alias = half;
+  assert(alias.addScaled(alias, -1) && alias.isZero());
+  assert(!half.addScaled(C{0, {{8, 1}}}, 1));
+  C large{0, {{7, INT64_MAX}}};
+  assert(!large.multiply(C{2, {}}));
+}
+
+static void checkLoopDistributions() {
+  auto c = [](int64_t n) { return K::leaf(K::Constant, n, 32); };
+  auto pid = K::leaf(K::Program, 0, 32);
+  auto grid = K::leaf(K::Grid, 0, 32);
+  BatchLoopFact loop{7,
+                     32,
+                     K::node(K::Mul, 32, pid, c(4)),
+                     c(128),
+                     K::node(K::Mul, 32, grid, c(4)),
+                     true};
+  auto check = [&](BatchLogicalAxis::Distribution distribution, int64_t chunk,
+                   BatchSchedule schedule) {
+    auto proof = normalizeBatchLoopCoordinates(loop, 0);
+    assert(proof.hasValue());
+    auto axis = std::move(proof).takeValue();
+    assert(axis.distribution == distribution && axis.chunk == chunk);
+    assert(selectBatchLoopLowering(&loop, &axis, 3) == schedule);
+  };
+  check(BatchLogicalAxis::Cyclic, 4, BatchSchedule::SequentialIterations);
+  loop.step = K::node(K::Mul, 32, grid, c(2));
+  assert(!normalizeBatchLoopCoordinates(loop, 0).hasValue());
+
+  loop.step = c(1);
+  auto next = K::node(K::Add, 32, pid, c(1));
+  loop.upper = K::node(K::MinSI, 32, K::node(K::Mul, 32, next, c(4)), c(128));
+  check(BatchLogicalAxis::Blocked, 1, BatchSchedule::ProgramLanes);
+  loop.lower = c(0);
+  assert(!normalizeBatchLoopCoordinates(loop, 0).hasValue());
+  loop.upper = c(128);
+  check(BatchLogicalAxis::Blocked, 1, BatchSchedule::SequentialIterations);
+}
+
 int main() {
+  checkCoefficients();
+  checkLoopDistributions();
   auto value = [](int64_t n) { return K::leaf(K::Constant, n, 64); };
   auto arg = K::leaf(K::Argument, 1, 32);
   auto pid = K::leaf(K::Program, 0, 32);

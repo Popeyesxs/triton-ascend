@@ -1,12 +1,12 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_AFFINE_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_AFFINE_H
+#include "TritonToGraph/Analysis/AffineCoefficient.h"
 #include "TritonToGraph/BlockBatching/BatchExpr.h"
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <tuple>
-#include <utility>
 namespace mlir::triton::cfg {
 // Which leaf kinds count as free variables. Every other leaf fails the
 // decomposition, so widening this set can only turn failures into successes,
@@ -31,19 +31,9 @@ inline constexpr BatchLeafMask kBatchLoopLeaves =
 struct BatchAffineForm {
   enum class Profile { Integer, Parameter };
   using Key = std::tuple<BatchExpr::Kind, int64_t, int64_t>;
-  struct Coefficient {
-    using Atom = std::tuple<BatchExpr::Kind, int64_t, unsigned>;
-    int64_t constant = 0;
-    std::map<Atom, int64_t> parameters;
-    bool isZero() const { return constant == 0 && parameters.empty(); }
-    bool operator==(const Coefficient &other) const {
-      return constant == other.constant && parameters == other.parameters;
-    }
-    bool addScaled(const Coefficient &other, int64_t scale);
-    std::optional<Coefficient> multiply(const Coefficient &other) const;
-    std::optional<Coefficient> divide(int64_t divisor) const;
-    BatchExprRef expression() const;
-  };
+  using Coefficient =
+      graph::AffineCoefficient<std::tuple<BatchExpr::Kind, int64_t, unsigned>,
+                               32>;
   Coefficient offset;
   std::map<Key, Coefficient> terms;
   bool symbolic() const;
