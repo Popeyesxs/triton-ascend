@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
+#include "TritonToGraph/Analysis/SCFValueFlow.h"
 #include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -64,11 +65,9 @@ LogicalResult BatchAnalyzer::analyzeVariation(
             (!branch.getElseRegion().empty() &&
              !branch.getElseRegion().hasOneBlock()))
           return reject(&op, "UNSUPPORTED_REGION_SHAPE");
-        if (!self(self, branch.getThenRegion().front(), depth + 1))
-          return false;
-        if (!branch.getElseRegion().empty() &&
-            !self(self, branch.getElseRegion().front(), depth + 1))
-          return false;
+        for (Region &region : branch->getRegions())
+          if (!region.empty() && !self(self, region.front(), depth + 1))
+            return false;
         if (branch.getNumResults()) {
           for (auto [result, a, b] :
                llvm::zip(branch.getResults(), branch.thenYield().getOperands(),
@@ -78,53 +77,20 @@ LogicalResult BatchAnalyzer::analyzeVariation(
         continue;
       }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
-        // Delegate program-dependent bounds to the form and coordinate checks
-        // in BatchLoopForm.h and BatchLoopSchedule.h. They recognize the
-        // supported distributions. Any varying bound or step is owned by gate
-        // 0, so accepting it here cannot bypass the later legality checks.
         if (!provenPositiveStep(loop.getStep()))
           return reject(&op, "UNPROVEN_POSITIVE_LOOP_STEP");
         if (loop.getNumRegionIterArgs() > 128)
           return reject(&op, "ANALYSIS_BUDGET_EXCEEDED");
-        // A program-axis loop's induction value varies across semantic lanes;
-        // an ordinary loop's does not.
-        //
-        // The rebuilt scf.for still uses scalar bounds and a scalar induction
-        // variable. This flag describes its body: lane u processes iv + u*R,
-        // so derived indices need a lane axis for the wide-memory bridge.
-        // retileBatchLoopBounds computes scalar bounds separately from this
-        // map.
-        //
-        // Use the same criterion as gate 0: any bound or step varies with the
-        // selected program axis.
-        record(loop.getInductionVar(),
-               workspace.isVarying(loop.getLowerBound()) ||
-                   workspace.isVarying(loop.getUpperBound()) ||
-                   workspace.isVarying(loop.getStep()));
-        for (auto [arg, init] :
-             llvm::zip(loop.getRegionIterArgs(), loop.getInitArgs()))
-          record(arg, workspace.isVarying(init));
-        bool stable = false;
-        for (unsigned round = 0; round <= loop.getNumRegionIterArgs();
-             ++round) {
-          if (!self(self, *loop.getBody(), depth + 1))
-            return false;
-          stable = true;
-          for (auto [arg, value] :
-               llvm::zip(loop.getRegionIterArgs(), loop.getYieldedValues())) {
-            if (workspace.isVarying(value) && !workspace.isVarying(arg)) {
-              record(arg, true);
-              stable = false;
-            }
-          }
-          if (stable)
-            break;
-        }
-        if (!stable)
+        // A varying bound makes the semantic IV vary. The form and
+        // coordinate checks decide whether scalar retiled bounds are legal.
+        auto varies = [&](Value v) { return workspace.isVarying(v); };
+        record(loop.getInductionVar(), varies(loop.getLowerBound()) ||
+                                           varies(loop.getUpperBound()) ||
+                                           varies(loop.getStep()));
+        if (failed(graph::propagateSCFLoopFlag(
+                loop, varies, record,
+                [&](Block &nested) { return self(self, nested, depth + 1); })))
           return reject(&op, "LOOP_VARIATION_DID_NOT_CONVERGE");
-        for (auto [result, arg] :
-             llvm::zip(loop.getResults(), loop.getRegionIterArgs()))
-          record(result, workspace.isVarying(arg));
         continue;
       }
       if (isa<triton::ReduceOp, triton::ScanOp>(op))
@@ -175,9 +141,9 @@ bool cvLoopNeedsZeroTripGuard(scf::ForOp loop) {
     }
     return false;
   };
-  auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
-  for (auto [result, arg, end] : llvm::zip(
-           loop.getResults(), loop.getRegionIterArgs(), yield.getOperands())) {
+  for (auto [result, arg, end] :
+       llvm::zip(loop.getResults(), loop.getRegionIterArgs(),
+                 loop.getYieldedValues())) {
     if (!result.use_empty() && !recurrent(recurrent, end, arg, 0))
       return true;
   }

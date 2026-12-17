@@ -15,21 +15,8 @@ BatchResult<BatchLogicalAxis> reject(const char *reason) {
       {reason, "loop_coordinates", {}, {}, {}, {}});
 }
 
-// The coefficient of exactly one named leaf, when the form holds nothing else.
-// "Nothing else" is the point: p*16 + arg is not a shape we can scale, and
-// silently ignoring the extra term would scale the wrong thing.
-std::optional<int64_t> soleCoefficient(const BatchAffineForm &form,
-                                       K::Kind kind, int64_t id) {
-  if (form.offset.constant != 0 || form.terms.size() != 1)
-    return std::nullopt;
-  const auto &[key, coefficient] = *form.terms.begin();
-  if (std::get<0>(key) != kind || std::get<1>(key) != id)
-    return std::nullopt;
-  return coefficient.constant;
-}
-
-// Look through integer extensions. TTIR pid and rows_per_program values
-// can each be wrapped in arith.extsi; strip those wrappers before matching.
+// Look through extensions only at the matched operator. Preserve the
+// original width expression for structural equality at both segment ends.
 const BatchExprRef &stripWidening(const BatchExprRef &e) {
   const BatchExprRef *cursor = &e;
   while (*cursor &&
@@ -38,63 +25,41 @@ const BatchExprRef &stripWidening(const BatchExprRef &e) {
   return *cursor;
 }
 
-// Match p*R in either operand order and return R. R need only be uniform:
-// it can be a constant or a runtime value, such as rows_per_program in
-// rms_norm_backward. Use structural matching because that product need
-// not fit batchLinearForm.
-std::optional<BatchExprRef> matchProgramTimesWidth(const BatchExprRef &e,
-                                                   int gridAxis) {
-  const BatchExprRef &root = stripWidening(e);
-  if (!root || root->kind != K::Mul)
-    return std::nullopt;
-  for (auto [maybeProgram, maybeWidth] :
-       {std::pair{root->lhs, root->rhs}, std::pair{root->rhs, root->lhs}}) {
-    const BatchExprRef &program = stripWidening(maybeProgram);
-    if (program && program->kind == K::Program && program->value == gridAxis &&
-        BatchExpr::isLaneUniform(maybeWidth, gridAxis))
-      return maybeWidth;
-  }
-  return std::nullopt;
+template <typename Matches>
+BatchExprRef otherOperand(const BatchExprRef &e, K::Kind kind,
+                          Matches matches) {
+  const auto &op = stripWidening(e);
+  if (!op || op->kind != kind)
+    return {};
+  if (matches(op->lhs))
+    return op->rhs;
+  return matches(op->rhs) ? op->lhs : BatchExprRef{};
 }
 
-// A segment end is uniform or min((p+1)*R, uniform expression).
-// The latter includes min((pid+1)*rows_per_program, n_rows), as used by
-// the blocked-distribution positive cases.
-bool matchSegmentUpper(const BatchExprRef &upper, const BatchExprRef &width,
-                       int gridAxis) {
-  if (BatchExpr::isLaneUniform(upper, gridAxis))
-    return true;
-  const BatchExprRef &root = stripWidening(upper);
-  if (!root || root->kind != K::MinSI)
+// Blocked bounds are either uniform or p*R to min((p+1)*R, cap).
+// A uniform upper bound is also legal with a per-program lower bound.
+bool hasBlockedBounds(const BatchLoopFact &loop, int axis) {
+  auto uniform = [axis](const BatchExprRef &v) {
+    return K::isLaneUniform(v, axis);
+  };
+  auto program = [axis](const BatchExprRef &v) {
+    const auto &p = stripWidening(v);
+    return p && p->kind == K::Program && p->value == axis;
+  };
+  if (uniform(loop.lower))
+    return uniform(loop.upper);
+  auto width = otherOperand(loop.lower, K::Mul, program);
+  if (!uniform(width))
     return false;
-  for (auto [maybeEnd, maybeCap] :
-       {std::pair{root->lhs, root->rhs}, std::pair{root->rhs, root->lhs}}) {
-    if (!BatchExpr::isLaneUniform(maybeCap, gridAxis))
-      continue;
-    const BatchExprRef &end = stripWidening(maybeEnd);
-    if (!end || end->kind != K::Mul)
-      continue;
-    for (auto [maybeNext, maybeWidth] :
-         {std::pair{end->lhs, end->rhs}, std::pair{end->rhs, end->lhs}}) {
-      // Use the same width as the segment start; otherwise adjacent segments
-      // could overlap or leave gaps.
-      if (!batchExprEquivalent(maybeWidth, width))
-        continue;
-      const BatchExprRef &next = stripWidening(maybeNext);
-      if (!next || next->kind != K::Add)
-        continue;
-      for (auto [maybeProgram, maybeOne] :
-           {std::pair{next->lhs, next->rhs}, std::pair{next->rhs, next->lhs}}) {
-        const BatchExprRef &program = stripWidening(maybeProgram);
-        const BatchExprRef &one = stripWidening(maybeOne);
-        if (program && program->kind == K::Program &&
-            program->value == gridAxis && one && one->kind == K::Constant &&
-            one->value == 1)
-          return true;
-      }
-    }
-  }
-  return false;
+  if (uniform(loop.upper))
+    return true;
+  auto end = otherOperand(loop.upper, K::MinSI, uniform);
+  auto next = otherOperand(end, K::Mul, [&](const BatchExprRef &v) {
+    return batchExprEquivalent(width, v);
+  });
+  auto increment = otherOperand(next, K::Add, program);
+  const auto &one = stripWidening(increment);
+  return one && one->kind == K::Constant && one->value == 1;
 }
 } // namespace
 
@@ -124,50 +89,34 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
   if (!loop.lower || !loop.upper || !loop.step || gridAxis < 0)
     return reject("UNPROVEN_LOOP_COALESCING");
 
-  // Gate 1: prove a positive step. Cyclic G*R need not be constant, but
+  // Prove a positive step. Cyclic G*R need not be constant, but
   // num_programs >= 1 allows a positive lower bound for its range.
   if (!batchLoopHasProvenPositiveStep(loop))
     return reject("UNPROVEN_POSITIVE_LOOP_STEP");
 
-  // Gate 2: a constant positive step gives blocked distribution. Folded
-  // lane u represents original program g*F+u and must retain its segment.
-  // Accept only these bound forms:
-  //   U: both bounds are uniform; all F lanes run the same loop.
-  //   S: lower is p*R; upper is uniform or min((p+1)*R, uniform), with
-  //      the same R at both ends.
-  // Reject all other forms. Keeping arbitrary bounds and multiplying the
-  // step by F belongs to an unfolded scheme, not this grid /= F mapping.
   if (batchLoopConstantStep(loop)) {
-    bool ok =
-        BatchExpr::isLaneUniform(loop.lower, gridAxis)
-            ? BatchExpr::isLaneUniform(loop.upper, gridAxis)
-            : [&] {
-                auto width = matchProgramTimesWidth(loop.lower, gridAxis);
-                return width && matchSegmentUpper(loop.upper, *width, gridAxis);
-              }();
-    if (!ok)
+    if (!hasBlockedBounds(loop, gridAxis))
       return reject("UNPROVEN_LANE_SEGMENT_BOUND");
     return BatchResult<BatchLogicalAxis>::success(
         {BatchLogicalAxis::Blocked, loop.id, gridAxis, 1});
   }
 
-  // Gate 3: cyclic distribution requires lower = p*R and step = G*R with
-  // the same R. R is the rows per iteration; batching expands the chunk to
-  // R*F.
+  // Cyclic distribution needs exactly p*R and G*R with the same R.
+  // Charge both expressions to the same budget, including rejected terms.
   unsigned budget = kBudget;
-  auto origin =
-      BatchAffineForm::fromExpr(loop.lower, budget, kBatchLoopLeaves,
-                                BatchAffineForm::Profile::Integer, -1);
-  auto stride =
-      BatchAffineForm::fromExpr(loop.step, budget, kBatchLoopLeaves,
-                                BatchAffineForm::Profile::Integer, -1);
-  if (!origin || !stride)
-    return reject("UNPROVEN_LOOP_COALESCING");
-  auto perProgram = soleCoefficient(*origin, K::Program, gridAxis);
-  auto perStep = soleCoefficient(*stride, K::Grid, gridAxis);
-  // No separate R >= 1 check is needed: soleCoefficient proves step = G*R,
-  // G >= 1, and gate 1 already proved a positive step. Together these imply
-  // R >= 1.
+  auto soleCoefficient = [&](const BatchExprRef &e,
+                             K::Kind kind) -> std::optional<int64_t> {
+    auto form = BatchAffineForm::fromExpr(
+        e, budget, kBatchLoopLeaves, BatchAffineForm::Profile::Integer, -1);
+    if (!form || !form->offset.isZero() || form->terms.size() != 1)
+      return std::nullopt;
+    const auto &[key, coefficient] = *form->terms.begin();
+    if (key != BatchAffineForm::Key{kind, gridAxis, 0})
+      return std::nullopt;
+    return coefficient.constant;
+  };
+  auto perProgram = soleCoefficient(loop.lower, K::Program);
+  auto perStep = soleCoefficient(loop.step, K::Grid);
   if (!perProgram || !perStep || *perProgram != *perStep)
     return reject("UNPROVEN_LOOP_COALESCING");
 

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <utility>
 
 namespace mlir::triton::graph {
 /// A constant plus a bounded linear combination of opaque symbols.
@@ -53,6 +54,63 @@ template <typename Symbol, unsigned MaxParameters> struct AffineCoefficient {
       result.parameters[atom] = coefficient / divisor;
     }
     return result;
+  }
+};
+
+/// Sparse affine form over independent variables. The caller decides whether
+/// a cancelled term still records a variable. Discard the form on failure.
+template <typename Variable, typename Scalar> struct AffineForm {
+  using Key = Variable;
+  using Coefficient = Scalar;
+  Coefficient offset;
+  std::map<Key, Coefficient> terms;
+
+  bool symbolic() const {
+    if (!offset.parameters.empty())
+      return true;
+    for (const auto &term : terms)
+      if (!term.second.parameters.empty())
+        return true;
+    return false;
+  }
+
+  bool addScaled(const AffineForm &other, int64_t scale, bool dropZeros) {
+    if (this == &other)
+      return addScaled(AffineForm(other), scale, dropZeros);
+    if (!offset.addScaled(other.offset, scale))
+      return false;
+    for (const auto &[key, coefficient] : other.terms) {
+      auto &term = terms[key];
+      if (!term.addScaled(coefficient, scale))
+        return false;
+      if (dropZeros && term.isZero())
+        terms.erase(key);
+    }
+    return true;
+  }
+
+  bool multiply(AffineForm rhs, bool dropZeros) {
+    if (!rhs.terms.empty()) {
+      if (!terms.empty())
+        return false;
+      std::swap(*this, rhs);
+    }
+    auto product = offset.multiply(rhs.offset);
+    if (!product)
+      return false;
+    offset = std::move(*product);
+    for (auto it = terms.begin(); it != terms.end();) {
+      auto scaled = it->second.multiply(rhs.offset);
+      if (!scaled)
+        return false;
+      if (dropZeros && scaled->isZero()) {
+        it = terms.erase(it);
+      } else {
+        it->second = std::move(*scaled);
+        ++it;
+      }
+    }
+    return true;
   }
 };
 } // namespace mlir::triton::graph

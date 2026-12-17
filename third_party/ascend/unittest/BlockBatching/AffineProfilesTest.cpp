@@ -21,6 +21,16 @@ static void checkCoefficients() {
   assert(!half.addScaled(C{0, {{8, 1}}}, 1));
   C large{0, {{7, INT64_MAX}}};
   assert(!large.multiply(C{2, {}}));
+
+  using Form = mlir::triton::graph::AffineForm<char, C>;
+  Form x{{1, {}}, {{'x', {2, {}}}}};
+  Form scale{{0, {{7, 3}}}, {}};
+  assert(scale.multiply(x, true) && scale.symbolic());
+  assert(scale.offset.parameters.at(7) == 3);
+  assert(scale.terms.at('x').parameters.at(7) == 6);
+  assert(!x.multiply(x, true));
+  assert(x.addScaled(x, -1, false) && x.terms.at('x').isZero());
+  assert(x.multiply(Form{}, true) && x.terms.empty());
 }
 
 static void checkLoopDistributions() {
@@ -49,6 +59,14 @@ static void checkLoopDistributions() {
   auto next = K::node(K::Add, 32, pid, c(1));
   loop.upper = K::node(K::MinSI, 32, K::node(K::Mul, 32, next, c(4)), c(128));
   check(BatchLogicalAxis::Blocked, 1, BatchSchedule::ProgramLanes);
+  loop.lower = K::node(K::Mul, 32, c(4), pid);
+  next = K::node(K::Add, 32, c(1), pid);
+  loop.upper = K::node(K::MinSI, 32, c(128), K::node(K::Mul, 32, c(4), next));
+  check(BatchLogicalAxis::Blocked, 1, BatchSchedule::ProgramLanes);
+  loop.lower = K::node(K::Mul, 32, c(8), pid);
+  auto mismatch = normalizeBatchLoopCoordinates(loop, 0);
+  assert(!mismatch.hasValue() &&
+         mismatch.diagnostic().reason == "UNPROVEN_LANE_SEGMENT_BOUND");
   loop.lower = c(0);
   assert(!normalizeBatchLoopCoordinates(loop, 0).hasValue());
   loop.upper = c(128);
@@ -74,6 +92,13 @@ int main() {
   // layout proofs cancel it before multiplying sparse coordinate expressions.
   assert(prove(sub, Profile::Integer)->terms.size() == 1);
   assert(prove(sub, Profile::Parameter)->terms.empty());
+  auto many = value(0);
+  for (int i = 0; i < 32; ++i)
+    many = K::node(K::Add, 64, many, K::leaf(K::Coordinate, i, 32));
+  assert(prove(many, Profile::Parameter)->terms.size() == 32);
+  many = K::node(K::Add, 64, many, pid);
+  assert(!prove(many, Profile::Parameter));
+  assert(prove(many, Profile::Integer)->terms.size() == 33);
   auto scaled = K::node(K::Mul, 64, pid, arg);
   auto symbolic = prove(scaled, Profile::Parameter);
   assert(symbolic && symbolic->symbolic() && symbolic->terms.size() == 1);

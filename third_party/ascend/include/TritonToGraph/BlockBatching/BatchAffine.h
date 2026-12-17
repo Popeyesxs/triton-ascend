@@ -4,7 +4,6 @@
 #include "TritonToGraph/Analysis/AffineCoefficient.h"
 #include "TritonToGraph/BlockBatching/BatchExpr.h"
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <tuple>
 namespace mlir::triton::cfg {
@@ -28,15 +27,12 @@ inline constexpr BatchLeafMask kBatchLoopLeaves =
     kBatchLayoutLeaves | batchLeaf(BatchExpr::Induction);
 // Parameters retain their bit width. Coordinate keys retain the quotient or
 // remainder divisor.
-struct BatchAffineForm {
+struct BatchAffineForm
+    : graph::AffineForm<
+          std::tuple<BatchExpr::Kind, int64_t, int64_t>,
+          graph::AffineCoefficient<
+              std::tuple<BatchExpr::Kind, int64_t, unsigned>, 32>> {
   enum class Profile { Integer, Parameter };
-  using Key = std::tuple<BatchExpr::Kind, int64_t, int64_t>;
-  using Coefficient =
-      graph::AffineCoefficient<std::tuple<BatchExpr::Kind, int64_t, unsigned>,
-                               32>;
-  Coefficient offset;
-  std::map<Key, Coefficient> terms;
-  bool symbolic() const;
   static std::optional<BatchAffineForm> fromExpr(const BatchExprRef &e,
                                                  unsigned &budget,
                                                  BatchLeafMask leaves,

@@ -19,20 +19,6 @@ using Interval = std::pair<int64_t, int64_t>;
 // rejects anything larger, and the runtime guard checks it again per launch.
 constexpr int64_t kGridMax = 2147483647;
 
-bool isBoolean(K::Kind kind) {
-  switch (kind) {
-  case K::True:
-  case K::False:
-  case K::And:
-  case K::SLT:
-  case K::ULT:
-  case K::EQ:
-    return true;
-  default:
-    return false;
-  }
-}
-
 // Reinterpret the low `sourceBits` of a sign-stored value as unsigned. Done in
 // unsigned arithmetic throughout: 1 << 63 and INT64_MIN + x are both undefined.
 std::optional<int64_t> zeroExtend(int64_t value, unsigned sourceBits) {
@@ -57,7 +43,7 @@ bool fitsInBits(const Interval &span, unsigned bits) {
 } // namespace
 
 std::optional<int64_t> BatchExpr::constant(const BatchExprRef &e) {
-  if (!e || isBoolean(e->kind))
+  if (!e)
     return std::nullopt;
   switch (e->kind) {
   case K::Constant:
@@ -109,7 +95,7 @@ std::optional<int64_t> BatchExpr::constant(const BatchExprRef &e) {
 }
 
 std::optional<Interval> BatchExpr::rangeOf(const BatchExprRef &e) {
-  if (!e || isBoolean(e->kind))
+  if (!e)
     return std::nullopt;
   switch (e->kind) {
   case K::Constant:
@@ -253,11 +239,8 @@ bool BatchExpr::isLaneUniform(const BatchExprRef &e, unsigned mergeAxis) {
   default:
     break;
   }
-  if (!e->lhs)
-    return false;
-  if (!isLaneUniform(e->lhs, mergeAxis))
-    return false;
-  return !e->rhs || isLaneUniform(e->rhs, mergeAxis);
+  return isLaneUniform(e->lhs, mergeAxis) &&
+         (!e->rhs || isLaneUniform(e->rhs, mergeAxis));
 }
 
 std::optional<int64_t> batchLoopConstantStep(const BatchLoopFact &loop) {
@@ -276,24 +259,26 @@ bool batchLoopBoundsAreLaneUniform(const BatchLoopFact &loop,
          BatchExpr::isLaneUniform(loop.step, mergeAxis);
 }
 
+// Compute in a widened domain even for callers with two signed i64 endpoints.
+static std::optional<int64_t> tripCount(int64_t lower, int64_t upper,
+                                        int64_t step) {
+  if (upper <= lower)
+    return 0;
+  const llvm::APInt lo(128, lower, true), hi(128, upper, true);
+  const llvm::APInt stride(128, step, true);
+  const llvm::APInt trips = (hi - lo + stride - 1).udiv(stride);
+  if (!trips.isSignedIntN(64))
+    return std::nullopt;
+  return trips.getSExtValue();
+}
+
 std::optional<int64_t> batchLoopConstantTripCount(const BatchLoopFact &loop) {
   auto step = batchLoopConstantStep(loop);
   if (!step || *step <= 0)
     return std::nullopt;
   auto lower = BatchExpr::constant(loop.lower);
   auto upper = BatchExpr::constant(loop.upper);
-  if (!lower || !upper)
-    return std::nullopt;
-  if (*upper <= *lower)
-    return 0;
-  // Two signed i64 bounds can span UINT64_MAX. Keep both the subtraction and
-  // ceil-div numerator wide; widening an already evaluated i64 sum is too late.
-  const llvm::APInt lo(128, *lower, true), hi(128, *upper, true);
-  const llvm::APInt stride(128, *step, true);
-  const llvm::APInt trips = (hi - lo + stride - 1).udiv(stride);
-  if (!trips.isSignedIntN(64))
-    return std::nullopt;
-  return trips.getSExtValue();
+  return lower && upper ? tripCount(*lower, *upper, *step) : std::nullopt;
 }
 
 BatchLoopArithmetic batchLoopIterationArithmetic(const BatchLoopFact &loop,
@@ -323,7 +308,7 @@ BatchLoopArithmetic batchLoopIterationArithmetic(const BatchLoopFact &loop,
   if (!lower || !upper || !step)
     return Result::NeedsRuntimeGuard;
 
-  auto trips = batchLoopConstantTripCount(loop);
+  auto trips = tripCount(*lower, *upper, *step);
   if (!trips)
     return Result::Unsafe;
   if (*trips == 0)
