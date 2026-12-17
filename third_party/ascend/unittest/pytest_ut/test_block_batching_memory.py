@@ -330,3 +330,28 @@ def test_row_relative_vector_does_not_expand_unbridged_dataflow(tmp_path, calcul
     assert not any(p['rewritten'] and p['action'] == 'PointwiseRegion'
                    for p in json.loads(report['layout_json'])['accesses'])
     assert module.verify()
+
+
+@pytest.mark.parametrize('requested,selected', [(-1, 0), (2, 2)])
+def test_row_vector_capture_blocks_pointwise_region(tmp_path, requested, selected):
+    # The load has a same-block consumer and a use captured by a nested block.
+    # Neither the source probe nor the semantic clone may widen just one path.
+    calculation = '''%square = arith.mulf %v, %v : tensor<4xf32>
+    %cond = arith.cmpi slt, %n, %sx : i32
+    %branch = scf.if %cond -> (tensor<4xf32>) {
+      scf.yield %v : tensor<4xf32>
+    } else {
+      scf.yield %sv : tensor<4xf32>
+    }
+    %out = arith.addf %square, %branch : tensor<4xf32>'''
+    module = parse(tmp_path, row_vector_ir(2, calculation))
+    report = ascend.passes.ttir.rewrite_block_batching(module, 3, requested)
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert report['selected_axis'] == selected
+    assert module.verify()
+    layouts = json.loads(report['layout_json'])['accesses']
+    assert len(layouts) == 2
+    assert all(not plan['rewritten'] and plan['action'] == 'Keep' for plan in layouts), layouts
+    if requested == 2:
+        assert all(plan['reason'] == 'EXPENSIVE_LAYOUT_BRIDGE' for plan in layouts), layouts
+    assert not json.loads(report['guard_json']).get('layout_checks')

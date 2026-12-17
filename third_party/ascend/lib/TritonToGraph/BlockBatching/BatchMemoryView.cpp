@@ -1,15 +1,17 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+#include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchMemoryRewriter.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
-#include "TritonToGraph/BlockBatching/ControlFlowModels.h"
 #include "TritonToGraph/BlockBatching/ElementwiseModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
@@ -20,18 +22,6 @@ using K = BatchExpr;
 bool isConstant(BatchExprRef expression, int64_t value) {
   return expression && expression->kind == K::Constant &&
          expression->value == value;
-}
-
-// Compare expressions node by node. They are not hash-consed, so equal
-// expressions can be distinct objects; pointer equality alone is insufficient.
-bool sameExpression(BatchExprRef a, BatchExprRef b) {
-  if (a == b)
-    return true;
-  if (!a || !b)
-    return false;
-  return a->kind == b->kind && a->bits == b->bits && a->value == b->value &&
-         a->extent == b->extent && sameExpression(a->lhs, b->lhs) &&
-         sameExpression(a->rhs, b->rhs);
 }
 
 // Describe the newly emitted wide arithmetic over the FULL physical tile,
@@ -152,6 +142,12 @@ bool supportedPredicate(BatchExprRef e, int axis, ArrayRef<int64_t> fused) {
   return (!e->lhs || supportedPredicate(e->lhs, axis, fused)) &&
          (!e->rhs || supportedPredicate(e->rhs, axis, fused));
 }
+bool canMaterialize(const BatchLayoutPlan &plan, int axis) {
+  return plan.linearMemoryView && supportedUpper(plan.upper) &&
+         llvm::all_of(plan.residualMasks, [&](const BatchExprRef &mask) {
+           return supportedPredicate(mask, axis, plan.localAxes);
+         });
+}
 // The same closed map covers [N] and [M, N]. Only the final contiguous
 // dimension is widened; other dimensions and scalar row origins are kept.
 bool pointwiseTile(const BatchLayoutPlan &plan) {
@@ -187,16 +183,15 @@ Value BatchMemoryRewriter::upper(BatchExprRef e) {
                ? wide(function.getArgument(originalArgs + e->value))
                : Value{};
   case K::Program:
-    if (e->value < 0 || e->value >= 3)
-      return {};
-    return wide(r.create<triton::GetProgramIdOp>(
-        loc, static_cast<triton::ProgramIDDim>(e->value)));
   case K::ProgramQuotient:
   case K::ProgramRemainder: {
-    if (e->extent <= 0 || e->value < 0 || e->value >= 3)
+    if (e->value < 0 || e->value >= 3 ||
+        (e->kind != K::Program && e->extent <= 0))
       return {};
     Value pid = wide(r.create<triton::GetProgramIdOp>(
         loc, static_cast<triton::ProgramIDDim>(e->value)));
+    if (e->kind == K::Program)
+      return pid;
     Value divisor = constant(e->extent);
     if (e->kind == K::ProgramQuotient)
       return r.create<arith::DivSIOp>(loc, pid, divisor);
@@ -349,66 +344,43 @@ Value BatchMemoryRewriter::reshape(Value v, ArrayRef<int64_t> shape) {
   return r.create<triton::ReshapeOp>(
       loc, RankedTensorType::get(shape, type.getElementType()), v);
 }
-bool BatchMemoryRewriter::tensorShape(Value value) const {
-  auto type = dyn_cast<RankedTensorType>(value.getType());
-  return type && type.getShape() == ArrayRef<int64_t>(semanticShape);
-}
-Attribute BatchMemoryRewriter::uniformConstant(Value value) const {
+BatchMemoryRewriter::UniformInput
+BatchMemoryRewriter::uniformInput(Value value) {
   for (unsigned depth = 0; depth < 64; ++depth) {
-    Operation *op = value.getDefiningOp();
-    if (!op)
-      return {};
-    if (auto c = dyn_cast<arith::ConstantOp>(op)) {
-      if (auto dense = dyn_cast<DenseElementsAttr>(c.getValue()))
-        return dense.isSplat() ? dense.getSplatValue<Attribute>() : Attribute{};
-      return c.getValue();
+    bool scalar = !isa<RankedTensorType>(value.getType());
+    if (auto c = value.getDefiningOp<arith::ConstantOp>()) {
+      Attribute attr = c.getValue();
+      if (auto dense = dyn_cast<DenseElementsAttr>(attr))
+        attr = dense.isSplat() ? dense.getSplatValue<Attribute>() : Attribute{};
+      return {scalar ? value : Value{}, attr};
     }
-    if (!isa<triton::SplatOp, triton::ExpandDimsOp, triton::BroadcastOp,
-             triton::ReshapeOp>(op))
-      return {};
-    value = op->getOperand(0);
-  }
-  return {};
-}
-Value BatchMemoryRewriter::uniformScalar(Value value) const {
-  for (unsigned depth = 0; depth < 64; ++depth) {
-    if (!isa<RankedTensorType>(value.getType()))
-      return value;
+    if (scalar)
+      return {value, {}};
     Operation *op = value.getDefiningOp();
-    if (!op || !isa<triton::SplatOp, triton::ExpandDimsOp, triton::BroadcastOp,
-                    triton::ReshapeOp>(op))
+    if (!isa_and_nonnull<triton::SplatOp, triton::ExpandDimsOp,
+                         triton::BroadcastOp, triton::ReshapeOp>(op))
       return {};
     value = op->getOperand(0);
   }
   return {};
 }
+
+// Prove producer closure once per tensor. Keep the exact uniform source for
+// both the source-axis check and the clone's rematerialization.
 bool BatchMemoryRewriter::supports(Value value) {
   if (!value)
     return false;
-  if (!isa<RankedTensorType>(value.getType()))
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || checked.contains(value))
     return true;
-  if (checked.contains(value))
-    return true;
-  if (!budget || !tensorShape(value))
+  if (!budget || type.getShape() != ArrayRef<int64_t>(semanticShape))
     return false;
   --budget;
   Operation *op = value.getDefiningOp();
   if (!op || op->getBlock() != block)
     return false;
-  if (loads.contains(op)) {
-    checked.insert(value);
-    return true;
-  }
-  if (uniformConstant(value) || uniformScalar(value)) {
-    // Keep uniform computation at its original scalar domain.
-  } else if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
-    auto data = dyn_cast<DenseElementsAttr>(constant.getValue());
-    if (!data || !data.isSplat())
-      return false;
-  } else if (auto splat = dyn_cast<triton::SplatOp>(op)) {
-    if (isa<RankedTensorType>(splat.getSrc().getType()))
-      return false;
-  } else {
+  UniformInput uniform = uniformInput(value);
+  if (!loads.contains(op) && !uniform.scalar && !uniform.literal) {
     const auto *descriptor = lookupBatchOp(op->getName().getStringRef());
     if (!descriptor || descriptor->model != BatchModel::Elementwise ||
         op->getNumRegions() || op->getNumResults() != 1)
@@ -417,76 +389,107 @@ bool BatchMemoryRewriter::supports(Value value) {
       if (!supports(input))
         return false;
   }
-  checked.insert(value);
-  oldOperations.insert(op);
+  checked.try_emplace(value, uniform);
   return true;
 }
-bool BatchMemoryRewriter::closedUsers(Value value,
-                                      llvm::DenseSet<Value> &visited) {
-  if (!visited.insert(value).second)
-    return true;
-  for (Operation *user : value.getUsers()) {
-    if (stores.contains(user)) {
-      if (cast<triton::StoreOp>(user).getValue() != value)
-        return false;
+
+bool BatchMemoryRewriter::proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
+                                            ArrayRef<Operation *> accesses,
+                                            int axis,
+                                            std::optional<int64_t> laneWidth) {
+  // The source probe sees [M,N]. The private clone sees [F,M,N] and
+  // materializes [M,F*N]. The same rule applies to a rank-one tile.
+  for (const auto &plan : plans) {
+    if (plan.action != BatchLayoutPlan::PointwiseRegion)
       continue;
-    }
-    if (user->getNumResults() != 1 || !supports(user->getResult(0)))
+    Operation *op = accesses[plan.accessID];
+    if (!op || op->getBlock() != block || !canMaterialize(plan, axis) ||
+        !pointwiseTile(plan))
       return false;
-    if (!closedUsers(user->getResult(0), visited))
+    if (semanticShape.empty())
+      semanticShape = plan.shape;
+    else if (plan.shape != semanticShape)
+      return false;
+    if (isa<triton::LoadOp>(op))
+      loads.insert(op);
+    else if (isa<triton::StoreOp>(op))
+      stores.insert(op);
+    else
       return false;
   }
-  return true;
-}
-bool BatchMemoryRewriter::proveClosedRegion() {
+  if (semanticShape.empty())
+    return false;
+  if (laneWidth) {
+    regionShape = semanticShape;
+    regionShape.back() *= *laneWidth;
+    semanticShape.insert(semanticShape.begin(), *laneWidth);
+  } else if (loads.empty() || stores.empty())
+    return false;
+
+  // All loads belong to the same immutable block. Follow each SSA edge,
+  // sharing visited results across diamonds and across multiple roots.
+  SmallVector<Value> pending;
+  llvm::DenseSet<Value> visited;
   for (Operation *op : loads) {
-    if (!supports(cast<triton::LoadOp>(op).getOther()))
+    auto load = cast<triton::LoadOp>(op);
+    if (!supports(load.getOther()))
       return false;
-    llvm::DenseSet<Value> visited;
-    if (!closedUsers(op->getResult(0), visited))
-      return false;
+    pending.push_back(load.getResult());
   }
-  for (Operation *op : stores)
-    if (!supports(cast<triton::StoreOp>(op).getValue()))
-      return false;
-  return true;
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    if (!visited.insert(value).second)
+      continue;
+    for (OpOperand &use : value.getUses()) {
+      Operation *user = use.getOwner();
+      if (stores.contains(user)) {
+        // Preserve the store-value test even if the same SSA value is reused.
+        if (cast<triton::StoreOp>(user).getValue() != use.get())
+          return false;
+        continue;
+      }
+      if (user->getNumResults() != 1 || !supports(user->getResult(0)))
+        return false;
+      pending.push_back(user->getResult(0));
+    }
+  }
+  return llvm::all_of(stores, [&](Operation *op) {
+    return supports(cast<triton::StoreOp>(op).getValue());
+  });
 }
 Value BatchMemoryRewriter::materializeRegion(Value value) {
   if (!value || !isa<RankedTensorType>(value.getType()))
     return value;
-  if (Value bound = bindings.lookupGenerated(value))
+  if (Value bound = bindings.lookupOrNull(value))
     return bound;
   Operation *op = value.getDefiningOp();
   // Every tensor from a load must have been bound at its rewrite. Recreating
   // it as an elementwise op would lose its effect identity.
-  if (!op || !checked.contains(value) || loads.contains(op))
+  auto found = checked.find(value);
+  if (!op || found == checked.end() || loads.contains(op))
     return {};
   OpBuilder::InsertionGuard guard(r);
   r.setInsertionPoint(op);
   auto type = RankedTensorType::get(
       regionShape, cast<RankedTensorType>(value.getType()).getElementType());
   Value result;
-  if (Attribute attr = uniformConstant(value)) {
+  if (Attribute attr = found->second.literal) {
     result = r.create<arith::ConstantOp>(
         op->getLoc(), type,
         DenseElementsAttr::get(type, cast<TypedAttr>(attr)));
-  } else if (Value scalar = uniformScalar(value)) {
+  } else if (Value scalar = found->second.scalar) {
     result = r.create<triton::SplatOp>(op->getLoc(), type, scalar);
-  } else if (auto splat = dyn_cast<triton::SplatOp>(op)) {
-    result = r.create<triton::SplatOp>(op->getLoc(), type, splat.getSrc());
   } else {
-    OperationState state(op->getLoc(), op->getName());
-    for (Value input : op->getOperands()) {
-      Value mapped = materializeRegion(input);
-      if (!mapped)
+    // All tensor operands must be bound before MLIR clones this regionless
+    // operation. Scalar inputs deliberately retain their dominating values.
+    for (Value input : op->getOperands())
+      if (!materializeRegion(input))
         return {};
-      state.addOperands(mapped);
-    }
-    state.addTypes(type);
-    state.addAttributes(op->getAttrs());
-    result = r.create(state)->getResult(0);
+    result = r.clone(*op, bindings)->getResult(0);
+    result.setType(type);
+    return result; // clone already populated the mapping for this result.
   }
-  bindings.bindGenerated(value, result, true);
+  bindings.map(value, result);
   return result;
 }
 
@@ -496,48 +499,31 @@ bool BatchMemoryRewriter::probeColumnRegion(triton::FuncOp function,
   auto plans = planBatchLayouts(scope, axis, factor);
   if (plans.empty())
     return false;
-  BatchMemoryRewriter edit(function);
-  edit.block = &function.getBody().front();
-  edit.semanticShape = plans.front().shape;
   for (const auto &plan : plans) {
+    const auto &access = scope.facts->access(plan.accessID);
     if (plan.action != BatchLayoutPlan::PointwiseRegion ||
-        !plan.linearMemoryView || plan.shape != edit.semanticShape ||
-        !pointwiseTile(plan) || !isConstant(plan.elementStride, 1) ||
-        !supportedUpper(plan.upper) ||
-        llvm::any_of(plan.residualMasks, [&](BatchExprRef predicate) {
-          return !supportedPredicate(predicate, axis, plan.localAxes);
-        }))
-      return false;
-    const auto &access = scope.facts->accesses()[plan.accessID];
-    if (access.deviceAddress || !access.loopIDs.empty() ||
-        scope.sourceAccesses()[plan.accessID]->getBlock() != edit.block)
-      return false;
-    if (isa<triton::LoadOp>(scope.sourceAccesses()[plan.accessID]))
-      edit.loads.insert(scope.sourceAccesses()[plan.accessID]);
-    else if (isa<triton::StoreOp>(scope.sourceAccesses()[plan.accessID]))
-      edit.stores.insert(scope.sourceAccesses()[plan.accessID]);
-    else
+        !isConstant(plan.elementStride, 1) || access.deviceAddress ||
+        !access.loopIDs.empty())
       return false;
   }
-  if (edit.loads.empty() || edit.stores.empty() || !edit.proveClosedRegion())
+  BatchMemoryRewriter edit(function);
+  if (!edit.proveClosedRegion(plans, scope.sourceAccesses(), axis))
     return false;
   BatchRewriteWorkspace probe;
   BatchAnalyzer analyzer(function, 0, probe);
   if (failed(analyzer.analyzeVariation(axis)))
     return false;
-  // A scalar program-id expression becomes lane-varying after batching;
-  // unlike a shared scalar parameter, it cannot be splatted into this map.
-  for (Value value : edit.checked)
-    if (Value scalar = edit.uniformScalar(value))
-      if (probe.isVarying(scalar))
-        return false;
-  // Newly introduced lane masks are not part of the closed source region.
-  // Leave poison-sensitive arithmetic on the existing axis-selection path.
-  for (Operation *op : edit.oldOperations)
+  // The source contains neither the new varying scalar lanes nor their
+  // inactive-input masks. Keep both on the existing axis-selection path.
+  for (const auto &entry : edit.checked) {
+    if (entry.second.scalar && probe.isVarying(entry.second.scalar))
+      return false;
+    Operation *op = entry.first.getDefiningOp();
     if (const auto *descriptor = lookupBatchOp(op->getName().getStringRef()))
       if (descriptor->model == BatchModel::Elementwise &&
           needsBatchActiveMask(op, *descriptor))
         return false;
+  }
   return true;
 }
 
@@ -565,51 +551,16 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
     return plan.linearMemoryView &&
            plan.action == BatchLayoutPlan::PointwiseRegion;
   });
-  if (columnRegion) {
-    edit.block = &function.getBody().front();
-    const auto first = llvm::find_if(plans, [](const BatchLayoutPlan &plan) {
-      return plan.action == BatchLayoutPlan::PointwiseRegion;
-    });
-    bool compatible = first != plans.end();
-    for (const auto &plan : plans) {
-      if (plan.action != BatchLayoutPlan::PointwiseRegion)
-        continue;
-      compatible &= plan.linearMemoryView && supportedUpper(plan.upper) &&
-                    llvm::all_of(plan.residualMasks,
-                                 [&](BatchExprRef predicate) {
-                                   return supportedPredicate(predicate, axis,
-                                                             plan.localAxes);
-                                 }) &&
-                    plan.action == BatchLayoutPlan::PointwiseRegion &&
-                    plan.shape == first->shape &&
-                    plan.localAxes == first->localAxes && pointwiseTile(plan);
-      Operation *op = mapping.lookupOrNull(semanticAccesses[plan.accessID]);
-      if (!op || op->getBlock() != edit.block) {
-        compatible = false;
-        continue;
+  SmallVector<Operation *> accesses;
+  for (Operation *op : semanticAccesses)
+    accesses.push_back(mapping.lookupOrNull(op));
+  if (columnRegion && !edit.proveClosedRegion(plans, accesses, axis, factor)) {
+    for (auto &result : attempts)
+      if (result.action == BatchLayoutPlan::PointwiseRegion) {
+        result.action = BatchLayoutPlan::Keep;
+        result.reason = "EXPENSIVE_LAYOUT_BRIDGE";
       }
-      if (isa<triton::LoadOp>(op))
-        edit.loads.insert(op);
-      else
-        edit.stores.insert(op);
-    }
-    if (compatible) {
-      edit.semanticShape = {factor};
-      llvm::append_range(edit.semanticShape, first->shape);
-      edit.regionShape = first->shape;
-      edit.regionShape.back() *= factor;
-      compatible = edit.proveClosedRegion();
-    }
-    if (!compatible) {
-      for (auto &result : attempts) {
-        const auto &plan = plans[result.accessID];
-        if (plan.action == BatchLayoutPlan::PointwiseRegion) {
-          result.action = BatchLayoutPlan::Keep;
-          result.reason = "EXPENSIVE_LAYOUT_BRIDGE";
-        }
-      }
-      columnRegion = false;
-    }
+    columnRegion = false;
   }
   bool changed = false;
   Value mappedGroup = mapping.lookupOrNull(group);
@@ -617,13 +568,9 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
     return module.emitError("missing cloned batch group"), failure();
   for (auto &result : attempts) {
     const auto &plan = plans[result.accessID];
-    if (result.action != plan.action || !plan.linearMemoryView ||
-        !supportedUpper(plan.upper) ||
-        llvm::any_of(plan.residualMasks, [&](BatchExprRef predicate) {
-          return !supportedPredicate(predicate, axis, plan.localAxes);
-        }))
+    if (result.action != plan.action || !canMaterialize(plan, axis))
       continue;
-    Operation *op = mapping.lookupOrNull(semanticAccesses[plan.accessID]);
+    Operation *op = accesses[plan.accessID];
     if (!op || !isa<triton::LoadOp, triton::StoreOp>(op))
       return module.emitError("invalid cloned memory mapping"), failure();
     if (failed(edit.rewriteMemoryView(
@@ -661,7 +608,7 @@ LogicalResult BatchMemoryRewriter::rewriteMemoryView(
           [&](int64_t dim) {
             return dim < 0 || static_cast<uint64_t>(dim) >= plan.shape.size();
           }))
-    return function.emitError("invalid planned memory shape or ABI"), failure();
+    return function.emitError("invalid planned memory shape or ABI");
   targetShape.clear();
   coordinateMap.assign(plan.shape.size(), -1);
   loc = op->getLoc();
@@ -677,100 +624,93 @@ LogicalResult BatchMemoryRewriter::rewriteMemoryView(
   }
   SmallVector<int64_t> expectedShape{factor};
   llvm::append_range(expectedShape, plan.shape);
-  // Facts record enclosing loops from innermost to outermost. Walk the same
-  // order and match IDs by position. Reject any mismatch: cloning changed
-  // the nesting structure, so emitting an address would be unsafe.
-  //
-  // Recover the iteration offset (0, step, 2*step, ...), not the full induction
-  // variable. normalizeBatchAccessOnLogicalAxis replaced each variable with
-  // lower + Induction(id)'; this remaining leaf denotes the primed offset.
-  // Using the full variable would count lower twice, including the g*F*R
-  // term of a program-axis loop.
+  // Match loop IDs innermost first. Normalization already added the lower
+  // bound to the address, so only the offset (iv - lower) remains here.
   SmallVector<Value> enclosing;
-  for (Operation *parent = op->getParentOp(); parent;
-       parent = parent->getParentOp())
-    if (auto loop = dyn_cast<scf::ForOp>(parent)) {
-      OpBuilder::InsertionGuard guard(r);
-      r.setInsertionPointToStart(loop.getBody());
-      enclosing.push_back(r.create<arith::SubIOp>(
-          loop.getLoc(), loop.getInductionVar(), loop.getLowerBound()));
-    }
+  for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
+       loop = loop->getParentOfType<scf::ForOp>()) {
+    OpBuilder::InsertionGuard guard(r);
+    r.setInsertionPointToStart(loop.getBody());
+    enclosing.push_back(r.create<arith::SubIOp>(
+        loop.getLoc(), loop.getInductionVar(), loop.getLowerBound()));
+  }
   if (enclosing.size() != fact.loopIDs.size()) {
     result.action = BatchLayoutPlan::Keep;
     result.reason = "LOOP_NESTING_MISMATCH";
     return success();
   }
   inductionVars.clear();
-  for (auto [loop, inductionVar] : llvm::zip(fact.loopIDs, enclosing))
+  for (auto [loop, inductionVar] : llvm::zip_equal(fact.loopIDs, enclosing))
     inductionVars[loop] = inductionVar;
   Value q = wide(mappedGroup);
   if (!q)
-    return function.emitError("invalid cloned batch group type"), failure();
+    return function.emitError("invalid cloned batch group type");
   Value base = r.create<arith::MulIOp>(loc, q, constant(count));
-  Value t = range(fusedTarget);
+  Value offset = range(fusedTarget), mask;
+  if (failed(buildMask(plan, base, fusedTarget, axis, result, mask)))
+    return failure();
+  if (result.action != plan.action)
+    return success();
+  auto pointer =
+      buildPointer(op, plan, function.getArgument(fact.root), base, offset);
+  if (failed(pointer) ||
+      failed(replaceAccess(op, *pointer, mask, expectedShape, inColumnRegion)))
+    return failure();
+  if (plan.symbolic)
+    result.runtimeGuardJSON =
+        layoutRuntimeGuard(plan, fact, facts, targetShape, coordinateMap,
+                           fusedTarget, axis, factor);
+  result.rewritten = true;
+  return success();
+}
+
+LogicalResult BatchMemoryRewriter::buildMask(const BatchLayoutPlan &plan,
+                                             Value base, unsigned fusedTarget,
+                                             int axis,
+                                             BatchLayoutResult &result,
+                                             Value &mask) {
   Value logicalBase = base;
   if (plan.origin)
     logicalBase = r.create<arith::AddIOp>(loc, base, constant(plan.origin));
-  // The mask must bound the row actually addressed. logicalBase initially
-  // contains only the program term; offsetBase also receives iteration-offset
-  // residuals below. Keep both in sync, or later iterations would use the
-  // first iteration's mask and could access out of bounds. Loop-free accesses
-  // have no Induction residuals.
-  //
-  // Only add an offset to logicalBase with a proved unit conversion. Unit
-  // element stride and zero element origin make the units identical; other
-  // scalings need an exact proof before emitting the access.
+  // The mask must track the same iteration offsets as the address.
+  // Require zero element origin. Unit stride keeps the coefficient,
+  // while a stride match gives one row per step. Both coefficients
+  // come from toBatchExpr and carry no range provenance.
   Value shifted;
+  bool unit = isConstant(plan.elementStride, 1);
   for (const auto &term : plan.restTerms) {
     if (term.kind != K::Induction)
       continue;
-    // logicalBase uses row units; term.coefficient uses element units.
-    // Accept only exact conversions:
-    //   Unit element stride: retain the coefficient unchanged.
-    //   Coefficient equals element stride: the variable is a row index,
-    //     so its row coefficient is exactly 1.
-    // The latter preserves the wide-memory bridge for two-dimensional row
-    // accesses instead of falling back to the correct but slower semantic body.
-    bool unit = isConstant(plan.elementStride, 1);
-    if ((!unit && !sameExpression(term.coefficient, plan.elementStride)) ||
+    if ((!unit && !batchExprEquivalent(term.coefficient, plan.elementStride)) ||
         !isConstant(plan.elementOrigin, 0)) {
       result.action = BatchLayoutPlan::Keep;
       result.reason = "LOOP_MASK_UNIT_MISMATCH";
-      break;
+      return success();
     }
-    Value shift = expression(K::leaf(term.kind, term.id, 32));
+    Value shift = wide(inductionVars.lookup(term.id));
     if (!shift)
-      return function.emitError("unmapped planned loop induction"), failure();
+      return function.emitError("unmapped planned loop induction");
     if (unit && !isConstant(term.coefficient, 1)) {
       Value scale = upper(term.coefficient);
       if (!scale)
-        return function.emitError("invalid planned loop coefficient"),
-               failure();
+        return function.emitError("invalid planned loop coefficient");
       shift = r.create<arith::MulIOp>(loc, shift, scale);
     }
     shifted =
         r.create<arith::AddIOp>(loc, shifted ? shifted : logicalBase, shift);
   }
-  if (result.action != plan.action)
-    return success();
   Value grid = wide(function.getArgument(originalArgs + axis));
   if (!grid)
-    return function.emitError("invalid planned grid extent"), failure();
+    return function.emitError("invalid planned grid extent");
   Value endpoint =
       r.create<arith::MulIOp>(loc, grid, constant(plan.tileExtent));
   if (plan.origin)
     endpoint = r.create<arith::AddIOp>(loc, endpoint, constant(plan.origin));
-  // Without an iteration offset, retain the existing single-min bound.
-  //
-  // With an offset, the bounds describe different domains: plan.upper limits
-  // the actual accessed row and includes the iteration offset, whereas
-  // endpoint = G*tileExtent limits active lanes in the original grid,
-  // independently of iteration. Combining them would incorrectly mask active
-  // lanes in later iterations and omit required reads.
+  // Only the accessed row moves with the loop. The grid still bounds
+  // unshifted lanes, so taking a single minimum would drop valid reads.
   Value limitValue = upper(plan.upper);
   if (!limitValue)
-    return function.emitError("invalid planned layout upper bound"), failure();
-  Value mask;
+    return function.emitError("invalid planned layout upper bound");
   if (shifted) {
     mask =
         r.create<arith::AndIOp>(loc, axisMask(shifted, limitValue, fusedTarget),
@@ -782,109 +722,104 @@ LogicalResult BatchMemoryRewriter::rewriteMemoryView(
   for (auto residual : plan.residualMasks) {
     Value test = predicate(residual);
     if (!test)
-      return function.emitError("invalid planned residual predicate"),
-             failure();
+      return function.emitError("invalid planned residual predicate");
     mask = r.create<arith::AndIOp>(loc, mask, test);
   }
-  Value offsetBase = base, offsetRange = t;
+  return success();
+}
+
+FailureOr<Value> BatchMemoryRewriter::buildPointer(Operation *op,
+                                                   const BatchLayoutPlan &plan,
+                                                   Value root, Value base,
+                                                   Value offset) {
   if (!isConstant(plan.elementStride, 1)) {
     Value stride = upper(plan.elementStride);
     if (!stride)
       return function.emitError("invalid planned element stride"), failure();
-    offsetBase = r.create<arith::MulIOp>(loc, offsetBase, stride);
-    offsetRange = r.create<arith::MulIOp>(loc, offsetRange, splat(stride));
+    base = r.create<arith::MulIOp>(loc, base, stride);
+    offset = r.create<arith::MulIOp>(loc, offset, splat(stride));
   }
   if (!isConstant(plan.elementOrigin, 0)) {
     Value origin = upper(plan.elementOrigin);
     if (!origin)
       return function.emitError("invalid planned element origin"), failure();
-    offsetBase = r.create<arith::AddIOp>(loc, offsetBase, origin);
+    base = r.create<arith::AddIOp>(loc, base, origin);
   }
-  Value offset = offsetRange;
   for (const auto &term : plan.restTerms) {
     Value value = expression(K::leaf(term.kind, term.id, 32, term.divisor));
     Value scale = upper(term.coefficient);
     if (!value || !scale)
       return function.emitError("invalid planned layout address term"),
              failure();
-    if (isa<RankedTensorType>(value.getType()))
+    bool tensor = isa<RankedTensorType>(value.getType());
+    if (tensor)
       scale = splat(scale);
     if (!isConstant(term.coefficient, 1))
       value = r.create<arith::MulIOp>(loc, value, scale);
-    if (isa<RankedTensorType>(value.getType()))
-      offset = r.create<arith::AddIOp>(loc, offset, value);
-    else
-      offsetBase = r.create<arith::AddIOp>(loc, offsetBase, value);
+    Value &part = tensor ? offset : base;
+    part = r.create<arith::AddIOp>(loc, part, value);
   }
-  Value oldPointer = isa<triton::LoadOp>(op)
-                         ? cast<triton::LoadOp>(op).getPtr()
-                         : cast<triton::StoreOp>(op).getPtr();
+  auto load = dyn_cast<triton::LoadOp>(op);
+  Value oldPointer = load ? load.getPtr() : cast<triton::StoreOp>(op).getPtr();
   auto tensorPointer = dyn_cast<RankedTensorType>(oldPointer.getType());
   if (!tensorPointer)
     return function.emitError("invalid semantic pointer type"), failure();
   auto targetPointer = tensorPointer.getElementType();
-  Value root = function.getArgument(fact.root);
   bool normalizedBool = op->hasAttr("was_bool_to_int8");
   // Preserve the frontend bool->byte contract and its direct load marker.
   if (!normalizedBool && root.getType() != targetPointer)
     root = r.create<triton::BitcastOp>(loc, targetPointer, root);
   // Keep the uniform address base scalar as well. This exposes a normal
   // strided tensor offset to the existing structured pointer analysis.
-  root = r.create<triton::AddPtrOp>(loc, root.getType(), root, offsetBase);
+  root = r.create<triton::AddPtrOp>(loc, root.getType(), root, base);
   auto pointerType = RankedTensorType::get(targetShape, root.getType());
   Value pointer =
       r.create<triton::AddPtrOp>(loc, pointerType, splat(root), offset);
   if (normalizedBool)
-    pointer = r.create<triton::BitcastOp>(
-        loc, RankedTensorType::get(targetShape, targetPointer), pointer);
-  if (auto load = dyn_cast<triton::LoadOp>(op)) {
-    auto originalType = dyn_cast<RankedTensorType>(load.getType());
-    if (!originalType ||
-        originalType.getShape() != ArrayRef<int64_t>(expectedShape))
-      return function.emitError("invalid semantic load shape for memory view"),
-             failure();
-    if (!load.getOther() ||
-        (!inColumnRegion && !isa<RankedTensorType>(load.getOther().getType())))
-      return function.emitError("invalid semantic load fallback type"),
-             failure();
-    Value other = inColumnRegion ? materializeRegion(load.getOther())
-                                 : reshape(load.getOther(), targetShape);
-    if (!other)
-      return function.emitError("missing pointwise load fallback mapping"),
-             failure();
+    pointer = r.create<triton::BitcastOp>(loc, pointerType.clone(targetPointer),
+                                          pointer);
+  return pointer;
+}
+
+LogicalResult
+BatchMemoryRewriter::replaceAccess(Operation *op, Value pointer, Value mask,
+                                   ArrayRef<int64_t> expectedShape,
+                                   bool inColumnRegion) {
+  auto load = dyn_cast<triton::LoadOp>(op);
+  auto store = dyn_cast<triton::StoreOp>(op);
+  Value data = load ? load.getResult() : store.getValue();
+  auto type = dyn_cast<RankedTensorType>(data.getType());
+  if (!type || type.getShape() != expectedShape)
+    return function.emitError(
+        load ? "invalid semantic load shape for memory view"
+             : "invalid semantic store shape for memory view");
+  Value input = load ? load.getOther() : data;
+  if (load &&
+      (!input || (!inColumnRegion && !isa<RankedTensorType>(input.getType()))))
+    return function.emitError("invalid semantic load fallback type");
+  Value value =
+      inColumnRegion ? materializeRegion(input) : reshape(input, targetShape);
+  if (!value)
+    return function.emitError(load ? "missing pointwise load fallback mapping"
+                                   : "missing pointwise store value mapping");
+  if (load) {
     auto replacement = r.create<triton::LoadOp>(
-        loc, pointer, mask, other, load.getBoundaryCheck(), load.getPadding(),
+        loc, pointer, mask, value, load.getBoundaryCheck(), load.getPadding(),
         load.getCache(), load.getEvict(), load.getIsVolatile());
     copyBatchEffectIdentity(op, replacement);
     if (auto marker = load->getAttr("was_bool_to_int8"))
       replacement->setAttr("was_bool_to_int8", marker);
     if (inColumnRegion)
-      bindings.bindGenerated(load.getResult(), replacement.getResult(), true);
+      bindings.map(data, replacement.getResult());
     else
-      r.replaceOp(op, reshape(replacement, originalType.getShape()));
+      r.replaceOp(op, reshape(replacement, expectedShape));
   } else {
-    auto store = cast<triton::StoreOp>(op);
-    auto originalType = dyn_cast<RankedTensorType>(store.getValue().getType());
-    if (!originalType ||
-        originalType.getShape() != ArrayRef<int64_t>(expectedShape))
-      return function.emitError("invalid semantic store shape for memory view"),
-             failure();
-    Value stored = inColumnRegion ? materializeRegion(store.getValue())
-                                  : reshape(store.getValue(), targetShape);
-    if (!stored)
-      return function.emitError("missing pointwise store value mapping"),
-             failure();
     auto replacement = r.create<triton::StoreOp>(
-        loc, pointer, stored, mask, store.getBoundaryCheck(), store.getCache(),
+        loc, pointer, value, mask, store.getBoundaryCheck(), store.getCache(),
         store.getEvict());
     copyBatchEffectIdentity(op, replacement);
     r.eraseOp(op);
   }
-  if (plan.symbolic)
-    result.runtimeGuardJSON =
-        layoutRuntimeGuard(plan, fact, facts, targetShape, coordinateMap,
-                           fusedTarget, axis, factor);
-  result.rewritten = true;
   return success();
 }
 
@@ -892,7 +827,8 @@ LogicalResult BatchMemoryRewriter::finish(ModuleOp sandbox, bool columnRegion) {
   if (columnRegion) {
     SmallVector<Operation *> dead;
     for (Operation &op : *block)
-      if (oldOperations.contains(&op) || loads.contains(&op))
+      if (loads.contains(&op) ||
+          (op.getNumResults() == 1 && checked.contains(op.getResult(0))))
         dead.push_back(&op);
     for (Operation *op : llvm::reverse(dead))
       if (op->use_empty())

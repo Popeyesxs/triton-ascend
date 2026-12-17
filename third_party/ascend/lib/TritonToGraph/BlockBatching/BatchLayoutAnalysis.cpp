@@ -3,12 +3,12 @@
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchLoopSchedule.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
-#include <map>
-#include <optional>
 #include <tuple>
+#include <utility>
 namespace mlir::triton::cfg {
 namespace {
 using E = BatchExprRef;
@@ -17,7 +17,7 @@ using Key = BatchAffineForm::Key;
 using Coefficient = BatchAffineForm::Coefficient;
 E toBatchExpr(const Coefficient &c) {
   E result = K::leaf(K::Constant, c.constant, 64);
-  for (auto [atom, coefficient] : c.parameters) {
+  for (const auto &[atom, coefficient] : c.parameters) {
     auto [kind, id, bits] = atom;
     E term = K::leaf(kind, id, bits);
     if (bits != 64)
@@ -136,231 +136,184 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
   plan.upper = predicate->rhs;
   return true;
 }
+// The last local dimension sets the byte stride. Every other local
+// dimension and the grid axis must continue that same mixed-radix chain.
+bool hasStrideChain(BatchAffineForm &address, const BatchLayoutPlan &plan) {
+  const auto &stride = address.terms[{K::Coordinate, plan.localAxes.back(), 0}];
+  if (stride.parameters.empty() && stride.constant <= 0)
+    return false;
+  int64_t weight = 1;
+  auto matches = [&](Key key) {
+    auto expected = stride.multiply(Coefficient{weight, {}});
+    return expected && address.terms[key] == *expected;
+  };
+  for (int64_t local : llvm::reverse(plan.localAxes))
+    if (!matches({K::Coordinate, local, 0}) ||
+        llvm::MulOverflow(weight, plan.shape[local], weight))
+      return false;
+  return matches({K::Program, plan.gridAxis, 0});
+}
+
+// Only after the direction and stride checks can byte coefficients become
+// element offsets. Preserve the reason, action and partial proof on refusal.
+const char *planElementLayout(const BatchFacts::Access &fact,
+                              BatchAffineForm &address, SmallVector<E> masks,
+                              int64_t factor, BatchLayoutPlan &plan) {
+  plan.maskClass = "linear_prefix";
+  auto origin = address.offset.divide(fact.bytes);
+  auto stride = address.terms[{K::Coordinate, plan.localAxes.back(), 0}].divide(
+      fact.bytes);
+  if (!origin || !stride)
+    return "NON_ELEMENT_ALIGNED_LAYOUT";
+  plan.symbolic = address.symbolic();
+  plan.elementOrigin = toBatchExpr(*origin);
+  plan.elementStride = toBatchExpr(*stride);
+
+  bool leading = llvm::all_of(llvm::enumerate(plan.localAxes), [](auto item) {
+    return item.value() == static_cast<int64_t>(item.index());
+  });
+  bool column =
+      fact.shape.size() == 2 && plan.localAxes == SmallVector<int64_t>{1};
+  // A rank-one tile can have a separate, uniform grid row origin.
+  bool rowVector = fact.shape.size() == 1 && fact.loopIDs.empty() &&
+                   plan.localAxes == SmallVector<int64_t>{0} &&
+                   llvm::any_of(address.terms, [&](const auto &term) {
+                     auto [kind, id, divisor] = term.first;
+                     return kind == K::Program && id != plan.gridAxis &&
+                            !term.second.isZero();
+                   });
+  bool contiguous = (column || rowVector) && stride->parameters.empty() &&
+                    stride->constant == 1;
+  if (plan.symbolic && !leading && !contiguous)
+    return "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
+
+  // Keep the full magnitude bound even if some terms preclude a simple view.
+  auto magnitudeOf = [](int64_t n) {
+    return n < 0 ? -__int128(n) : __int128(n);
+  };
+  __int128 maxCoordinate = (__int128(INT32_MAX) + factor) * plan.tileExtent;
+  __int128 magnitude =
+      maxCoordinate * stride->constant + magnitudeOf(origin->constant);
+  bool simple = (leading || column) && fact.shape.size() <= 3;
+  for (const auto &[key, coefficient] : address.terms) {
+    auto [kind, id, divisor] = key;
+    if (coefficient.isZero() || key == Key{K::Program, plan.gridAxis, 0} ||
+        (kind == K::Coordinate && llvm::is_contained(plan.localAxes, id)))
+      continue;
+    auto scaled = coefficient.divide(fact.bytes);
+    if (!scaled) {
+      simple = false;
+      continue;
+    }
+    // A closed unit-column region may retain dynamic pitches. Loop induction
+    // offsets and uniform program splits carry their own runtime proofs.
+    bool division = kind == K::ProgramQuotient || kind == K::ProgramRemainder;
+    if (kind != K::Induction && !division &&
+        ((kind != K::Coordinate && kind != K::Program && kind != K::Grid) ||
+         (!contiguous && !scaled->parameters.empty())))
+      simple = false;
+    plan.symbolic |= division;
+    plan.restTerms.push_back({kind, id, toBatchExpr(*scaled), divisor});
+    magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
+  }
+  plan.residualMasks = std::move(masks);
+  __int128 maxIndex = maxCoordinate + plan.origin;
+  if ((!plan.symbolic && magnitude * fact.bytes > INT64_MAX) ||
+      maxIndex > INT64_MAX || maxIndex < INT64_MIN)
+    return "NEW_BYTE_ENDPOINT_UNPROVEN";
+  if (plan.symbolic && !simple)
+    return "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
+  plan.linearMemoryView = simple;
+  plan.action = plan.localAxes.front() == 0 && !(rowVector && contiguous)
+                    ? BatchLayoutPlan::MemoryView
+                    : BatchLayoutPlan::PointwiseRegion;
+  return plan.symbolic ? "PROVEN_SYMBOLIC_STRIDE_CHAIN"
+                       : "PROVEN_DIRECTION_AND_STRIDE_CHAIN";
+}
+
+const char *planAccess(const BatchFacts::Access &fact, int64_t factor,
+                       BatchLayoutPlan &plan) {
+  const int axis = plan.gridAxis;
+  SmallVector<E> predicates;
+  conjuncts(fact.mask, predicates);
+  llvm::erase_if(predicates, redundantNonnegativeBound);
+  bool bound = false, unknown = false;
+  for (const auto &predicate : predicates) {
+    unknown |= predicate->kind == K::Unknown;
+    if (contains(predicate, K::Program, axis)) {
+      if (bound || !bindProgramDirection(predicate, fact, plan))
+        unknown = true;
+      else
+        bound = true;
+    }
+  }
+  if (!contains(fact.byteOffset, K::Program, axis)) {
+    plan.maskClass = "shared";
+    return "SHARED_ACCESS";
+  }
+  if (unknown)
+    return "MASK_NOT_INTERVAL_OR_RECTANGLE";
+  if (!bound) {
+    if (contains(fact.mask, K::Program, axis))
+      return "DIRECTION_UNPROVEN";
+    plan.maskClass = "independent_axes";
+    return "ALREADY_STRUCTURED";
+  }
+  int64_t total;
+  if (llvm::MulOverflow(plan.tileExtent, factor, total) || total > (1 << 20))
+    return "ANALYSIS_BUDGET_EXCEEDED";
+  if (plan.localAxes.size() > 1 && !rangeGroup(plan.coordinate, plan.localAxes))
+    return "MULTI_AXIS_PROVENANCE_UNPROVEN";
+  unsigned budget = 512;
+  auto address = BatchAffineForm::fromExpr(
+      fact.byteOffset, budget,
+      kBatchLoopLeaves | batchLeaf(K::ProgramQuotient) |
+          batchLeaf(K::ProgramRemainder),
+      BatchAffineForm::Profile::Parameter, axis);
+  if (!address || !hasStrideChain(*address, plan))
+    return "STRIDE_CHAIN_UNPROVEN";
+
+  // Remove only the exact bound consumed by the direction proof. A second
+  // constraint on a collapsed coordinate cannot be emitted as a residual.
+  llvm::erase_if(predicates, [&](const E &p) {
+    return p->lhs == plan.coordinate && p->rhs == plan.upper;
+  });
+  for (const auto &predicate : predicates)
+    for (int64_t local : plan.localAxes)
+      if (contains(predicate, K::Coordinate, local))
+        return "MASK_NOT_INTERVAL_OR_RECTANGLE";
+  return planElementLayout(fact, *address, std::move(predicates), factor, plan);
+}
 } // namespace
+
 SmallVector<BatchLayoutPlan, 0>
 planBatchLayouts(const BatchRewriteWorkspace &scope, int axis, int64_t factor) {
   SmallVector<BatchLayoutPlan, 0> plans;
-  for (auto [id, originalFact] : llvm::enumerate(scope.facts->accesses())) {
-    // Expose the program ID through the induction variable and use the
-    // normalized expression throughout. Otherwise a row access contains only
-    // Induction, not K::Program, and would incorrectly become SHARED_ACCESS
-    // even though its lower bound depends on the program ID.
-    //
-    // Normalize addresses and masks together, exactly once: later checks
-    // compare plan.coordinate and predicate nodes by pointer identity.
-    BatchFacts::Access fact = originalFact;
-    bool normalized = true;
-    for (unsigned id : originalFact.loopIDs) {
-      const auto &loop = *scope.facts->findLoop(id);
+  plans.reserve(scope.facts->accesses().size());
+  for (auto [id, original] : llvm::enumerate(scope.facts->accesses())) {
+    // Normalize both expressions once. A missing origin cannot be treated as
+    // a shared address, and the mask proof depends on node identity.
+    BatchFacts::Access fact = original;
+    for (unsigned loopID : original.loopIDs) {
+      const auto &loop = *scope.facts->findLoop(loopID);
       fact.byteOffset =
           normalizeBatchAccessOnLogicalAxis(fact.byteOffset, loop);
       fact.mask = normalizeBatchAccessOnLogicalAxis(fact.mask, loop);
-      normalized &= bool(fact.byteOffset);
     }
-    BatchLayoutPlan plan;
+    auto &plan = plans.emplace_back();
     plan.accessID = id;
     plan.gridAxis = axis;
     plan.shape = fact.shape;
-    // Reuse the access proof: nested execution, device-derived addresses and
-    // unknown expressions do not establish control-flow-independent memory.
-    plan.controlFlowIndependent =
-        isa<triton::FuncOp>(scope.sourceAccesses()[id]->getParentOp()) &&
-        !fact.deviceAddress && fact.byteOffset &&
-        !contains(fact.byteOffset, K::Unknown) &&
-        !contains(fact.mask, K::Unknown);
+    Operation *source = scope.sourceAccesses()[id];
+    plan.controlFlowIndependent = isa<triton::FuncOp>(source->getParentOp()) &&
+                                  !fact.deviceAddress && fact.byteOffset &&
+                                  !contains(fact.byteOffset, K::Unknown) &&
+                                  !contains(fact.mask, K::Unknown);
     llvm::raw_string_ostream stream(plan.location);
-    scope.sourceAccesses()[id]->getLoc().print(stream);
-    if (!normalized) {
-      // Failed normalization means the proof is unavailable. Reusing the
-      // original expression would silently hide its program-ID dependence.
-      plan.reason = "LOOP_ORIGIN_UNPROVEN";
-      plans.push_back(std::move(plan));
-      continue;
-    }
-    SmallVector<E> predicates;
-    conjuncts(fact.mask, predicates);
-    llvm::erase_if(predicates, redundantNonnegativeBound);
-    bool bound = false, unknown = false;
-    for (auto predicate : predicates) {
-      if (predicate->kind == K::Unknown)
-        unknown = true;
-      if (contains(predicate, K::Program, axis)) {
-        if (bound || !bindProgramDirection(predicate, fact, plan)) {
-          unknown = true;
-          continue;
-        }
-        bound = true;
-      }
-    }
-    if (!contains(fact.byteOffset, K::Program, axis)) {
-      plan.reason = "SHARED_ACCESS";
-      plan.maskClass = "shared";
-    } else if (!bound && !unknown && !contains(fact.mask, K::Program, axis)) {
-      plan.reason = "ALREADY_STRUCTURED";
-      plan.maskClass = "independent_axes";
-    } else if (bound && !unknown) {
-      // Direction is established above. Check the byte-stride chain only now.
-      unsigned budget = 512;
-      auto address = BatchAffineForm::fromExpr(
-          fact.byteOffset, budget,
-          kBatchLoopLeaves | batchLeaf(K::ProgramQuotient) |
-              batchLeaf(K::ProgramRemainder),
-          BatchAffineForm::Profile::Parameter, axis);
-      bool strides = bool(address);
-      if (address) {
-        int64_t weight = 1;
-        Coefficient stride =
-            address->terms[{K::Coordinate, plan.localAxes.back(), 0}];
-        // Positive dynamic stride is checked at launch, never sampled here.
-        strides = !stride.parameters.empty() || stride.constant > 0;
-        for (int64_t local : llvm::reverse(plan.localAxes)) {
-          auto expected = stride.multiply(Coefficient{weight, {}});
-          if (!expected ||
-              !(address->terms[{K::Coordinate, local, 0}] == *expected))
-            strides = false;
-          if (llvm::MulOverflow(weight, fact.shape[local], weight))
-            strides = false;
-        }
-        auto expected = stride.multiply(Coefficient{weight, {}});
-        if (!expected || !(address->terms[{K::Program, axis, 0}] == *expected))
-          strides = false;
-      }
-      bool extraMask = false;
-      for (auto predicate : predicates) {
-        if (predicate->lhs == plan.coordinate && predicate->rhs == plan.upper)
-          continue;
-        for (int64_t local : plan.localAxes)
-          if (contains(predicate, K::Coordinate, local))
-            extraMask = true;
-      }
-      int64_t total;
-      if (llvm::MulOverflow(plan.tileExtent, factor, total) ||
-          total > (1 << 20))
-        plan.reason = "ANALYSIS_BUDGET_EXCEEDED";
-      else if (plan.localAxes.size() > 1 &&
-               !rangeGroup(plan.coordinate, plan.localAxes))
-        plan.reason = "MULTI_AXIS_PROVENANCE_UNPROVEN";
-      else if (!strides)
-        plan.reason = "STRIDE_CHAIN_UNPROVEN";
-      else if (extraMask)
-        plan.reason = "MASK_NOT_INTERVAL_OR_RECTANGLE";
-      else {
-        plan.action = plan.localAxes.front() == 0
-                          ? BatchLayoutPlan::MemoryView
-                          : BatchLayoutPlan::PointwiseRegion;
-        plan.maskClass = "linear_prefix";
-        plan.reason = "PROVEN_DIRECTION_AND_STRIDE_CHAIN";
-        // Memory-only collapse is free of permutations only for a leading
-        // group. Nonadjacent groups need a proved pointwise region/cost plan.
-        bool leading = true;
-        for (auto [position, local] : llvm::enumerate(plan.localAxes))
-          leading &= local == static_cast<int64_t>(position);
-        bool columnRegion =
-            fact.shape.size() == 2 && plan.localAxes == SmallVector<int64_t>{1};
-        // A rank-one tile may still be relative to a separate grid row.
-        // Preserve that uniform row origin just as for [1, N] tiles; the
-        // closed-region verifier below the planner proves the computation.
-        bool rowVector =
-            fact.shape.size() == 1 && fact.loopIDs.empty() &&
-            plan.localAxes == SmallVector<int64_t>{0} &&
-            llvm::any_of(address->terms, [&](const auto &term) {
-              auto [kind, id, divisor] = term.first;
-              return kind == K::Program && id != axis && !term.second.isZero();
-            });
-        // Do not require fact.loopIDs.empty(): even ordinary inner loops can
-        // prove PROVEN_DIRECTION_AND_STRIDE_CHAIN. That restriction would leave
-        // linearMemoryView false and make BatchMemoryView skip a proved
-        // rewrite.
-        //
-        // When an address uses the loop variable, its iteration offset remains
-        // as a K::Induction residual term for the checks below and the emitter.
-        bool simple = (leading || columnRegion) && fact.shape.size() <= 3;
-        auto origin = address->offset.divide(fact.bytes);
-        auto stride =
-            address->terms[{K::Coordinate, plan.localAxes.back(), 0}].divide(
-                fact.bytes);
-        if (!origin || !stride) {
-          plan.action = BatchLayoutPlan::Keep;
-          plan.reason = "NON_ELEMENT_ALIGNED_LAYOUT";
-          plans.push_back(std::move(plan));
-          continue;
-        }
-        plan.symbolic = address->symbolic();
-        plan.elementOrigin = toBatchExpr(*origin);
-        plan.elementStride = toBatchExpr(*stride);
-        // Unit-stride columns can use the same closed pointwise-region map
-        // with dynamic row pitches. The emitter preserves those pitches and
-        // publishes guards for every new wide address intermediate. Keep
-        // non-unit symbolic column strides on the original semantic path.
-        bool contiguousColumn = (columnRegion || rowVector) &&
-                                stride->parameters.empty() &&
-                                stride->constant == 1;
-        if (rowVector && contiguousColumn)
-          plan.action = BatchLayoutPlan::PointwiseRegion;
-        if (plan.symbolic && !leading && !contiguousColumn) {
-          plan.action = BatchLayoutPlan::Keep;
-          plan.reason = "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
-          plans.push_back(std::move(plan));
-          continue;
-        }
-        __int128 maxCoordinate =
-            (__int128(INT32_MAX) + factor) * plan.tileExtent;
-        __int128 magnitude = maxCoordinate * stride->constant;
-        magnitude += origin->constant < 0 ? -__int128(origin->constant)
-                                          : origin->constant;
-        for (const auto &[key, coefficient] : address->terms) {
-          auto [kind, id, divisor] = key;
-          bool uniformDivision =
-              kind == K::ProgramQuotient || kind == K::ProgramRemainder;
-          if (coefficient.isZero() || key == Key{K::Program, axis, 0} ||
-              (kind == K::Coordinate && llvm::is_contained(plan.localAxes, id)))
-            continue;
-          auto scaled = coefficient.divide(fact.bytes);
-          if (!scaled) {
-            simple = false;
-            continue;
-          }
-          // Induction denotes the iteration offset, like the other scalar
-          // terms. Emitter::upper in BatchMemoryView.cpp recovers it from the
-          // enclosing scf.for induction variable.
-          if (kind != K::Coordinate && kind != K::Program && kind != K::Grid &&
-              kind != K::Induction && !uniformDivision)
-            simple = false;
-          // A closed unit-column region retains other coordinates and their
-          // parameter-affine pitches, without permuting its computation.
-          // Other layouts still require the previously supported loop term.
-          if (!scaled->parameters.empty() && kind != K::Induction &&
-              !contiguousColumn && !uniformDivision)
-            simple = false;
-          // New wide scalar operations use the same layout guard contract.
-          plan.symbolic |= uniformDivision;
-          int64_t c = scaled->constant;
-          plan.restTerms.push_back({kind, id, toBatchExpr(*scaled), divisor});
-          magnitude += (__int128(INT32_MAX) + 1) * (c < 0 ? -__int128(c) : c);
-        }
-        for (auto predicate : predicates)
-          if (predicate->lhs != plan.coordinate || predicate->rhs != plan.upper)
-            plan.residualMasks.push_back(predicate);
-        __int128 maxIndex = maxCoordinate + plan.origin;
-        bool endpoints =
-            (plan.symbolic || magnitude * fact.bytes <= INT64_MAX) &&
-            maxIndex <= INT64_MAX && maxIndex >= INT64_MIN;
-        simple &= endpoints;
-        if (!endpoints) {
-          plan.action = BatchLayoutPlan::Keep;
-          plan.reason = "NEW_BYTE_ENDPOINT_UNPROVEN";
-        }
-        plan.linearMemoryView = simple;
-        if (simple && plan.symbolic)
-          plan.reason = "PROVEN_SYMBOLIC_STRIDE_CHAIN";
-        else if (plan.symbolic && !simple && endpoints) {
-          plan.action = BatchLayoutPlan::Keep;
-          plan.reason = "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
-        }
-      }
-    } else if (unknown)
-      plan.reason = "MASK_NOT_INTERVAL_OR_RECTANGLE";
-    plans.push_back(std::move(plan));
+    source->getLoc().print(stream);
+    plan.reason = !fact.loopIDs.empty() && !fact.byteOffset
+                      ? "LOOP_ORIGIN_UNPROVEN"
+                      : planAccess(fact, factor, plan);
   }
   return plans;
 }
