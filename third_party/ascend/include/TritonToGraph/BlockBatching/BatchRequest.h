@@ -52,14 +52,6 @@ struct BatchRewriteReport : BatchAnalysisReport {
   int selectedAxis = -1;
   int64_t laneWidth = 1;
 };
-// Describe original aggregation domains before the rewrite erases them.
-std::string describeBatchComputation(Operation *root);
-// Private sandbox provenance, installed only after source validation and
-// removed before publishing IR. The finalizer observes actual generated
-// axes/shapes.
-void markVvAggregations(Operation *root);
-LogicalResult finalizeVvComputation(Operation *root, std::string &description,
-                                    bool sequential, int64_t factor);
 BatchDiagnostic snapshotBatchDiagnostic(Operation *op, llvm::StringRef stage,
                                         llvm::StringRef reason);
 void applyBatchDiagnostic(BatchAnalysisReport &report,

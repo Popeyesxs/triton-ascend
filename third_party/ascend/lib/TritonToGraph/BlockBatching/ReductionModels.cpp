@@ -8,6 +8,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -306,10 +307,9 @@ LogicalResult verifyBatchReduction(Operation *op, std::string &reason,
   if (body.getNumArguments() != 2 * op->getNumOperands() ||
       body.getOperations().size() > 128)
     return reject(op, "UNSUPPORTED_REDUCTION_COMBINER");
-  auto expectedReturn =
-      isa<triton::ReduceOp>(op) ? "tt.reduce.return" : "tt.scan.return";
-  if (body.empty() || body.back().getName().getStringRef() != expectedReturn ||
-      body.back().getNumOperands() != op->getNumResults())
+  if (body.empty() || body.back().getNumOperands() != op->getNumResults() ||
+      (isa<triton::ReduceOp>(op) ? !isa<triton::ReduceReturnOp>(body.back())
+                                 : !isa<triton::ScanReturnOp>(body.back())))
     return reject(op, "UNSUPPORTED_REDUCTION_COMBINER");
   // These tuple-return forms depended on the removed seeded converter.
   // Do not change the baseline converter to make a batching candidate work.
@@ -318,9 +318,7 @@ LogicalResult verifyBatchReduction(Operation *op, std::string &reason,
       if (value.getParentBlock() != &body)
         return reject(&body.back(), "UNSUPPORTED_REDUCTION_RETURN_CAPTURE");
   }
-  for (Operation &nested : body) {
-    if (&nested == &body.back())
-      continue;
+  for (Operation &nested : body.without_terminator()) {
     if (isa<triton::ReduceOp>(op)) {
       auto cmp = dyn_cast<arith::CmpFOp>(nested);
       if (cmp && cmp.getPredicate() == arith::CmpFPredicate::UNO)
@@ -341,12 +339,9 @@ LogicalResult verifyBatchReduction(Operation *op, std::string &reason,
         model->inactiveInputs == BatchInactivePolicy::Preserve;
     if (!constant && !totalArithmetic)
       return reject(&nested, "INACTIVE_COMBINER_UNSAFE");
-    for (Type type : nested.getOperandTypes())
-      if (!scalarNumerical(type))
-        return reject(&nested, "UNSUPPORTED_COMBINER_TYPE");
-    for (Type type : nested.getResultTypes())
-      if (!scalarNumerical(type))
-        return reject(&nested, "UNSUPPORTED_COMBINER_TYPE");
+    if (!llvm::all_of(nested.getOperandTypes(), scalarNumerical) ||
+        !llvm::all_of(nested.getResultTypes(), scalarNumerical))
+      return reject(&nested, "UNSUPPORTED_COMBINER_TYPE");
   }
   return success();
 }
@@ -357,18 +352,4 @@ SmallVector<Value> getBatchCombinerCaptures(Operation *op) {
   return {captures.begin(), captures.end()};
 }
 
-Operation *rewriteBatchReduction(Operation *op, ValueRange inputs,
-                                 TypeRange results, IRMapping &mapping,
-                                 IRRewriter &rewriter) {
-  IRMapping operands = mapping;
-  for (auto [original, value] : llvm::zip(op->getOperands(), inputs))
-    operands.map(original, value);
-  Operation *result = rewriter.clone(*op, operands);
-  result->setAttr("axis",
-                  rewriter.getI32IntegerAttr(
-                      op->getAttrOfType<IntegerAttr>("axis").getInt() + 1));
-  for (auto [value, type] : llvm::zip(result->getResults(), results))
-    value.setType(type);
-  return result;
-}
 } // namespace mlir::triton::cfg

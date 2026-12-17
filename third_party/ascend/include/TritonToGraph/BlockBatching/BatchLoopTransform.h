@@ -12,7 +12,7 @@ namespace mlir::triton::cfg {
 LogicalResult groupBatchLoopIterations(scf::ForOp loop, int64_t factor);
 
 // Layer 3: transformation. Recompute only the program-axis loop's three
-// bounds. Existing reconstruction in BatchRewrite.cpp handles the body,
+// bounds. BatchLaneRewrite.cpp reconstructs the body,
 // iter_args and zero-iteration path.
 //
 // The caller supplies the original program ID and the folded scalar group*F;

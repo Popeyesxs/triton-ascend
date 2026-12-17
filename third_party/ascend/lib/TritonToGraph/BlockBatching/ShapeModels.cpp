@@ -5,7 +5,7 @@
 #include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton::cfg {
-Operation *rewriteBatchShape(Operation *op, TypeRange results,
+Operation *cloneWithLaneAxis(Operation *op, TypeRange results,
                              IRMapping &operands, IRRewriter &rewriter) {
   if (isa<triton::UnsplatOp>(op))
     return rewriter
@@ -13,7 +13,7 @@ Operation *rewriteBatchShape(Operation *op, TypeRange results,
                                    operands.lookup(op->getOperand(0)))
         .getOperation();
   Operation *result = rewriter.clone(*op, operands);
-  for (auto [value, type] : llvm::zip(result->getResults(), results))
+  for (auto [value, type] : llvm::zip_equal(result->getResults(), results))
     value.setType(type);
   if (auto axis = op->getAttrOfType<IntegerAttr>("axis"))
     result->setAttr("axis", rewriter.getI32IntegerAttr(axis.getInt() + 1));

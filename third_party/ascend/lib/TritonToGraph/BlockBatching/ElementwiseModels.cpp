@@ -23,9 +23,14 @@ bool hasSafeConstantPowExponent(triton::ExternElementwiseOp call) {
   return exponent > -2147483648.0 && exponent < 2147483648.0;
 }
 
-BatchInactivePolicy inactivePolicy(Operation *op,
-                                   const BatchOpDescriptor &descriptor,
-                                   unsigned operand) {
+enum class InactiveFill { Preserve, Zero, One };
+
+InactiveFill inactiveFill(Operation *op, const BatchOpDescriptor &descriptor,
+                          unsigned operand) {
+  auto policy = descriptor.inactiveInputs;
+  if (policy == BatchInactivePolicy::Preserve ||
+      policy == BatchInactivePolicy::IEEE)
+    return InactiveFill::Preserve;
   // The registered f32 tanh entry lowers to floating min/max, exp and div.
   // None has immediate integer UB on an inactive lane, including NaN/Inf.
   // pow's base also enters only floating arithmetic or bit reinterpretation;
@@ -37,80 +42,63 @@ BatchInactivePolicy inactivePolicy(Operation *op,
           (operand == 0 || hasSafeConstantPowExponent(call)))) &&
         call.getPure() && call.getLibname().empty() &&
         call.getLibpath().empty())
-      return BatchInactivePolicy::IEEE;
-  return descriptor.inactiveInputs;
+      return InactiveFill::Preserve;
+  if (policy == BatchInactivePolicy::Positive ||
+      (policy == BatchInactivePolicy::Divide && operand == 1))
+    return InactiveFill::One;
+  return InactiveFill::Zero;
 }
 } // namespace
+
 bool needsBatchActiveMask(Operation *op, const BatchOpDescriptor &descriptor) {
-  for (unsigned index = 0; index < op->getNumOperands(); ++index) {
-    auto policy = inactivePolicy(op, descriptor, index);
-    if (policy != BatchInactivePolicy::Preserve &&
-        policy != BatchInactivePolicy::IEEE)
-      return true;
-  }
-  return false;
+  return llvm::any_of(op->getOpOperands(), [&](OpOperand &operand) {
+    return inactiveFill(op, descriptor, operand.getOperandNumber()) !=
+           InactiveFill::Preserve;
+  });
 }
 
-FailureOr<SmallVector<Value>> prepareBatchElementwiseOperands(
-    Operation *op, const BatchOpDescriptor &descriptor, ValueRange operands,
-    Value activeMask, Location loc, IRRewriter &rewriter) {
-  SmallVector<Value> result(operands.begin(), operands.end());
-  if (!needsBatchActiveMask(op, descriptor))
-    return result;
-  if (!activeMask)
-    return failure();
+FailureOr<Operation *>
+rewriteBatchElementwise(Operation *op, const BatchOpDescriptor &descriptor,
+                        MutableArrayRef<Value> operands,
+                        RankedTensorType resultType, Value activeMask,
+                        IRRewriter &rewriter) {
+  Location loc = op->getLoc();
   for (auto [index, operand] : llvm::enumerate(operands)) {
-    auto policy = inactivePolicy(op, descriptor, index);
-    if (policy == BatchInactivePolicy::Preserve ||
-        policy == BatchInactivePolicy::IEEE)
+    auto fill = inactiveFill(op, descriptor, index);
+    if (fill == InactiveFill::Preserve)
       continue;
-    int64_t fill = 0;
-    if (policy == BatchInactivePolicy::Positive ||
-        (policy == BatchInactivePolicy::Divide && index == 1))
-      fill = 1;
-    auto type = cast<RankedTensorType>(operand.getType());
-    Type element = type.getElementType();
-    TypedAttr value;
-    if (isa<IntegerType>(element))
-      value = rewriter.getIntegerAttr(element, fill);
-    else
-      value = rewriter.getFloatAttr(element, static_cast<double>(fill));
-    Value safe = rewriter.create<arith::ConstantOp>(
-        loc, type, DenseElementsAttr::get(type, value));
-    // A select of the RESULT would be too late for integer division, shifts,
-    // or float-to-int conversion: sanitize the operands before evaluation.
+    if (!activeMask)
+      return failure();
+    // Selecting the result is too late for division, shifts and FP-to-int.
+    Type type = operand.getType();
+    auto value = fill == InactiveFill::One ? rewriter.getOneAttr(type)
+                                           : rewriter.getZeroAttr(type);
+    Value safe = rewriter.create<arith::ConstantOp>(loc, value);
     auto select =
         rewriter.create<arith::SelectOp>(loc, activeMask, operand, safe);
     select->setAttr(kBatchSafeInputAttr, rewriter.getUnitAttr());
-    result[index] = select;
+    operands[index] = select;
   }
-  return result;
-}
-Operation *rewriteBatchElementwise(Operation *op,
-                                   const BatchOpDescriptor &descriptor,
-                                   ValueRange operands,
-                                   RankedTensorType resultType, Location loc,
-                                   IRRewriter &rewriter) {
-  if (descriptor.name == "arith.ceildivui") {
+  if (isa<arith::CeilDivUIOp>(op)) {
     // q + (r != 0) is exact throughout the original unsigned domain. It
     // cannot overflow: b == 1 implies r == 0; b > 1 leaves room for +1.
     Value quotient =
         rewriter.create<arith::DivUIOp>(loc, operands[0], operands[1]);
     Value remainder =
         rewriter.create<arith::RemUIOp>(loc, operands[0], operands[1]);
-    TypedAttr zero = rewriter.getIntegerAttr(resultType.getElementType(), 0);
     Value zeros = rewriter.create<arith::ConstantOp>(
-        loc, resultType, DenseElementsAttr::get(resultType, zero));
+        loc, rewriter.getZeroAttr(resultType));
     Value nonzero = rewriter.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::ne, remainder, zeros);
     Value increment = rewriter.create<arith::ExtUIOp>(loc, resultType, nonzero);
     return rewriter.create<arith::AddIOp>(loc, quotient, increment)
         .getOperation();
   }
+  // Preserve the existing last binding for repeated SSA operands, including
+  // slots with different safe inputs. ceildivui above uses each slot directly.
   IRMapping mapping;
-  for (auto [original, value] : llvm::zip(op->getOperands(), operands))
-    mapping.map(original, value);
-  Operation *result = rewriter.clone(*op, mapping);
+  mapping.map(op->getOperands(), operands);
+  Operation *result = rewriter.cloneWithoutRegions(*op, mapping);
   result->getResult(0).setType(resultType);
   return result;
 }

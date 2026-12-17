@@ -5,6 +5,7 @@
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/DataLayout.h"
@@ -16,11 +17,6 @@ namespace {
 using E = BatchExprRef;
 using K = BatchExpr;
 using Axes = SmallVector<E>;
-Type element(Type type) {
-  if (auto tensor = dyn_cast<RankedTensorType>(type))
-    return tensor.getElementType();
-  return type;
-}
 E constant(int64_t value, unsigned bits = 64) {
   return K::leaf(K::Constant, value, bits);
 }
@@ -119,13 +115,14 @@ std::optional<unsigned> BatchAnalyzer::sourceLoopID(Operation *loop) {
   return id;
 }
 unsigned BatchAnalyzer::bits(Type type) {
-  type = element(type);
+  type = getElementTypeOrSelf(type);
   if (auto integer = dyn_cast<IntegerType>(type))
     return integer.getWidth();
   return type.isIndex() ? indexBits : 0;
 }
 unsigned BatchAnalyzer::width(Value pointer, bool normalizedBool) {
-  auto type = dyn_cast<triton::PointerType>(element(pointer.getType()));
+  auto type =
+      dyn_cast<triton::PointerType>(getElementTypeOrSelf(pointer.getType()));
   if (!type || !type.getPointeeType().isIntOrFloat())
     return 0;
   unsigned n = type.getPointeeType().getIntOrFloatBitWidth();
@@ -134,12 +131,11 @@ unsigned BatchAnalyzer::width(Value pointer, bool normalizedBool) {
   return n == 8 || n == 16 || n == 32 || n == 64 ? n / 8 : 0;
 }
 std::optional<Axes> BatchAnalyzer::sourceAxes(Operation *op, const Axes &axes) {
-  auto name = op->getName().getStringRef();
-  if (name != "tt.expand_dims" && name != "tt.broadcast" &&
-      name != "tt.trans" && name != "tt.reshape" && name != "tt.unsplat")
+  if (!isa<triton::ExpandDimsOp, triton::BroadcastOp, triton::TransOp,
+           triton::ReshapeOp, triton::UnsplatOp>(op))
     return std::nullopt;
   auto source = cast<RankedTensorType>(op->getOperand(0).getType());
-  if (name == "tt.unsplat")
+  if (isa<triton::UnsplatOp>(op))
     return Axes(source.getRank(), constant(0));
   auto result = cast<RankedTensorType>(op->getResult(0).getType());
   if (static_cast<int64_t>(axes.size()) != result.getRank()) {
@@ -147,17 +143,15 @@ std::optional<Axes> BatchAnalyzer::sourceAxes(Operation *op, const Axes &axes) {
     return Axes{};
   }
   Axes mapped = axes;
-  if (name == "tt.expand_dims") {
-    auto axis = op->getAttrOfType<IntegerAttr>("axis").getInt();
-    mapped.erase(mapped.begin() + axis);
-  } else if (name == "tt.broadcast") {
+  if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
+    mapped.erase(mapped.begin() + expand.getAxis());
+  } else if (isa<triton::BroadcastOp>(op)) {
     for (auto [axis, extent] : llvm::enumerate(source.getShape()))
       if (extent == 1)
         mapped[axis] = constant(0);
-  } else if (name == "tt.trans") {
+  } else if (auto trans = dyn_cast<triton::TransOp>(op)) {
     mapped.assign(source.getRank(), constant(0));
-    auto order = op->getAttrOfType<DenseI32ArrayAttr>("order").asArrayRef();
-    for (auto [axis, original] : llvm::enumerate(order))
+    for (auto [axis, original] : llvm::enumerate(trans.getOrder()))
       mapped[original] = axes[axis];
   } else if (source.getShape() != result.getShape()) {
     if (source.getNumElements() == 1)
@@ -215,8 +209,7 @@ E BatchAnalyzer::integer(Value value, const Axes &axes) {
   } else if (auto mapped = sourceAxes(op, axes)) {
     return integer(op->getOperand(0), *mapped);
   } else {
-    auto name = op->getName().getStringRef();
-    if (name == "arith.divsi" || name == "arith.remsi") {
+    if (isa<arith::DivSIOp, arith::RemSIOp>(op)) {
       auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
       auto divisor = op->getOperand(1).getDefiningOp<arith::ConstantOp>();
       auto amount =
@@ -227,28 +220,27 @@ E BatchAnalyzer::integer(Value value, const Axes &axes) {
       // outside the affine access model.
       if (pid && amount && amount.getInt() > 0 && bitWidth == 32)
         return K::leaf(
-            name == "arith.divsi" ? K::ProgramQuotient : K::ProgramRemainder,
+            isa<arith::DivSIOp>(op) ? K::ProgramQuotient : K::ProgramRemainder,
             static_cast<int64_t>(pid.getAxis()), 32, amount.getInt());
     }
     if (scalarBounds && !isa<RankedTensorType>(value.getType()) &&
-        (name == "arith.minsi" || name == "arith.maxsi"))
-      return K::node(name == "arith.minsi" ? K::MinSI : K::MaxSI, bitWidth,
+        isa<arith::MinSIOp, arith::MaxSIOp>(op))
+      return K::node(isa<arith::MinSIOp>(op) ? K::MinSI : K::MaxSI, bitWidth,
                      integer(op->getOperand(0), {}),
                      integer(op->getOperand(1), {}));
-    if (name == "arith.addi" || name == "arith.subi" || name == "arith.muli")
-      return K::node(name == "arith.addi"   ? K::Add
-                     : name == "arith.subi" ? K::Sub
-                                            : K::Mul,
+    if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op))
+      return K::node(isa<arith::AddIOp>(op)   ? K::Add
+                     : isa<arith::SubIOp>(op) ? K::Sub
+                                              : K::Mul,
                      bitWidth, integer(op->getOperand(0), axes),
                      integer(op->getOperand(1), axes));
-    if (name == "arith.extsi" || name == "arith.extui" ||
-        name == "arith.trunci")
-      return K::node(name == "arith.extsi"   ? K::ExtSI
-                     : name == "arith.extui" ? K::ExtUI
-                                             : K::Trunc,
+    if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(op))
+      return K::node(isa<arith::ExtSIOp>(op)   ? K::ExtSI
+                     : isa<arith::ExtUIOp>(op) ? K::ExtUI
+                                               : K::Trunc,
                      bitWidth, integer(op->getOperand(0), axes), {},
                      bits(op->getOperand(0).getType()));
-    if (name == "arith.index_cast" || name == "arith.index_castui") {
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op)) {
       unsigned before = bits(op->getOperand(0).getType());
       if (!before) {
         fail(value, "INDEX_LAYOUT_NOT_PROVEN");
@@ -258,7 +250,7 @@ E BatchAnalyzer::integer(Value value, const Axes &axes) {
         return integer(op->getOperand(0), axes);
       auto cast = before > bitWidth
                       ? K::Trunc
-                      : (name == "arith.index_castui" ? K::ExtUI : K::ExtSI);
+                      : (isa<arith::IndexCastUIOp>(op) ? K::ExtUI : K::ExtSI);
       return K::node(cast, bitWidth, integer(op->getOperand(0), axes), {},
                      before);
     }
@@ -275,7 +267,7 @@ BatchAnalyzer::pointerRecurrence(BlockArgument arg) {
   if (!pointerRecurrences)
     return std::nullopt;
   auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
-  if (!loop || arg.getArgNumber() == 0)
+  if (!loop || arg == loop.getInductionVar())
     return std::nullopt;
   auto step = loop.getStep().getDefiningOp<arith::ConstantOp>();
   auto amount = step ? dyn_cast<IntegerAttr>(step.getValue()) : IntegerAttr{};
@@ -283,9 +275,8 @@ BatchAnalyzer::pointerRecurrence(BlockArgument arg) {
   // division / data-dependent recurrence is intentionally not approximated.
   if (!amount || amount.getInt() != 1)
     return std::nullopt;
-  unsigned index = arg.getArgNumber() - 1;
-  Value initial = loop.getInitArgs()[index];
-  Value next = cast<scf::YieldOp>(loop.getBody()->back()).getOperand(index);
+  Value initial = loop.getTiedLoopInit(arg)->get();
+  Value next = loop.getTiedLoopYieldedValue(arg)->get();
   if (next == arg)
     return std::make_pair(initial, Value{});
   auto advance = next.getDefiningOp<triton::AddPtrOp>();
@@ -372,7 +363,8 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
     return base;
   }
   if (isa<triton::BitcastOp>(op) &&
-      isa<triton::PointerType>(element(op->getOperand(0).getType())))
+      isa<triton::PointerType>(
+          getElementTypeOrSelf(op->getOperand(0).getType())))
     return pointer(op->getOperand(0), axes,
                    normalizedBool || isBatchBoolToByteCast(op));
   if (isa<triton::IntToPtrOp>(op)) {
@@ -398,13 +390,12 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value value,
     return addressInteger(splat.getSrc(), {});
   if (auto mapped = sourceAxes(op, axes))
     return addressInteger(op->getOperand(0), *mapped);
-  auto name = op->getName().getStringRef();
-  if (name == "arith.index_cast" || name == "arith.index_castui") {
+  if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op)) {
     if (bits(op->getOperand(0).getType()) == 64)
       return addressInteger(op->getOperand(0), axes);
     return {};
   }
-  if (name != "arith.addi" && name != "arith.subi")
+  if (!isa<arith::AddIOp, arith::SubIOp>(op))
     return {};
   Pointer lhs = addressInteger(op->getOperand(0), axes);
   Pointer rhs = addressInteger(op->getOperand(1), axes);
@@ -414,14 +405,14 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value value,
   }
   if (!lhs && !rhs)
     return {};
-  if (!lhs && name == "arith.subi")
+  if (!lhs && isa<arith::SubIOp>(op))
     return {};
   bool hasLeftRoot = static_cast<bool>(lhs);
   Pointer base = hasLeftRoot ? std::move(lhs) : std::move(rhs);
   Value delta = op->getOperand(hasLeftRoot ? 1 : 0);
   E change = integer(delta, axes);
   base.offset =
-      name == "arith.addi"
+      isa<arith::AddIOp>(op)
           ? add(std::move(base.offset), std::move(change))
           : K::node(K::Sub, 64, std::move(base.offset), std::move(change));
   base.checks.push_back(base.offset);
@@ -519,33 +510,24 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
   function.walk([&](Operation *op) {
     if (missingLoop || !reason.empty())
       return;
-    Value ptr, predicate;
-    bool write = false, isVolatile = false;
-    if (auto load = dyn_cast<triton::LoadOp>(op)) {
-      if (!load.getBoundaryCheck().empty() || load.getPadding()) {
-        reason = "UNNORMALIZED_BOUNDARY_CHECK";
-        operation = op;
-        return;
-      }
-      if (load.getMask() && !load.getOther()) {
-        reason = "MASKED_LOAD_REQUIRES_OTHER";
-        operation = op;
-        return;
-      }
-      ptr = load.getPtr();
-      predicate = load.getMask();
-      isVolatile = load.getIsVolatile();
-    } else if (auto store = dyn_cast<triton::StoreOp>(op)) {
-      if (!store.getBoundaryCheck().empty()) {
-        reason = "UNNORMALIZED_BOUNDARY_CHECK";
-        operation = op;
-        return;
-      }
-      ptr = store.getPtr();
-      predicate = store.getMask();
-      write = true;
-    } else
+    auto load = dyn_cast<triton::LoadOp>(op);
+    auto store = dyn_cast<triton::StoreOp>(op);
+    if (!load && !store)
       return;
+    if (load ? !load.getBoundaryCheck().empty() || load.getPadding()
+             : !store.getBoundaryCheck().empty()) {
+      reason = "UNNORMALIZED_BOUNDARY_CHECK";
+      operation = op;
+      return;
+    }
+    if (load && load.getMask() && !load.getOther()) {
+      reason = "MASKED_LOAD_REQUIRES_OTHER";
+      operation = op;
+      return;
+    }
+    Value ptr = load ? load.getPtr() : store.getPtr();
+    Value predicate = load ? load.getMask() : store.getMask();
+    bool write = !!store, isVolatile = load && load.getIsVolatile();
     budget = 1024;
     Axes axes;
     SmallVector<int64_t> shape;
@@ -590,59 +572,38 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     if (!reason.empty())
       return;
     SmallVector<unsigned, 0> loops;
-    for (Operation *parent = op->getParentOp();
-         parent != function.getOperation(); parent = parent->getParentOp()) {
-      if (auto loop = dyn_cast<scf::ForOp>(parent)) {
-        // Loop stores use the same proof as loop loads: normalize the address
-        // onto the logical axis, then prove its direction and stride chain in
-        // layout analysis. If proof fails, LOOP_ACCESS_NOT_PROVEN rejects the
-        // whole kernel rather than admitting an unproved access.
-        BatchLoopFact fact;
-        auto id = sourceLoopID(loop);
-        if (!id)
-          return;
-        fact.id = *id;
-        fact.bits = bits(loop.getInductionVar().getType());
-        fact.lower = integer(loop.getLowerBound(), {});
-        fact.upper = integer(loop.getUpperBound(), {});
-        fact.step = integer(loop.getStep(), {});
-        // Cross-row reductions appear as iter_args in the IR. This is the sole
-        // producer of the carriesValues fact consumed by loop legality checks.
-        fact.carriesValues = batchLoopCarriesValues(loop);
-        loops.push_back(fact.id);
-        loopsByID.try_emplace(fact.id, std::move(fact));
-      }
+    // Preserve innermost-first IDs and charge the same budget per access.
+    for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
+         loop = loop->getParentOfType<scf::ForOp>()) {
+      auto id = sourceLoopID(loop);
+      if (!id)
+        return;
+      loops.push_back(*id);
+      loopsByID.try_emplace(
+          *id, BatchLoopFact{*id, bits(loop.getInductionVar().getType()),
+                             integer(loop.getLowerBound(), {}),
+                             integer(loop.getUpperBound(), {}),
+                             integer(loop.getStep(), {}),
+                             batchLoopCarriesValues(loop)});
     }
     E predicateMask = mask(predicate, axes);
     if (!reason.empty())
       return;
     workspace.recordAccess(op);
-    accesses.push_back({base.root, bytes, write, std::move(shape),
-                        std::move(base.offset), std::move(predicateMask),
-                        std::move(base.checks), std::move(loops), isVolatile,
-                        deviceAddress, normalizedPointer});
-    auto &access = accesses.back();
-    if (auto load = dyn_cast<triton::LoadOp>(op)) {
-      access.cache = static_cast<int64_t>(load.getCache());
-      access.evict = static_cast<int64_t>(load.getEvict());
-    } else {
-      auto store = cast<triton::StoreOp>(op);
-      access.cache = static_cast<int64_t>(store.getCache());
-      access.evict = static_cast<int64_t>(store.getEvict());
-    }
+    accesses.push_back(
+        {base.root, bytes, write, std::move(shape), std::move(base.offset),
+         std::move(predicateMask), std::move(base.checks), std::move(loops),
+         isVolatile, deviceAddress, normalizedPointer,
+         static_cast<int64_t>(load ? load.getCache() : store.getCache()),
+         static_cast<int64_t>(load ? load.getEvict() : store.getEvict())});
   });
   if (missingLoop || !workspace.validSourceMapping(accesses.size())) {
-    BatchAnalysisReport first;
-    setBatchDiagnostic(first, missingLoop ? missingLoop : fallbackLocation,
-                       missingLoop ? "MISSING_BATCH_SOURCE_LOOP"
-                                   : "INVALID_BATCH_SOURCE_MAPPING");
+    auto first = snapshotBatchDiagnostic(
+        missingLoop ? missingLoop : fallbackLocation, "source",
+        missingLoop ? "MISSING_BATCH_SOURCE_LOOP"
+                    : "INVALID_BATCH_SOURCE_MAPPING");
     workspace.invalidateSource();
-    return Result::error({std::move(first.reason),
-                          "source",
-                          std::move(first.operation),
-                          std::move(first.location),
-                          std::move(first.context),
-                          {}});
+    return Result::error(std::move(first));
   }
   if (reason.empty() && accesses.empty())
     reason = "NO_MEMORY_ACCESSES";

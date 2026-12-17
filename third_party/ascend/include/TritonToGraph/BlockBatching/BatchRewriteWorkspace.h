@@ -1,10 +1,10 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_BATCHREWRITEWORKSPACE_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_BATCHREWRITEWORKSPACE_H
-#include "TritonToGraph/BlockBatching/BatchPlan.h"
+#include "TritonToGraph/BlockBatching/BatchFacts.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Operation.h"
-#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallBitVector.h"
 namespace mlir::triton::cfg {
 enum class BatchVariation { Unknown, Uniform, Varying };
@@ -28,11 +28,6 @@ private:
 
 public:
   std::shared_ptr<const BatchFacts> facts;
-  std::shared_ptr<const BatchPlan> acceptedPlan;
-  llvm::SmallVector<BatchEffectObligation, 0> pendingEffects;
-  llvm::SmallVector<unsigned, 0> pendingTerminalReads;
-  std::optional<int> pendingGuardAxis;
-  llvm::DenseSet<Operation *> replicatedLoads;
   SmallVector<Operation *> semanticAccesses;
   ArrayRef<Operation *> sourceAccesses() const { return sources; }
   const auto &sourceIDsByOp() const { return sourceIDs; }
@@ -69,9 +64,9 @@ public:
     return i != values.end() && i->second.source == BatchVariation::Varying;
   }
   void recordVariation(Value v, bool varies) {
-    if (varies || !known(v))
-      values[v].source =
-          varies ? BatchVariation::Varying : BatchVariation::Uniform;
+    auto &state = values[v].source;
+    if (varies || state == BatchVariation::Unknown)
+      state = varies ? BatchVariation::Varying : BatchVariation::Uniform;
   }
   bool mergeRows(Value v, const llvm::SmallBitVector &rows, bool unknown) {
     if (rows.none() && !unknown)
@@ -109,24 +104,19 @@ public:
   std::optional<IRMapping> cloneOperands(Operation *op,
                                          ValueRange captures = {}) const {
     IRMapping mapped;
-    auto bind = [&](ValueRange operands) {
-      for (Value v : operands) {
+    for (ValueRange range : {ValueRange(op->getOperands()), captures})
+      for (Value v : range) {
         Value generated = lookupGenerated(v);
         if (!generated)
-          return false;
+          return std::nullopt;
         mapped.map(v, generated);
       }
-      return true;
-    };
-    if (!bind(op->getOperands()) || !bind(captures))
-      return std::nullopt;
     return mapped;
   }
   void invalidateSource() {
     sources.clear();
     sourceIDs.clear();
     loopIDs.clear();
-    replicatedLoads.clear();
     values.clear();
   }
   void invalidateGenerated() {

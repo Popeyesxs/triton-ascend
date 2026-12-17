@@ -4,9 +4,9 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 namespace mlir::triton::cfg {
-// All input operands are already mapped to their batch representation. The
-// caller handles U/V broadcasting for the two operands of join.
-Operation *rewriteBatchShape(Operation *op, TypeRange results,
+// Clone one validated shape, reduction, scan or dot with a leading lane
+// dimension. The mapping must cover operands and combiner captures.
+Operation *cloneWithLaneAxis(Operation *op, TypeRange results,
                              IRMapping &operands, IRRewriter &rewriter);
 } // namespace mlir::triton::cfg
 #endif

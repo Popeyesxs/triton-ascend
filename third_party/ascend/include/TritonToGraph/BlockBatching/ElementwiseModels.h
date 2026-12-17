@@ -14,15 +14,12 @@ inline constexpr llvm::StringLiteral kBatchSafeInputAttr =
 // FP-to-integer conversion. No nnan/ninf promises are admitted by the registry.
 bool needsBatchActiveMask(Operation *op, const BatchOpDescriptor &descriptor);
 
-// Operands already have their final common shape; activeMask has the same
-// shape with i1 elements. Only newly inactive lanes may have inputs replaced.
-FailureOr<SmallVector<Value>> prepareBatchElementwiseOperands(
-    Operation *op, const BatchOpDescriptor &descriptor, ValueRange operands,
-    Value activeMask, Location loc, IRRewriter &rewriter);
-Operation *rewriteBatchElementwise(Operation *op,
-                                   const BatchOpDescriptor &descriptor,
-                                   ValueRange operands,
-                                   RankedTensorType resultType, Location loc,
-                                   IRRewriter &rewriter);
+// Rewrite a single-result leaf. Sanitize its lifted operands in place before
+// evaluation. A required lane mask must have the common shape and i1 elements.
+FailureOr<Operation *>
+rewriteBatchElementwise(Operation *op, const BatchOpDescriptor &descriptor,
+                        MutableArrayRef<Value> operands,
+                        RankedTensorType resultType, Value activeMask,
+                        IRRewriter &rewriter);
 } // namespace mlir::triton::cfg
 #endif

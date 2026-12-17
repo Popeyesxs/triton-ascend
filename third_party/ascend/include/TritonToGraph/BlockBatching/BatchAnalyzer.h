@@ -4,6 +4,7 @@
 #include "TritonToGraph/BlockBatching/BatchResult.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/DenseSet.h"
 namespace mlir::triton::cfg {
 unsigned getBatchIndexBitWidth(ModuleOp module);
 class BatchAnalyzer {

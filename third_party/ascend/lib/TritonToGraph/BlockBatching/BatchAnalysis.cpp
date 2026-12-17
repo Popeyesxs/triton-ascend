@@ -1,24 +1,22 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-#include "TritonToGraph/BlockBatching/BatchRequest.h"
+#include "BatchRewrite.h"
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 #include <limits>
 
 namespace mlir::triton::cfg {
-std::string describeBatchComputation(Operation *root) {
+void BatchRewrite::describeComputation() {
+  Operation *root = function;
   llvm::json::Array aggregations;
   llvm::DenseMap<Operation *, int64_t> ids;
   root->walk([&](Operation *op) {
-    if (isa<triton::ReduceOp, triton::ScanOp>(op))
-      ids[op] = ids.size();
-  });
-  root->walk([&](Operation *op) {
-    if (!ids.count(op))
+    if (!isa<triton::ReduceOp, triton::ScanOp>(op))
       return;
+    // SSA producers precede their users in the validated single-block regions.
+    ids[op] = ids.size();
     llvm::json::Object record;
     record["id"] = ids.lookup(op);
     record["kind"] = isa<triton::ScanOp>(op) ? "scan" : "reduce";
@@ -74,39 +72,30 @@ std::string describeBatchComputation(Operation *root) {
     record["direct_input_aggregations"] = std::move(producers);
     aggregations.push_back(std::move(record));
   });
-  llvm::json::Object result;
-  result["version"] = 1;
-  result["scope"] = "normalized_original_program";
-  result["lane_policy"] = "separate_original_domains";
-  result["aggregations"] = std::move(aggregations);
-  return llvm::formatv("{0}", llvm::json::Value(std::move(result))).str();
+  computation["version"] = 1;
+  computation["scope"] = "normalized_original_program";
+  computation["lane_policy"] = "separate_original_domains";
+  computation["aggregations"] = std::move(aggregations);
 }
 
 namespace {
 constexpr llvm::StringLiteral vvAggregationId = "__vv_aggregation_id";
 }
 
-void markVvAggregations(Operation *root) {
+// Combiner validation excludes nested aggregations, so the source list
+// has the same aggregation order as the postorder computation description.
+void BatchRewrite::markAggregations() {
+  Builder builder(function.getContext());
   int64_t id = 0;
-  Builder builder(root->getContext());
-  root->walk([&](Operation *op) {
+  for (Operation *op : validated)
     if (isa<triton::ReduceOp, triton::ScanOp>(op))
       op->setAttr(vvAggregationId, builder.getI64IntegerAttr(id++));
-  });
 }
 
-LogicalResult finalizeVvComputation(Operation *root, std::string &description,
-                                    bool sequential, int64_t factor) {
-  auto parsed = llvm::json::parse(description);
-  if (!parsed) {
-    llvm::consumeError(parsed.takeError());
-    return failure();
-  }
-  auto *object = parsed->getAsObject();
-  auto *sources = object ? object->getArray("aggregations") : nullptr;
-  if (!sources)
-    return failure();
+LogicalResult BatchRewrite::finalizeComputation(bool sequential) {
+  auto *sources = computation.getArray("aggregations");
   SmallVector<llvm::json::Array> targets(sources->size());
+  Operation *root = function;
   bool valid = true;
   int64_t generatedId = 0;
   root->walk([&](Operation *op) {
@@ -138,7 +127,7 @@ LogicalResult finalizeVvComputation(Operation *root, std::string &description,
     // A varying computation must have exactly one new leading lane dimension.
     bool prefix = !sequential && type.getRank() == shape->size() + 1;
     if (type.getRank() != shape->size() + static_cast<size_t>(prefix) ||
-        (prefix && type.getDimSize(0) != factor) ||
+        (prefix && type.getDimSize(0) != request.factor) ||
         axis.getInt() != *originalAxis + static_cast<int64_t>(prefix)) {
       valid = false;
       return;
@@ -172,11 +161,10 @@ LogicalResult finalizeVvComputation(Operation *root, std::string &description,
     record["lifted_axis"] = *axis;
     record["mapped_operations"] = std::move(mapped);
   }
-  (*object)["version"] = 2;
-  (*object)["stage"] = "semantic_ttir_before_memory_views";
-  (*object)["schedule"] =
+  computation["version"] = 2;
+  computation["stage"] = "semantic_ttir_before_memory_views";
+  computation["schedule"] =
       sequential ? "sequential_iterations" : "program_lanes";
-  description = llvm::formatv("{0}", *parsed).str();
   return success();
 }
 
@@ -190,19 +178,19 @@ BatchDiagnostic snapshotBatchDiagnostic(Operation *op, llvm::StringRef stage,
   Operation *child = op;
   for (Operation *parent = op->getParentOp(); parent;
        child = parent, parent = parent->getParentOp()) {
-    if (parent->getName().getStringRef() == "tt.reduce") {
+    if (isa<triton::ReduceOp>(parent)) {
       report.context = "ReduceCombiner";
       break;
     }
-    if (parent->getName().getStringRef() == "tt.scan") {
+    if (isa<triton::ScanOp>(parent)) {
       report.context = "ScanCombiner";
       break;
     }
-    if (parent->getName().getStringRef() == "scf.for") {
+    if (isa<scf::ForOp>(parent)) {
       report.context = "ForBody";
       break;
     }
-    if (parent->getName().getStringRef() == "scf.if") {
+    if (isa<scf::IfOp>(parent)) {
       report.context = child->getParentRegion() == &parent->getRegion(0)
                            ? "IfThen"
                            : "IfElse";
@@ -244,11 +232,8 @@ FailureOr<BatchAnalysisReport> analyzeBlockBatching(ModuleOp module,
     report.reason = "FACTOR_OUT_OF_RANGE";
     return report;
   }
-  unsigned entries = 0;
-  for (auto function : module.getOps<triton::FuncOp>())
-    if (function.isPublic())
-      ++entries;
-  if (entries != 1) {
+  if (llvm::count_if(module.getOps<triton::FuncOp>(),
+                     [](triton::FuncOp f) { return f.isPublic(); }) != 1) {
     report.reason = "EXPECTED_SINGLE_PUBLIC_ENTRY";
     return report;
   }
@@ -256,22 +241,14 @@ FailureOr<BatchAnalysisReport> analyzeBlockBatching(ModuleOp module,
     const auto name = op->getName().getStringRef();
     ++report.operations[name.str()];
   });
-  if (report.reason.empty()) {
-    // Analyze with the same registry and verifier on a private clone. This
-    // report never authorizes a launch: alias/resource/mode proofs remain.
-    request.semanticOnly = true;
-    auto rewrite = probeBlockBatching(module, request);
-    if (failed(rewrite))
-      return failure();
-    report.status =
-        rewrite->status == "REWRITTEN" ? "ANALYZED" : rewrite->status;
-    report.reason = rewrite->reason;
-    report.location = rewrite->location;
-    report.operation = rewrite->operation;
-    report.context = rewrite->context;
-    report.layoutJSON = rewrite->layoutJSON;
-    report.computationJSON = rewrite->computationJSON;
-  }
-  return report;
+  // Keep the pre-normalization operation counts in the public analysis.
+  request.semanticOnly = true;
+  auto rewrite = probeBlockBatching(module, request);
+  if (failed(rewrite))
+    return failure();
+  if (rewrite->status == "REWRITTEN")
+    rewrite->status = "ANALYZED";
+  rewrite->operations = std::move(report.operations);
+  return BatchAnalysisReport(std::move(*rewrite));
 }
 } // namespace mlir::triton::cfg
