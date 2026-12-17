@@ -75,6 +75,17 @@ def row_reduction(X, Y, N: tl.constexpr, B: tl.constexpr, SCAN: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=['N'])
+def cyclic_pointwise(X, Y, N, B: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    grid = tl.num_programs(0)
+    offsets = tl.arange(0, B)
+    for start in range(pid * B, N, grid * B):
+        idx = start + offsets
+        x = tl.load(X + idx, idx < N, 0)
+        tl.store(Y + idx, x * 2 + 1, idx < N)
+
+
+@triton.jit(do_not_specialize=['N'])
 def iteration_groups(X, Y, A, N, B: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
     grid = tl.num_programs(0)
@@ -620,6 +631,21 @@ class TestVV:
         torch.testing.assert_close(y[:129].cpu(), expected, rtol=2.e-5, atol=2.e-5)
         assert (y[129] == -12345).all()
         assert_applied(kernel, 2)
+
+    def test_cyclic_loop_masks_short_group_and_final_element(self):
+        # Only the first program enters the last iteration. The last group has two inactive lanes.
+        n = 2 * 7 * 32 + 1
+        x = torch.arange(n, dtype=torch.float32)
+        buf = torch.full((n + 128, ), -123., device='npu')
+        kernel = cyclic_pointwise[(7, )](x.npu(), buf[32:-96], n, 32, block_batching_factor=3, block_batching_axis=0)
+        torch.npu.synchronize()
+        torch.testing.assert_close(buf[32:-96].cpu(), x * 2 + 1, rtol=0, atol=0)
+        assert (buf[:32] == -123).all() and (buf[-96:] == -123).all()
+        assert_applied(kernel, 3)
+        assert kernel.last_launch['grouping'] == 'programs'
+        assert kernel.last_launch['batch_grid'] == (3, 1, 1)
+        plans = kernel.block_batching['layout']['accesses']
+        assert len(plans) == 2 and all(p['rewritten'] and p['action'] == 'MemoryView' for p in plans)
 
     def test_iteration_recurrence_and_short_loop_fallback(self):
         for n in (4099, 513):
