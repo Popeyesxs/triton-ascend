@@ -29,8 +29,9 @@ config.suffixes = ['.mlir']
 # test_source_root: The root path where tests are located.
 config.test_source_root = os.path.dirname(os.path.abspath(__file__))
 
-# test_exec_root: The root path where tests should be run.
-config.test_exec_root = os.path.join(config.triton_obj_root, 'test')
+# Upstream CMake scans <build>/test recursively when registering lit targets.
+# Keep Ascend outputs separate to avoid duplicate targets on reconfigure.
+config.test_exec_root = os.path.join(config.triton_obj_root, 'test-ascend')
 config.substitutions.append(('%PATH%', config.environment['PATH']))
 
 llvm_config.with_system_environment(['HOME', 'INCLUDE', 'LIB', 'TMP', 'TEMP'])
@@ -40,11 +41,6 @@ llvm_config.with_system_environment(['HOME', 'INCLUDE', 'LIB', 'TMP', 'TEMP'])
 # directories.
 config.excludes = ['Inputs', 'Examples', 'CMakeLists.txt', 'README.txt', 'LICENSE.txt']
 
-# test_source_root: The root path where tests are located.
-config.test_source_root = os.path.dirname(__file__)
-
-# test_exec_root: The root path where tests should be run.
-config.test_exec_root = os.path.join(config.triton_obj_root, 'test')
 config.triton_tools_dir = os.path.join(config.triton_obj_root, 'bin')
 config.filecheck_dir = config.llvm_tools_dir
 # FileCheck -enable-var-scope is enabled by default in MLIR test
