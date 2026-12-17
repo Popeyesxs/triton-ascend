@@ -76,13 +76,12 @@ from triton.backends.ascend.driver import (NPUUtils)
 from triton.backends.ascend.block_batching import BatchRequest, IMPLEMENTATION_VERSION
 from triton.backends.ascend.block_batching_worker import BatchCompileError, BatchDecline, _active_attempt
 from triton.backends.ascend.block_batching_report import memory_compile_options as batching_memory_compile_options
-from triton.backends.ascend.block_batching_report import vv_layout_refusal as batching_vv_layout_refusal
-from triton.backends.ascend.block_batching_report import vv_computation_refusal as batching_vv_computation_refusal
 from triton.backends.ascend.block_batching_report import vv_memory_lowering_refusal as batching_vv_memory_lowering_refusal
 from triton.backends.ascend.block_batching_report import (
     VALIDATION_POLICY,
     CV_AUTO_BLOCKIFY_LOWERINGS,
     CV_MASKED_BATCH_LOWERINGS,
+    admit_batch_rewrite,
     validate_compilation_result,
 )
 from triton.backends.ascend.program_grid import (
@@ -447,47 +446,9 @@ def make_ttir(mod, metadata, opt):
         _remove_attr = getattr(ascend.ir, "remove_attr", None)
         if _remove_attr is not None:
             _remove_attr(mod, "hacc.block_batching_grid")
-        if report.get("implementation_version") != opt.block_batching_implementation:
-            raise BatchCompileError("REWRITER_IMPLEMENTATION_MISMATCH", stage="ttir")
-        if report.get("lane_width") != opt.block_batching_factor and report["compile_status"] == "REWRITTEN":
-            raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", stage="ttir")
-        # Retain native evidence even when admission fails before layout.
-        report["computation"] = json.loads(report.pop("computation_json", "") or "{}")
-        if report["compile_status"] not in ("REWRITTEN", "REJECTED"):
-            raise BatchCompileError("unknown rewrite status", stage="ttir")
-        if report["compile_status"] == "REJECTED":
-            analysis = {
-                key: report[key]
-                for key in ("selected_axis", "operations", "computation", "operation", "context", "location")
-            }
-            return BatchDecline(report["reason"], "ttir", analysis={"stage": "source", **analysis})
-        report["layout"] = json.loads(report.pop("layout_json"))
-        report["layout"]["requested_policy"] = opt.block_batching_layout
-        report["layout"]["selected_policy"] = layout_policy
-        report["guard"] = json.loads(report.pop("guard_json"))
-        report["guard"]["axis"] = report["selected_axis"]
-        if report.get("cv_lowering") in CV_MASKED_BATCH_LOWERINGS:
-            report["guard"]["require_same_fractal_bounds"] = True
-            from .block_batching_guard import static_cv_mask_refusal
-            reason = static_cv_mask_refusal(report["guard"])
-            if reason:
-                return BatchDecline(reason, "ttir")
-        from .block_batching_guard import bind_plan
-        bind_plan(report["guard"], batch_source)
-        report["owner"] = "block_batching"
-        refusal = batching_vv_computation_refusal(report)
-        if refusal:
-            return BatchDecline(
-                refusal, "ttir",
-                analysis={"stage": "source", "computation": report["computation"], "operations": report["operations"]})
-        report["admission"] = {"version": 1, "source": "proven", "layout": "pending", "memory_lowering": "pending"}
-        refusal = batching_vv_layout_refusal(report)
-        if refusal:
-            return BatchDecline(
-                refusal, "ttir",
-                analysis={key: report[key]
-                          for key in ("selected_axis", "operations", "layout", "computation")})
-        report["admission"]["layout"] = "proven"
+        decline = admit_batch_rewrite(report, opt, layout_policy, batch_source)
+        if decline is not None:
+            return decline
         report["plan_id"] = metadata["hash"]
         report["candidate_factor"] = opt.block_batching_factor
         metadata["block_batching"] = report

@@ -45,6 +45,61 @@ def _has_dot(mod):
     return found
 
 
+def admit_batch_rewrite(report, opt, layout_policy, batch_source):
+    """Decode native proofs and record admission only after both TTIR checks pass."""
+    import json
+    if report.get("implementation_version") != opt.block_batching_implementation:
+        raise BatchCompileError("REWRITER_IMPLEMENTATION_MISMATCH", stage="ttir")
+    if report.get("lane_width") != opt.block_batching_factor and report["compile_status"] == "REWRITTEN":
+        raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", stage="ttir")
+    # Retain native evidence even when admission fails before layout.
+    report["computation"] = json.loads(report.pop("computation_json", "") or "{}")
+    if report["compile_status"] not in ("REWRITTEN", "REJECTED"):
+        raise BatchCompileError("unknown rewrite status", stage="ttir")
+    if report["compile_status"] == "REJECTED":
+        analysis = {
+            key: report[key]
+            for key in ("selected_axis", "operations", "computation", "operation", "context", "location")
+        }
+        return BatchDecline(report["reason"], "ttir", analysis={"stage": "source", **analysis})
+    report["layout"] = json.loads(report.pop("layout_json"))
+    report["layout"].update(requested_policy=opt.block_batching_layout, selected_policy=layout_policy)
+    report["guard"] = json.loads(report.pop("guard_json"))
+    report["guard"]["axis"] = report["selected_axis"]
+    if report.get("cv_lowering") in CV_MASKED_BATCH_LOWERINGS:
+        report["guard"]["require_same_fractal_bounds"] = True
+        from .block_batching_guard import static_cv_mask_refusal
+        reason = static_cv_mask_refusal(report["guard"])
+        if reason:
+            return BatchDecline(reason, "ttir")
+    from .block_batching_guard import bind_plan
+    bind_plan(report["guard"], batch_source)
+    report["owner"] = "block_batching"
+    refusal = vv_computation_refusal(report)
+    if refusal:
+        analysis = dict(stage="source", computation=report["computation"], operations=report["operations"])
+        return BatchDecline(refusal, "ttir", analysis=analysis)
+    refusal = vv_layout_refusal(report)
+    if refusal:
+        analysis = {key: report[key] for key in ("selected_axis", "operations", "layout", "computation")}
+        return BatchDecline(refusal, "ttir", analysis=analysis)
+    report["admission"] = {"version": 1, "source": "proven", "layout": "proven", "memory_lowering": "pending"}
+
+
+def _skip_vv_checks(report):
+    return (report.get("owner") != "block_batching" or report.get("cv_mode") != "disabled"
+            or report.get("lane_width", 1) <= 1)
+
+
+def _row_rank(access):
+    shape = access.get("original_shape", [])
+    if shape is None or any(type(extent) is not int or extent <= 0 for extent in shape):
+        return None
+    # Retain the existing distinction between scalar accesses and a
+    # one-element row while ignoring singleton coordinate dimensions.
+    return max(1, sum(extent != 1 for extent in shape)) if shape else 0
+
+
 def _has_independent_row_layout(report):
     """Recognize top-level row accesses already covered by the source proof.
 
@@ -56,11 +111,8 @@ def _has_independent_row_layout(report):
     accesses = report.get("layout", {}).get("accesses", [])
     return bool(accesses) and all(
         access.get("control_flow_independent") is True and access.get("proof_scope") == "existing_guard_no_wrap"
-        and access.get("action") == "Keep" and access.get("rewritten") is False
-        and access.get("reason") == "ALREADY_STRUCTURED" and access.get("mask_class") == "independent_axes" and
-        (shape := access.get("original_shape", [])) and all(type(extent) is int and extent > 0
-                                                            for extent in shape) and sum(extent != 1
-                                                                                         for extent in shape) <= 1
+        and access.get("action") == "Keep" and access.get("rewritten") is False and access.get("reason") ==
+        "ALREADY_STRUCTURED" and access.get("mask_class") == "independent_axes" and _row_rank(access) == 1
         for access in accesses)
 
 
@@ -71,16 +123,14 @@ def vv_layout_refusal(report):
     layout evidence, shared accesses and control-flow bodies retain the
     existing refusal. No kernel names or measured timings enter this policy.
     """
-    if (report.get("owner") != "block_batching" or report.get("cv_mode") != "disabled"
-            or report.get("lane_width", 1) <= 1):
+    if _skip_vv_checks(report):
         return None
     # An unsupported symbolic bridge leaves coupled lane/local tail masks.
     # Structured lowering can implement their store as a full-tile read/select/
     # write, touching bytes owned by another program even when the source mask
     # proves disjoint writes. Require the layout proof before backend lowering.
-    if any(
-            access.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED"
-            for access in report.get("layout", {}).get("accesses", [])):
+    accesses = report.get("layout", {}).get("accesses", [])
+    if any(access.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED" for access in accesses):
         return "VV_SYMBOLIC_LAYOUT_NOT_PROVEN"
     if _has_independent_row_layout(report):
         return None
@@ -88,24 +138,15 @@ def vv_layout_refusal(report):
     if (not operations.get("tt.load") or not operations.get("tt.store")
             or any(operations.get(name) for name in ("tt.reduce", "tt.scan", "tt.dot"))):
         return None
-    accesses = report.get("layout", {}).get("accesses", [])
     if (any(operations.get(name) for name in ("scf.for", "scf.if"))
             and not all(access.get("control_flow_independent") is True for access in accesses)):
         return None
 
-    def row_rank(access):
-        shape = access.get("original_shape", [])
-        if any(type(extent) is not int or extent <= 0 for extent in shape):
-            return None
-        # Retain the existing distinction between scalar accesses and a
-        # one-element row while ignoring singleton coordinate dimensions.
-        return max(1, sum(extent != 1 for extent in shape)) if shape else 0
-
-    independent = [access for access in accesses if access.get("mask_class") == "independent_axes"]
+    independent = any(access.get("mask_class") == "independent_axes" for access in accesses)
     if independent and all(
             access.get("action") == "Keep" and access.get("rewritten") is False and (
-                (access.get("mask_class") == "independent_axes" and row_rank(access) == 1) or
-                (access.get("mask_class") == "shared" and row_rank(access) in (0, 1))) for access in accesses):
+                (access.get("mask_class") == "independent_axes" and _row_rank(access) == 1) or
+                (access.get("mask_class") == "shared" and _row_rank(access) in (0, 1))) for access in accesses):
         return "VV_POINTWISE_MEMORY_VIEW_REQUIRED"
     return None
 
@@ -117,8 +158,7 @@ def vv_computation_refusal(report):
     This boundary checks that their domain contract reached the compiler;
     neither operation counts nor a successful memory conversion replace it.
     """
-    if (report.get("owner") != "block_batching" or report.get("cv_mode") != "disabled"
-            or report.get("lane_width", 1) <= 1):
+    if _skip_vv_checks(report):
         return None
     computation = report.get("computation", {})
     schedule = "sequential_iterations" if report.get("vv_lowering") == "sequential_iterations_v1" else "program_lanes"
@@ -172,8 +212,7 @@ def vv_memory_lowering_refusal(report):
     reject residual indirect GM helpers regardless of the compute body.
     Internal tensor gathers and SIMT arithmetic are not memory refusals.
     """
-    if (report.get("owner") != "block_batching" or report.get("cv_mode") != "disabled"
-            or report.get("lane_width", 1) <= 1):
+    if _skip_vv_checks(report):
         return None
     observation = report.get("layout", {}).get("lowering_observation")
     if (not isinstance(observation, dict) or observation.get("stage") != "ttadapter"
@@ -311,7 +350,7 @@ def validate_compilation_result(metadata):
     workspace = metadata.get("workspace_size", 0)
     if type(workspace) is not int or workspace < 0:
         raise BatchCompileError("INVALID_WORKSPACE_SIZE", kind='InvalidArtifact', stage='validate')
-    cv = metadata["block_batching"].get("cv_mode") in ("independent_batch_v1", "spatial_concat_v1")
+    cv = _is_cv_report(metadata["block_batching"])
     if metadata.get("is_pure_simt") or metadata.get("mix_mode") not in (("mix", "aic") if cv else ("aiv", )):
         return BatchDecline("UNSUPPORTED_FINAL_EXECUTION_MODE", 'npubin')
     if cv:
@@ -341,7 +380,7 @@ def validated_candidate_report(candidate, request, implementation_version):
     import hashlib
     native_report = getattr(candidate.metadata, "block_batching", {})
     cv = _is_cv_report(native_report)
-    if (native_report.get("cv_mode") not in ("disabled", "independent_batch_v1", "spatial_concat_v1")
+    if ((not cv and native_report.get("cv_mode") != "disabled")
             or native_report.get("compile_status") != "COMPILED_GUARDED"
             or native_report.get("validation_policy") != (CV_VALIDATION_POLICY if cv else VALIDATION_POLICY)):
         raise BatchCompileError("CANDIDATE_VALIDATION_MISSING", kind='InvalidArtifact', stage='validate')

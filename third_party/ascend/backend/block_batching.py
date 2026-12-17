@@ -58,6 +58,17 @@ class ExecutionContract:
     def axis(self):
         return self._legacy_report.get('selected_axis') if self._legacy_report is not None else self._axis
 
+    def check(self, arguments, grid):
+        capture = _capture_state()
+        if self._legacy_report is None:
+            reason = _launch_refusal(self._factor, self._axis, grid, self.preserve_grid, capture, False)
+        else:
+            reason = candidate_launch_refusal(self._legacy_request, self._legacy_report, grid, self.preserve_grid,
+                                              capture, cv=_is_cv_report(self._legacy_report))
+        if reason is not None:
+            return False, reason
+        return self.guard([arguments[index] for index in self.positions], grid)
+
     @classmethod
     def from_validated_candidate(cls, candidate, request, report, positions, preserve_grid):
         from .block_batching_worker import BatchCompileError
@@ -426,7 +437,7 @@ def get_launch_handler():
 
 def _static_auto_decline(kernel):
     """Only complete, deterministic VV refusals can skip launch preparation."""
-    from .block_batching_worker import _cacheable_decline
+    from .block_auto import _cacheable_declines
 
     selection = kernel.block_auto_selection
     plan = selection.get("candidate_plan", {})
@@ -438,11 +449,7 @@ def _static_auto_decline(kernel):
         return False
     planned = {(p["axis"], p["factor"]) for p in candidates}
     rejected = {(p["axis"], p["factor"]) for p in declines}
-    return planned == rejected and all(
-        _cacheable_decline({k: v
-                            for k, v in p.items()
-                            if k not in ("axis", "factor")})
-        for p in declines)
+    return planned == rejected and _cacheable_declines(declines)
 
 
 def initialize_auto_kernel(cache, kernel):
@@ -485,33 +492,25 @@ def _core_floor():
     return int(override) if override is not None else available_aiv
 
 
-def _batched_blocks(grid, axis, factor):
-    batched = list(grid)
-    batched[axis] = (grid[axis] + factor - 1) // factor
-    return batched[0] * batched[1] * batched[2]
-
-
-def _reduces_blocks(grid, axis, factor):
-    """Whether batching this axis reduces the flattened block count."""
-    return _batched_blocks(grid, axis, factor) < _batched_blocks(grid, axis, 1)
-
-
 def candidate_launch_refusal(request, report, grid, preserve_grid, capture, *, cv):
-    """Return a refusal or None, preserving lazy queries and refusal precedence.
+    """Check a public request and its live report using the same gates as VV."""
+    return _launch_refusal(request.factor, report["selected_axis"], grid, preserve_grid, capture, cv)
 
-    The caller queries capture only after finding a candidate. The core query
-    remains lazy: earlier refusals must not read device/environment state.
-    Report reads intentionally retain their existing timing; isolating public
-    reports from execution is a separate behavior change.
-    """
-    if cv and grid[report["selected_axis"]] % request.factor:
-        # VV uses lane masks for tails; CV still requires complete groups.
+
+def _launch_refusal(factor, axis, grid, preserve_grid, capture, cv):
+    if cv and grid[axis] % factor:
         return "CV_GRID_NOT_DIVISIBLE"
-    if not preserve_grid and not _reduces_blocks(grid, report["selected_axis"], request.factor):
-        return "GRID_NOT_REDUCED"
-    # Manual and automatic CV use the same gates; only VV keeps the core floor.
-    if (not cv
-            and _batched_blocks(grid, report["selected_axis"], 1 if preserve_grid else request.factor) < _core_floor()):
+    blocks = grid[0] * grid[1] * grid[2]
+    if not preserve_grid:
+        batched = list(grid)
+        batched[axis] = (grid[axis] + factor - 1) // factor
+        merged = batched[0] * batched[1] * batched[2]
+        if merged >= blocks:
+            return "GRID_NOT_REDUCED"
+        blocks = merged
+    # Only VV uses the core floor. Keep this query after the grid checks
+    # and before any capture refusal, including for iteration grouping.
+    if not cv and blocks < _core_floor():
         return "GRID_BELOW_CORE_FLOOR"
     if capture is not False:
         return "CAPTURE_BASELINE" if capture else "CAPTURE_QUERY_UNAVAILABLE"
@@ -619,22 +618,13 @@ class BatchKernel:
         if any(x == 0 for x in grid):
             self._local.launch = {"runtime_status": "EMPTY_GRID", "applied_factor": 1, "original_grid": grid}
             return
-        selected = self.baseline
-        reason = self.block_batching.get("reason", "CANDIDATE_UNAVAILABLE")
-        accepted = False
         arguments = launch[9:]
         contract = self._contract
-        if self.candidate is not None:
-            capture = _capture_state()
-            live = contract._legacy_report
-            request = contract._legacy_request if live is not None else contract
-            report = live if live is not None else {'selected_axis': contract.axis}
-            reason = candidate_launch_refusal(request, report, grid, contract.preserve_grid, capture,
-                                              cv=_is_cv_report(live) if live is not None else False)
-            if reason is None:
-                accepted, reason = contract.guard([arguments[index] for index in contract.positions], grid)
-                if accepted:
-                    selected = contract.candidate
+        if self.candidate is None:
+            accepted, reason = False, self.block_batching.get("reason", "CANDIDATE_UNAVAILABLE")
+        else:
+            accepted, reason = contract.check(arguments, grid)
+        selected = contract.candidate if accepted else self.baseline
         # Never mix baseline function/metadata/workspace/layout with candidate.
         forwarded = list(launch)
         forwarded[4], forwarded[5] = selected.function, selected.packed_metadata

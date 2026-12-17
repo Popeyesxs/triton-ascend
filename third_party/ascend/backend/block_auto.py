@@ -30,20 +30,22 @@ def _cacheable_candidate(row):
     return False
 
 
-def _cacheable_selection(report):
+def _decline_payload(decline):
+    return {k: v for k, v in decline.items() if k not in ("factor", "axis")}
+
+
+def _cacheable_declines(declines):
     from .block_batching_worker import _cacheable_decline
+    return all(_cacheable_decline(_decline_payload(row)) for row in declines)
+
+
+def _cacheable_selection(report):
+    # An unpriced kernel can still have a deterministic model limit. Resource
+    # failures and abnormal exits carry a failure_kind and stay retryable.
     selection = report["selection"]
-    # A decision persists when every outcome behind it reproduces, not only
-    # when the model priced everything. A kernel the model cannot price is a
-    # stable fact about that kernel, so each process rediscovering it buys
-    # nothing. Resource limits and abnormal exits still arrive as a
-    # failure_kind and stay retryable.
     return (not selection.get("failure_kind")
-            and all(_cacheable_candidate(row) for row in selection["candidates"].values()) and all(
-                _cacheable_decline({k: v
-                                    for k, v in decline.items()
-                                    if k not in ("factor", "axis")})
-                for decline in report["plan"].get("declines", ())))
+            and all(_cacheable_candidate(row) for row in selection["candidates"].values())
+            and _cacheable_declines(report["plan"].get("declines", ())))
 
 
 class _SelectionCache:
@@ -130,6 +132,14 @@ def _has_grouped_scalar_stores(report):
     return False
 
 
+def _variant_options(options, contract, axis, factor):
+    """Use the requested axis for selection, negative caching and compilation."""
+    values = dict(options, block_batching_factor=factor, block_batching_axis=axis)
+    if factor > 1:
+        values["block_batching_grid"] = tuple(contract["grid"])
+    return values
+
+
 def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments, output):
     """Child-only frontend work. Retain the winner's exact TTIR for compilation."""
     from triton import knobs
@@ -148,10 +158,7 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
         if identity in declines:
             raise _NotApplicable(declines[identity]["reason"])
         if identity not in frontends:
-            values = dict(options, block_batching_factor=factor, block_batching_axis=axis)
-            if factor > 1:
-                values["block_batching_grid"] = tuple(contract["grid"])
-            opts = backend.parse_options(values)
+            opts = backend.parse_options(_variant_options(options, contract, axis, factor))
             variant = _variant_key(frozen, backend, opts, env_vars)
             cache = _candidate_cache(variant) if factor > 1 else None
             refusal = _cached_decline(cache,
@@ -159,7 +166,9 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
             if refusal is None:
                 module = frozen.make_ir(backend.target, opts, backend.get_codegen_implementation(opts),
                                         backend.get_module_map(), context)
-                cv = _has_dot(module)
+                # Only F1 determines the plan. make_ttir classifies each
+                # candidate after normalization, so skip its extra IR walk.
+                baseline_cv = _has_dot(module) if factor == 1 else None
                 metadata = dict(vars(opts), hash=variant)
                 result = make_ttir(module, metadata, opts)
                 if isinstance(result, BatchDecline):
@@ -167,7 +176,7 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
             if refusal is not None:
                 declines[identity] = refusal
                 raise _NotApplicable(refusal["reason"])
-            frontends[identity] = module, metadata, cv
+            frontends[identity] = module, metadata, baseline_cv
         return frontends[identity][1].get("block_batching", {})
 
     frontend(-1, 1)
@@ -220,10 +229,7 @@ def compile_auto_bundle(backend, src, options, compile_variant, *, env_vars):
     from triton import knobs
 
     common = {k: v for k, v in options.items() if k not in ("block_auto_contract", "block_batching_grid")}
-    # F1 is the ordinary artifact. The parent-resolved device snapshot only
-    # spares the candidate worker a device query the parent repeats here, so
-    # keeping it would split F1 away from the entry a plain launch or a warmup
-    # writes, and no automatic launch would ever hit the compilation cache.
+    # Drop the candidate's device snapshot so F1 shares the ordinary warmup key.
     baseline_options = dict(common, block_batching_factor=1, block_batching_axis=-1, block_compile_context=None)
     if not options.get("block_auto_contract"):
         return compile_variant(baseline_options)
@@ -270,12 +276,11 @@ def compile_auto_bundle(backend, src, options, compile_variant, *, env_vars):
                 selection=dict(factor=1, selected_axis=-1, selected_key="unmerged", reason="TTIR_SELECTION_TIMEOUT",
                                failure_kind=error.kind, candidates={}, model_complete=False, device_timing_used=False),
                 plan=dict(candidates=[]), prepared=None)
-        # _compile_selected annotates the report when a candidate is rejected.
-        record = json.loads(json.dumps(report)) if saved is not None and _cacheable_selection(report) else None
+        cacheable = saved is not None and _cacheable_selection(report)
         result = _compile_selected(backend, frozen, common, baseline_options, compile_variant, env_vars, positions,
                                    contract, report, output)
-        if record is not None and not result.block_auto_selection["compile_rejections"]:
-            saved.store(record, output)
+        if cacheable and not result.block_auto_selection["compile_rejections"]:
+            saved.store(report, output)
         return result
 
 
@@ -284,27 +289,23 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
     from . import block_batching as batching
     from .block_batching_worker import (BatchCompileError, CandidateCompiler, _variant_key, _candidate_cache,
                                         _remember_decline)
-    selection, plan, prepared = report["selection"], report["plan"], report["prepared"]
+    # Only the public selection is annotated with compile outcomes. Keep the
+    # worker report intact for persistence without serializing the TTIR proofs twice.
+    selection, plan, prepared = report["selection"].copy(), report["plan"], report["prepared"]
     for decline in plan.get("declines", ()):
-        values = dict(common, block_batching_factor=decline["factor"], block_batching_axis=decline["axis"],
-                      block_batching_grid=tuple(contract["grid"]))
+        values = _variant_options(common, contract, decline["axis"], decline["factor"])
         identity = _variant_key(frozen, backend, backend.parse_options(values), env_vars)
-        _remember_decline(_candidate_cache(identity), identity,
-                          {k: v
-                           for k, v in decline.items()
-                           if k not in ("axis", "factor")})
-    factor, axis = selection["factor"], selection["selected_axis"]
+        _remember_decline(_candidate_cache(identity), identity, _decline_payload(decline))
+    factor, axis = selection.pop("factor"), selection["selected_axis"]
     if type(factor) is not int or factor not in (1, 2, 4) or (factor > 1 and axis not in (0, 1, 2)):
         raise BatchCompileError("invalid TTIR selection", kind="ProtocolError", stage="select")
-    # The frozen source exists to give the candidate a byte-identical reference,
-    # and it carries a cache identity of its own. Without a candidate to compare
-    # against, F1 is the ordinary artifact, so compiling it from the original
-    # source keeps the entry an ordinary launch or a warmup already wrote.
+    # F1 alone reuses the ordinary source. Comparing a candidate requires
+    # the byte-identical frozen source and a checked baseline identity.
     baseline = compile_variant(baseline_options, frozen if factor > 1 else None)
-    if factor > 1 and baseline.hash != _variant_key(frozen, backend, backend.parse_options(baseline_options), env_vars):
-        raise BatchCompileError("baseline cache identity changed", kind="InvalidArtifact", stage="bind")
     result, declines = None, []
     if factor > 1:
+        if baseline.hash != _variant_key(frozen, backend, backend.parse_options(baseline_options), env_vars):
+            raise BatchCompileError("baseline cache identity changed", kind="InvalidArtifact", stage="bind")
         key = f"a{axis}_f{factor}"
         row = selection["candidates"][key]
         requested_axis = row["requested_axis"]
@@ -312,34 +313,29 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
                 or selection["selected_key"] != key or row["factor"] != factor or row["axis"] != axis
                 or not any(p["axis"] == requested_axis and p["factor"] == factor for p in plan["candidates"])):
             raise BatchCompileError("selection differs from candidate plan", kind="ProtocolError", stage="select")
-        values = dict(common, block_batching_factor=factor, block_batching_axis=requested_axis,
-                      block_batching_grid=tuple(contract["grid"]))
+        values = _variant_options(common, contract, requested_axis, factor)
         request = batching.BatchRequest(factor, requested_axis)
         compiler = CandidateCompiler(backend, frozen, env_vars, prepared=dict(prepared, path=str(output)))
-        candidate = None
         if saved is not None:
-            candidate = compiler.compile(baseline, values, request, positions, allow_layout_retry=False,
-                                         cached_only=True)
-            if candidate is None:
+            result = compiler.compile(baseline, values, request, positions, allow_layout_retry=False, cached_only=True)
+            if result is None:
                 saved.restore_ttir(prepared, output)
-        if candidate is None:
-            candidate = compiler.compile(baseline, values, request, positions, allow_layout_retry=False)
-        if candidate.candidate is None:
-            rejection = dict(key=key, reason=candidate.block_batching["reason"])
+        if result is None:
+            result = compiler.compile(baseline, values, request, positions, allow_layout_retry=False)
+        if result.candidate is None:
+            refusal = result.block_batching
+            rejection = dict(key=key, reason=refusal["reason"])
             for name in ("stage", "failure_kind", "backend_diagnostic"):
-                if name in candidate.block_batching:
-                    rejection[name] = candidate.block_batching[name]
+                if name in refusal:
+                    rejection[name] = refusal[name]
             declines.append(rejection)
             selection["reason"] = "BASELINE_AFTER_CANDIDATE_REJECTION"
             factor = 1
-        else:
-            result = candidate
-    if result is None:
+    if factor == 1:
         selection.update(selected_axis=-1, selected_key="unmerged")
         report = dict(compile_status="DISABLED", owner="none", requested_factor=1, applied_factor=1,
                       reason=selection["reason"])
         result = batching.BatchKernel(baseline, None, batching.BatchRequest(), report, [])
-    selection.pop("factor")
     result.block_auto_selection = dict(selection, selected_factor=factor, candidate_plan=plan,
                                        compile_rejections=declines)
     if any(row.get("cv") for row in selection["candidates"].values()):
