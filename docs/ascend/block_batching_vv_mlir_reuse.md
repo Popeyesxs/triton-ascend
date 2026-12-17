@@ -1,10 +1,12 @@
 # BlockBatching VV 合并中的 MLIR 算子接口复用方案
 
-**评审稿 · 基线 `main-dev@92d724b32` · 只涉及 TTIR 编译期**
+**第二版评审稿 · 基线 `main-dev@92d724b32` · 只涉及 TTIR 编译期**
 
-建议从 **VV 归约的跨区域传值** 开始。第一批建议只改 [ReductionModels.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ReductionModels.cpp#L34) 中的 `BatchAnalyzer::analyzeAggregation()` 和对应测试。用 `OpOperand` 定位一次使用，用 `scf::ForOp`、`scf::YieldOp` 和 `scf::IfOp` 取得该槽位的目标。保留现有行域传播、候选选择和改写。这样可以先验证遇到重复输入、多个结果和循环回边时，VV 的结论与基线逐项一致。
+**基础分析能脱离 BlockBatching 单独使用，生产代码总量必须下降，VV 和 CV 各自的行为与基线一致。** 先用 VV 归约验证结构化控制流的传值，再把循环和布局共用的仿射运算与优化策略分开。优先调用 MLIR 和 LLVM 的现有接口。优化侧保留独立行、访存安全、合并轴、factor、调度、拒绝原因和改写。
 
-首批通过后，再分别评审逐元素算子的生成和连续列布局的闭包检查。每一步独立可撤销。**验收目标是减少手写 IR 解释，维持 VV 的支持范围、诊断、生成代码和启动行为。** 对可能改变结果或候选选择的修复另开变更。
+上一版把 SCF 槽位解释放进 `ReductionModels.cpp` 的私有结构，还考虑给普通叶子增加并行的生成分支。其他分析若复用前者就会依赖归约模块，后者会长期维护两条相似路径。第二版取消这两项设计。首轮用两个独立的小头文件承接确有缺口的查询与算术，随迁移删除原实现。逐元素和列布局改动后置，只在能消除重复、可证明等价时推进。
+
+**减量试算。** 临时源码副本上，保留现有循环辅助函数的 8 文件方案净减 5 行，排除空行与整行注释后净减 11 行。若另行确认可以删除该函数，11 文件方案净减 22 行。两组都计入两个新增头文件。当前分支只提交方案，试改没有应用到编译器。测量范围与待验证项见第 8 节。
 
 ## 1. 从原设计保留什么
 
@@ -13,11 +15,70 @@
 | 参考实现 | VV 中的具体用法 | 保留的边界 |
 | --- | --- | --- |
 | `README.md`、`GraphBase/ModuleGraphIndex.cpp` | TTIR 自身持有结构和 SSA。单跳定义用 `getDefiningOp<T>()`，块参数用 `BlockArgument`，遍历使用点用 `getUses()` | 不建第二份节点、边或模块索引。仍用 VV 现有的 access、loop、aggregation 编号 |
-| `utils/ValueConsumers.cpp` 的 `ConsumerWalk::follow` | 由 `getInitArgs()` 的起始槽和当前 `OpOperand` 算出循环携带变量编号 | 不带入静态路径剪枝、穿透 `select` 和跨任意 region 的遍历。VV 仍保守合并可能的输入 |
+| `utils/ValueConsumers.cpp` 的 `ConsumerWalk::follow` | 由 `scf::ForOp::getNumControlOperands()` 和当前 `OpOperand` 算出循环携带变量编号 | 不带入静态路径剪枝、穿透 `select` 和跨任意 region 的遍历。VV 仍保守合并可能的输入 |
 | `Transforms/ReusePrograms.cpp` 的 `ProgramGroup::emit` | 先处理有专属语义的算子。普通叶子复用 typed op、trait、effect 查询和 MLIR clone | 不导入新的 program 映射、轴限制、准入规则或候选调度 |
 | `utils/MemoryAnalysis.cpp` 的 `appendLocalAccesses` | 可参考如何读访存种类和副作用 | 不移植过滤恒假 mask 的行为。现有 VV 为每个通过分析的静态 load/store 保留身份 |
 
-旧分支从 `0ec1efb87` 到 `1b15c8853` 移除了原 BlockBatching 头文件与实现共 50 个文件。此次仅复用相应的 MLIR 调用方式，保留 `main-dev` 的 `TritonToGraph` 构建目标和 `mlir::triton::cfg` 命名空间。不开新 pass，不修改 `GraphOptimizationPass`、CFG、DFG、MemorySSA、BlockAuto、Python worker、launcher 或 CV 策略。
+旧分支从 `0ec1efb87` 到 `1b15c8853` 移除了原 BlockBatching 头文件与实现共 50 个文件。此次仅复用相应的 MLIR 调用方式，保留 `main-dev` 的 `TritonToGraph` 构建目标，现有特性代码仍在 `mlir::triton::cfg` 中。不开新 pass，不修改 `GraphOptimizationPass`、CFG、DFG、MemorySSA、BlockAuto、Python worker、launcher 或 CV 策略。
+
+### 1.1 依赖方向与代码归属
+
+下图的箭头表示编译期依赖。公共能力彼此独立，不引入统一的图对象、分析管理器或接口注册框架。建议将新增头文件放在 `third_party/ascend/include/TritonToGraph/Analysis/`，使用 `mlir::triton::graph`。它们只由使用者按需包含，不要求其他图优化迁移。
+
+```mermaid
+flowchart TD
+    VV["VV 合法性、调度、改写"] --> R["行域与变化性分析"]
+    VV --> L["循环与布局策略"]
+    R --> S["Analysis/SCFValueFlow.h"]
+    R --> M["MLIR · SCF / SSA / RegionUtils"]
+    S --> M
+    L --> E["BatchAffine / BatchExpr · 解释 TTIR 坐标与参数"]
+    E --> F["Analysis/AffineCoefficient.h"]
+    F --> A["LLVM Support / C++ 标准库"]
+    E --> A
+```
+
+| 边界 | 输入与输出 | 禁止引入的依赖 |
+| --- | --- | --- |
+| SCF 值转发 | 一次 `OpOperand` 使用 → 按顺序给出直接目标 `Value`，或报告无法解释 | 行域、变化性、轴、factor、TTIR 访存、CV/VV 开关、诊断字符串、IR 修改 |
+| 仿射系数算术 | 有界的符号系数与常量 → 乘法、加权相加、精确除法的结果或失败 | `BatchExpr` 枚举、PID、grid、MLIR、布局、guard、调度 |
+| BlockBatching 的表达式适配 | 将坐标、循环变量、标量参数和位宽映射成符号。按调用方的叶子集合和 profile 选取允许的表达式 | 反向依赖 `BatchPlan`、Python、代码生成器或 launcher |
+| VV 合法性与调度 | 行域、访问事实、变化性和算术证明 → 接受、拒绝或需要运行时检查 | 在基础查询中回调 `BatchAnalyzer`、读取 workspace 或写入候选计划 |
+| 生成与最终检查 | 消费已验证的计划、原值和新值绑定，生成并验证 IR | 反过来影响已完成的基础分析，跨克隆使用借用值 |
+
+验收时单独编译两个基础头文件。SCF 用只含 `func/scf/arith` 的例子验证，不加载 Triton 或 Ascend 方言。仿射系数用整数或自定义符号键验证，不构造 MLIR 上下文。两者均不得包含 `BlockBatching/`、`Passes.h`、BlockAuto 或 backend 头文件，也不通过模板参数或回调传入整个优化对象。变更因子策略不改基础文件，改变 SCF 槽位解释不改 VV 的行域合并规则。
+
+### 1.2 循环、仿射和复杂控制流的分界
+
+**循环结构。** 直接用 `getLowerBound()`、`getUpperBound()`、`getStep()`、`getInitArgs()`、`getRegionIterArgs()`、`getYieldedValues()`、`thenYield()` 与 `elseYield()`。用原生 getter 取事实无需新建循环描述类。`!loop.getInitArgs().empty()` 只说明有携带槽，不能据此推断发生了跨行归约。某个值定义在循环之外与其表达式在迭代间恒定也是两项不同证明。
+
+**复杂控制流。** 首轮只提取 for 和 if 的一跳结构转发。循环不动点的状态、预算和拒绝语义由各分析持有。将来需要 `scf.while`、多块 CFG 或其他 region 时，在基础分析中分别通过 `RegionBranchOpInterface`、`RegionBranchTerminatorOpInterface`、`BranchOpInterface` 读取真实实参和目标。while 的 before、after、condition 和 result 可能换序或数量不同。对同一目标块的两条不同边分别记录操作数。缺失映射要显式返回不完整，不能当作无依赖。VV 是否允许这些结构单独评审。当前的源校验继续拒绝不支持的结构。
+
+将结构转发、路径可达性和特性语义分别测试。例如嵌套 if 的两条分支将同一个 SSA 值传给两个不同结果时，基础查询按每条 use 给出相应目标。即使条件为常真，结构边仍然存在。是否剪掉不可达路径要由独立的可达性分析证明，VV 本次沿用保守合并。没有 else 且没有结果的 if 仍需检查分支内的效果。循环边的迭代次数、行域和变化性各有自己的状态，不能复用某一分析的 visited 集合来判断另一分析已收敛。
+
+**仿射算术。** [BatchAffine.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchAffine.cpp#L11) 现在同时处理系数运算、把结果转回 `BatchExpr`、识别哪些叶子可参与分解。按以下顺序拆分，保证只有优化侧知道 program 和 lane。
+
+1. 将 `Coefficient` 中的 `constant`、`parameters`、`addScaled`、`multiply`、`divide`、相等与零值判定迁为 `graph::AffineCoefficient<Atom, MaxParameters>`。符号使用可复制、可比较相等的有序键。使用 `llvm::AddOverflow/MulOverflow`，两个含参系数相乘、非正除数、无法整除、超限均返回失败。`addScaled` 的输入与累加器应相互独立，失败后调用方丢弃部分结果。
+2. [BatchAffine.h](../../third_party/ascend/include/TritonToGraph/BlockBatching/BatchAffine.h#L31) 在特性侧选择 `Atom = std::tuple<BatchExpr::Kind, int64_t, unsigned>` 和上限 32。`fromExpr` 适配不可变 DAG，决定叶子白名单、参数位宽、商余除数、预算和零系数处理。`Integer` 中 `pid-pid` 留下零系数键，`Parameter` 中消去该键。在允许这些叶子的前提下，`pid*arg` 只允许后者。已选轴上的商余不能按其他轴的常量处理。
+3. 将 `Coefficient::expression()` 改成 [BatchLayoutAnalysis.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLayoutAnalysis.cpp#L261) 内部的 `toBatchExpr(const Coefficient &)`。现有三个调用点集中在此文件。沿用原位宽、符号扩展和表达式构造顺序。基础头文件中不出现 `BatchExprRef`。
+4. 通用的范围、整除、静态迭代次数运算只接受数值、位宽和边界。现有 [BatchRangeAnalysis.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRangeAnalysis.cpp#L279) 先保留从 `BatchLoopFact` 读取表达式的适配，纯算术继续使用 LLVM `APInt`，在 128 位上先做差再向上取整。后续需要复用数值算法时以三个整数边界作为输入提取，不能把 `BatchLoopFact` 作为公共接口。涉及分组后步长、端点和动态 guard 的 `batchLoopIterationArithmetic(loop, factor)` 留在特性侧。未知动态值与已证明溢出必须区分。
+5. [BatchLoopSchedule.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopSchedule.cpp#L129) 负责解释 `lower = pid × R`、`step = grid × R` 是否满足 Cyclic，或是否满足 Blocked 分段。基础层只给出系数，不决定选轴或调度。取 `R=4` 时，两边系数都为 4 仍需正步长、上界一致性和效果证明。若步长系数为 8，算术分解仍然成功，由策略拒绝不一致的分布。
+
+[AffineProfilesTest.cpp](../../third_party/ascend/unittest/BlockBatching/AffineProfilesTest.cpp) 当前只需 LLVM Support，保留这一构建边界。不要把 MLIR `AffineExpr` 的规范化、`getStaticTripCount()` 或别的优化模块的私有分析直接当成上述证明。既要保留源 IR 删除后仍然有效的值事实，也要保留现有参数、除数与溢出语义。
+
+**后续扩展边界。** 上述试改独立了系数运算，`fromExpr` 仍然包含表达式递归和线性项的合并。需要复用完整仿射形式时，继续将常数项、按坐标键索引的项表与它们的加减、常数缩放放在同一份基础实现中，输入只包含已分类的符号、数值、零项保留约定和项数上限。两边都含坐标项的乘法返回不可表示。调用方将 `Integer/Parameter` 翻译成数值约束，承担 TTIR 解码、叶子选择、递归预算和错误定位。迁移时直接删除 `fromExpr` 中被替换的算术分支，不额外建一棵表达式树。这个扩展未计入首轮试算，须独立满足减量和等价要求。
+
+### 1.3 优先删除哪些重复代码
+
+| 位置 | 直接复用 | 保留的语义 |
+| --- | --- | --- |
+| [ControlFlowModels.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ControlFlowModels.cpp#L72) | 用 `thenYield()/elseYield()` 与 `getYieldedValues()` 替代找末尾操作再强转 | 先校验 region 形状，仅对有结果的 if 读取 else 的 yield。原深度、预算、正步长校验、不动点和首拒顺序不变 |
+| [verifyBatchReduction](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ReductionModels.cpp#L333) | 元组归约的返回值用 `value.getParentBlock() != &body` 判断是否来自外部 | 兼顾块参数与操作结果。只检查原有的多结果 reduce 返回值，保留 `UNSUPPORTED_REDUCTION_RETURN_CAPTURE` 的定位 |
+| [getBatchCombinerCaptures](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ReductionModels.cpp#L377) | `llvm::SetVector<Value>` 和 `getUsedValuesDefinedAbove(op->getRegions(), captures)`，按原返回类型交给调用者 | 前置条件为已校验的单 region、单块、无嵌套 region 的 combiner。包括 terminator，去重并保持首次出现顺序。捕获值是否随轴变化、有没有生成绑定仍由调用者判断 |
+| [BatchLoopSchedule.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopSchedule.cpp#L40) | 单值直接用 `BatchExpr::isLaneUniform`，上下界与步长的联合判断复用 `batchLoopBoundsAreLaneUniform` | [现有实现](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRangeAnalysis.cpp#L231) 已处理空值。保留短路顺序、正步长、分段匹配和分组前的溢出判断 |
+| [BatchLoopForm.h](../../third_party/ascend/include/TritonToGraph/BlockBatching/BatchLoopForm.h#L25) | 可选删除仅转发 `!loop.getInitArgs().empty()` 的 `batchLoopCarriesValues` | 首选保留接口。仅在核实仓外使用、链接兼容性和原有独立 SCF 测试意图后，才在唯一的仓内调用点展开 |
+
+归约行域的传值查询只在 VV 调用。变化性、归约校验、捕获、仿射与循环事实存在共享调用点。比如 [生成时重绑捕获](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L1963) 还存在 `op->getNumRegions()` 分支，要验证它可达的 region 都满足上述前提。对这些共用实现做 VV 和 CV 双向回归，禁止改变 CV 的准入、策略和专用生成。若某个替换不能维持原语义，撤回该项并重新测量整批净变化。
 
 ## 2. 哪些地方可以动
 
@@ -50,69 +111,60 @@ flowchart TD
 | --- | --- | --- |
 | [源校验](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L870) | `collect` 递归收集 `scf.if/for`。reduce/scan 的 combiner 单独验证、计数。操作数类型、属性、字节类型、shape 预算、首拒原因有既定顺序 | 不替换成一次无条件 `module.walk`。不得把 combiner 当成普通逐元素代码 |
 | [归约行域](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L994) | 唯一调用点在 `!request.cv` 下，早于轴选择和调度选择 | 首批只读查询，同时覆盖两种 VV 调度的前置分析 |
-| [变化性](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ControlFlowModels.cpp#L36) | 随轴变化的值、循环不动点、volatile 和需复制的 load，由现有 `BatchRewriteWorkspace` 保存 | 保留 `Unknown/Uniform/Varying`。行域和变化性分别维护，不互推 |
+| [变化性](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ControlFlowModels.cpp#L36) | 随轴变化的值、循环不动点、volatile 和需复制的 load，由现有 `BatchRewriteWorkspace` 保存 | 只替换取 yield 的方式。保留 `Unknown/Uniform/Varying`。行域和变化性分别维护，不互推 |
 | [访问事实](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchAccessAnalysis.cpp#L511)、[效果证明](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L690) | 原始坐标、整数位宽、地址根、mask、循环 ID、读写顺序和动态实参约束 | `isMemoryEffectFree` 仅辅助判定计算链。它无法证明跨 program 的无别名、访问范围或 lane 对应 |
-| [计划及生成](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L1211) | `SequentialLoop` 单独返回。`VectorLanes` 与 `MatrixBatch` 共用部分代码 | 第二批只在 `!request.cv && plan->strategy() == BatchStrategy::VectorLanes` 内处理普通单结果叶子 |
+| [计划及生成](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L1211) | `SequentialLoop` 单独返回。`VectorLanes` 与 `MatrixBatch` 共用部分代码 | 第二批只对 `!request.cv && plan->strategy() == BatchStrategy::VectorLanes` 下的普通单结果叶子试验，避免增加长期分支 |
 | [列布局](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchMemoryView.cpp#L385) | 源图探测可能改变自动选轴，生成图的闭包检查决定物理布局 | 第三批分别验证两个调用点，绝不跨克隆复用查询结果 |
 
-## 3. 第一批实现细节 · 同槽转发行域
+## 3. 首轮 VV 接入 · 同槽转发行域
 
 ### 3.1 现有问题与接口
 
 对于 `tt.reduce`，行域是第一次归约后仍需彼此独立的维度集合。若后续归约又合并了其中的非单例维度，当前 VV 无法保证等价。`analyzeAggregation` 已按 `Value::getUses()` 前向遍历，但用 `operandNumber - 3` 解释 `scf.for` 的初值，并在 init 和 yield 两处分开实现相同的目标选择。硬编码恰好符合当前布局，迁移无需改变任何合法输入的结论。
 
-在 `ReductionModels.cpp` 的匿名命名空间内增加一个文件私有查询。输入是一次使用，输出最多两个借用的 `Value`。无堆分配、无递归、不存储边。按现有 for/yield 分支调用，其他 op 沿用原路径。下列代码展示完整的单步契约。
+在 `Analysis/SCFValueFlow.h` 的 `mlir::triton::graph` 中实现一次只读查询。输入为一条使用边，输出为有序的 0 至 2 个借用值，失败表示该边无法解释。只对经过结构校验的 IR 调用，不存边、不遍历 region、不做可达性判断。先检查控制操作数的范围，再做无符号减法。仓内 [PartitionScheduling.cpp](../../lib/Dialect/TritonGPU/Transforms/WarpSpecialization/PartitionScheduling.cpp#L534) 已使用这组循环接口。
 
 ```cpp
-struct RowTargets {
-  Value iterArg;
-  Value result;
-};
-
-static FailureOr<RowTargets> getRowTargets(OpOperand &use) {
-  Operation *owner = use.getOwner();
+inline FailureOr<SmallVector<Value, 2>> getSCFValueTargets(OpOperand &use) {
+  Operation *op = use.getOwner();
   unsigned slot = use.getOperandNumber();
-  auto loop = dyn_cast<scf::ForOp>(owner);
-  if (loop) {
-    auto inits = loop.getInitArgs();
-    if (inits.empty() || slot < inits.getBeginOperandIndex())
-      return RowTargets{};  // 循环上下界和步长
-    slot -= inits.getBeginOperandIndex();
-    if (slot >= inits.size())
-      return failure();
+  if (auto loop = dyn_cast<scf::ForOp>(op)) {
+    if (slot < loop.getNumControlOperands())
+      return SmallVector<Value, 2>{};
+    slot -= loop.getNumControlOperands();
+  } else if (isa<scf::YieldOp>(op)) {
+    op = op->getParentOp();
   } else {
-    auto yield = cast<scf::YieldOp>(owner);
-    Operation *parent = yield->getParentOp();
-    if (auto branch = dyn_cast<scf::IfOp>(parent)) {
-      if (slot >= branch.getNumResults())
-        return failure();
-      return RowTargets{Value{}, branch.getResult(slot)};
-    }
-    loop = dyn_cast<scf::ForOp>(parent);
-    if (!loop)
-      return RowTargets{};  // 维持旧分支对其他父操作的处理
-  }
-  auto args = loop.getRegionIterArgs();
-  if (slot >= args.size() || slot >= loop.getNumResults())
     return failure();
-  return RowTargets{args[slot], loop.getResult(slot)};
+  }
+
+  if (!op || !isa<scf::ForOp, scf::IfOp>(op) || slot >= op->getNumResults())
+    return failure();
+  SmallVector<Value, 2> targets;
+  if (auto loop = dyn_cast<scf::ForOp>(op)) {
+    if (slot >= loop.getNumRegionIterArgs())
+      return failure();
+    targets.push_back(loop.getRegionIterArg(slot));
+  }
+  targets.push_back(op->getResult(slot));
+  return targets;
 }
 ```
 
-调用放在原 `if (!budget--)` 之后和 `tt.reduce` 分支之前，替换原来的两个控制流分支。保留 `inconsistent()` 与 `reject(...)` 的区别。`getBeginOperandIndex()` 只在非空区间上调用，先判断下界再做无符号减法。仓内 [InterCoreTransferAndSync.cpp](../../third_party/ascend/lib/DynamicCVPipeline/SplitDataflow/InterCoreTransferAndSync.cpp#L1714) 也使用了该区间接口。
+[analyzeAggregation](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ReductionModels.cpp#L91) 在 `if (!budget--)` 之后、`tt.reduce` 分支之前消费一次查询结果。行域、unknown 和错误归类只在这里出现。
 
 ```cpp
 if (isa<scf::ForOp, scf::YieldOp>(op)) {
-  auto targets = getRowTargets(use);
+  auto targets = graph::getSCFValueTargets(use);
   if (failed(targets))
     return inconsistent();
-  if (targets->iterArg)
-    merge(targets->iterArg, inputRows, inputUnknown);
-  if (targets->result)
-    merge(targets->result, inputRows, inputUnknown);
+  for (Value target : *targets)
+    merge(target, inputRows, inputUnknown);
   continue;
 }
 ```
+
+**失败契约。** 以上调用点依赖源校验已将可达的 `scf.yield` 父操作限定为 for 与 if。当前代码对其他父操作直接跳过，试改的基础查询显式返回失败。必须用入口负例证明不支持的合法结构在源校验处按原原因被拒绝。若另有已支持的父操作能到达此处，先在调用方保留原分派并修订测试。只有已验证子集内部的映射不一致才走 `inconsistent()`，不能把未来新增控制流一律归为内部错误。
 
 | 使用点 | 传播目标与顺序 |
 | --- | --- |
@@ -172,9 +224,9 @@ def test_vv_aggregation_keeps_each_loop_slot(tmp_path, second, backedge, policy)
     assert str(module) == before
 ```
 
-**本次设计验证范围。** 用临时 C++ 模型分别运行基线的 for/yield 分支和文中的查询、调用片段。模型用整数标识目标值，模拟当前 SCF 的三个控制操作数、连续初值区间和两类 yield。令携带槽数从 0 到 128，枚举每个控制槽、初值槽、for 回边及 if 两个分支的 yield，共 33,411 次，返回的目标及顺序相同。另将每个非空例子的结果数减一，检查最后一个槽的 512 种不一致情况，均触发内部错误。已用现有 fixture 生成上述两组输入文本。模型只检查单步映射，尚未用真实 MLIR 构建、解析、运行完整不动点或进行设备测试。
+**本次设计验证范围。** 用临时 C++ 模型分别运行基线的 for/yield 分支和文中的查询、调用片段。模型用整数标识目标值，模拟当前 SCF 的三个控制操作数、迭代参数和两类 yield。令携带槽数从 0 到 128，枚举每个控制槽、初值槽、for 回边及 if 两个分支的 yield，共 33,411 次，返回的目标及顺序相同。另将每个非空例子的结果数减一，检查最后一个槽的 512 种不一致情况，均触发内部错误。已用现有 fixture 生成上述两组输入文本。模型只检查单步映射，尚未用真实 MLIR 构建、解析、运行完整不动点或进行设备测试。
 
-## 4. 第二批 · 逐元素算子如何复用 MLIR
+## 4. 可选第二批 · 逐元素算子如何复用 MLIR
 
 ### 4.1 准入、结构和生成分别由谁决定
 
@@ -184,29 +236,27 @@ def test_vv_aggregation_keeps_each_loop_slot(tmp_path, second, backedge, policy)
 | --- | --- | --- |
 | 该操作是否已开放 | [lookupBatchOp、verifyBatchAttributes](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchOpRegistry.cpp#L65) | 保留 implementation、model、属性、类型、上下文和原拒绝优先级。未登记、Deferred、Rejected 均不能由 trait 放行 |
 | 输入与结果如何连接 | `getOpOperands()`、`getOperandNumber()`、`getResults()`、typed getter | 保留每个输入槽、结果槽及原始位置。零结果写和多结果算子各走专用路径 |
-| 是否可走普通逐元素生成 | `hasTrait<OpTrait::Elementwise>()`、`isMemoryEffectFree`、`isSpeculatable`、region/result 数 | 只在已开放的子集选择更简单的生成方法。任何一项无法确认都走原实现。副作用、推测执行安全和失活输入安全是三项独立判定 |
+| 是否符合现有普通叶子条件 | `hasTrait<OpTrait::Elementwise>()`、`isMemoryEffectFree`、`isSpeculatable`、region/result 数 | 在测试中对照已有准入条件。禁止以 trait 取代特性白名单。副作用、推测执行安全和失活输入安全是三项独立判定 |
 | 新结果类型是什么 | `RankedTensorType`、typed result、已有 `liftedType/lift` | 由 VV 决定新前缀 `F` 和广播方向。比较结果为 i1，转换结果保留目标元素类型。不能照抄首个输入类型 |
 | 生成后是否可发布 | `IRRewriter`、`IRMapping`、`verify(module)` | 仍做生成算子闭包检查、绑定类型检查、聚合及效果对应、grid 和 ABI 复核 |
 
 具体反例可从 [TritonOps.td](../../include/triton/Dialect/Triton/IR/TritonOps.td#L193) 和 [TritonAscendOps.td](../../third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendOps.td#L68) 复核。`tt.addptr`、`tt.ptr_to_int`、`tt.int_to_ptr` 声明了 Elementwise 和 Pure，注册表却归入 Memory，指针往返还有专用验证。`ascend.mod` 声明 Pure，未声明 Elementwise，仍由 VV 的 Divide 策略支持。即使是 `arith.addi`，非默认 overflow flags 也必须按原策略拒绝。
 
-### 4.2 最小生成路径
+### 4.2 只保留一条生成路径
 
-在 [rewriteBody 末端](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L2101) 做局部分流。优先保留 PID、grid、SCF、指针往返、uniform clone、形状、归约、dot 和 load/store 专用处理。建议分两次提交。
+在测试构建中对照 [rewriteBody 末端](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L2101) 的原 descriptor、trait、effect、推测执行安全、输入保护和结果数量。只统计实际到达这里的 `VectorLanes` VV 请求。选择已开放的 arith/math、Elementwise、Preserve、无 region、单结果子集，以 `arith.addf`、`arith.cmpi`、`arith.select`、`math.fma` 为锚点。无需前端参数、报告字段或运行时开关。
 
-1. **先只做对照。** 用测试构建在该位置记录原 descriptor、算子 trait、effect、是否可推测、结果数量和每个输入槽是否需要保护。仅统计已到达此分支的真实操作实例。现有模型照常生成。无须增设前端参数、报告字段或运行时开关。
-2. **验证后再替换普通叶子生成。** 首选已通过校验、模型为 Elementwise、策略为 Preserve、arith/math 方言、无 region、单结果且上述三项 MLIR 查询均肯定的操作。以 `arith.addf`、`arith.cmpi`、`arith.select` 和 `math.fma` 为测试锚点。只复用本次查到的 descriptor。缺条件时调用已有 [ElementwiseModels](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ElementwiseModels.cpp#L44)。若新分流没有消除重复代码或增加编译开销，保留原 clone 路径，停止此步。
+生产代码沿用 [ElementwiseModels](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ElementwiseModels.cpp#L44) 的输入准备和生成职责。只有能在已有路径内消除重复时才替换对应表达式。保留 PID、grid、SCF、指针、uniform clone、形状、归约、dot 和访存专用处理。若需要长期并存两个普通叶子生成器、改变 CV 的生成或增加编译开销，则停止本批。
 
 ```text
 原 descriptor 和结果 schema 检查
   → 目标 shape = [F] + 原结果 shape
   → 按原槽遍历，每个 operand 使用自己的元素类型做 lift
   → 沿用 needsBatchActiveMask / liveFor / prepareBatchElementwiseOperands
-  → 普通叶子按有序 operands 构造，专用算子仍走原模型
-  → 校验结果类型并逐结果 bindGenerated
+  → 使用现有生成器，逐结果校验类型并 bindGenerated
 ```
 
-普通叶子可参考 [BatchLoopTransform.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopTransform.cpp#L108) 的 clone 和 `setOperands`。生成前验证槽数、非空绑定和类型，生成后保留位置、属性和操作属性存储。只修改新副本，避免以源值做全局替换。直接使用有序输入时，不再为同一个叶子逐项建立 `Value → Value` 哈希表。涉及 region 或捕获值仍用现有 `cloneOperands` 完整重绑，禁止把源 IR 中的值遗留到副本。沿用当前插入块内的 lift、mask 缓存，兄弟分支不能互借定义。
+需要按槽绑定时可参考 [BatchLoopTransform.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopTransform.cpp#L108) 的 clone 和 `setOperands`。生成前验证槽数、非空绑定和类型，保留位置、属性和操作属性存储。只修改副本。涉及 region 或捕获值仍用 `cloneOperands` 完整重绑。沿用当前插入块内的 lift 和 mask 缓存，兄弟分支不能互借定义。
 
 **第一个正例。** 对 `vv-lanes.mlir` 的 `%result = arith.addf %v, %gv`，`F=3`，`%v` 已经随 program 变化，`%gv` 是原 grid 派生的共享张量。前者形状为 `[3,4]`，后者从 `[4]` 经 `[1,4]` 广播至 `[3,4]`。新 addf 仍保留两个槽，返回 `tensor<3x4xf32>`。若原 grid 为 5，第二组的逻辑 PID 是 3、4、5，最后一条 lane 失活，写入掩码仍为原 mask 与 live 的交集。归约案例中，随 lane 变化的 `[4,4]` 沿轴 1 归约要变成 `[3,4,4]` 沿轴 2 归约，得到 `[3,4]`。共享归约保持原轴。不能沿新增的轴 0 归约。
 
@@ -216,7 +266,7 @@ def test_vv_aggregation_keeps_each_loop_slot(tmp_path, second, backedge, policy)
 
 **扩大执行域。** 不能把危险运算的结果再做一次 select 当作保护。整数除余先保护分母，移位及 float-to-int 先保护输入。`arith.ceildivui` 保留 `divui + remui + cmpi + extui + addi` 的精确展开。`tt.extern_elementwise` 保留纯函数、空库名和路径、符号、参数个数、f32 及指数常量范围检查。`tt.bitcast`、指针、IEEE 类和 combiner 暂不进入简化生成。
 
-## 5. 第三批 · 按使用槽检查列布局的闭包
+## 5. 可选第三批 · 按使用槽检查列布局的闭包
 
 [BatchMemoryRewriter::closedUsers](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchMemoryView.cpp#L424) 当前遍历 `getUsers()`，判断某个 store 的 value 是否等于正在跟踪的值。若同一个值同时出现在数据槽和 mask 槽，单看使用者无法识别这两条边的职责。仓内 [blockDataOnlyArguments](../../third_party/ascend/lib/BlockAuto/Analysis.cpp#L800) 已有按使用槽比较的做法。
 
@@ -231,13 +281,12 @@ def test_vv_aggregation_keeps_each_loop_slot(tmp_path, second, backedge, policy)
 | 候选 | 暂缓原因 |
 | --- | --- |
 | 统一 `tt.trans`、`tt.expand_dims`、`tt.reshape` 的处理 | 可以共享 `getOrder()/getAxis()` 等读取。`trans` 地址反推为 `in[order[j]]=out[j]`，行域正推为 `rowsOut[j]=rowsIn[order[j]]`，生成时为 `[0, order+1]`。三个问题的方向和失败条件各异。`sourceAxes` 和 `rewriteBatchShape` 还服务 CV |
-| 用 `getUsedValuesDefinedAbove` 提取 combiner 捕获 | 先核对首次出现顺序、去重、内部块参数和返回捕获。`getBatchCombinerCaptures` 也用于 CV，首批不修改 |
 | 用通用依赖查询替换 `hasPureDataDependency` | 现有查询从唯一末端 store 的 **value** 反查指定 load，只经过无 region 且无内存效果的生产者，预算为 8,192 次出栈。共享地址、仅经 store mask 或另一条 load 的路径都不能替代这项证明 |
-| 新建 TableGen `OpInterface`、全局外部模型、跨 pass 缓存 | 当前只需已有 typed getter、原生 SSA 和少量局部语义。若后续有两个独立消费者需要完全相同的查询，先在 BlockBatching 私有范围合并，再依据重复次数和实测开销决定是否扩大范围 |
+| 新建 TableGen `OpInterface`、全局外部模型、跨 pass 缓存 | 当前只需已有 typed getter、原生 SSA 和少量局部语义。同一特性的规则放回对应分析文件，跨特性结构查询遵循第 1.1 节的依赖方向 |
 
 ## 6. 状态寿命、失败与回滚
 
-`Operation *`、`Value`、`OpOperand &` 只在所属克隆和当前读写阶段使用。一个查询结束后不缓存 `OpOperand *`。第一批的 `RowTargets` 在单次循环内消费。无新增的 `AnalysisManager`、模块状态、TLS、持久缓存或 IR 标记。
+`Operation *`、`Value`、`OpOperand &` 只在所属克隆和当前读写阶段使用。一个查询结束后不缓存 `OpOperand *`。槽位目标列表在单次循环内消费。无新增的 `AnalysisManager`、模块状态、TLS、持久缓存或 IR 标记。
 
 | 边界 | 必须保留的现有行为 |
 | --- | --- |
@@ -246,7 +295,7 @@ def test_vv_aggregation_keeps_each_loop_slot(tmp_path, second, backedge, policy)
 | 源 IR → 语义 IR | `VectorLanes` 在删源前比较源与生成访存，调用 `invalidateSource()`。`SequentialLoop` 在分组前标记效果并清空源引用。聚合对应按实际生成轴、形状和数量检查 |
 | 语义 IR → 布局 IR | 布局克隆用自身 `IRMapping` 定位操作。`rewriteViews` 可能整体替换模块体，返回后 `invalidateGenerated()`。只让拥有自身数据的计划和最终布局结果跨越这个边界 |
 | [最终检查](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewriteFinalizer.cpp#L56) → 提交 | `VectorLanes` 每个源效果恰有一个目标，grid v3 只有一个 transform，附加三个原 grid 范围参数。`SequentialLoop` 保持 grid 与签名，分组循环内的每个源效果对应 `F` 或 `F+1` 个静态目标，循环外仍为一个。检查读写种类、volatile、cache、evict，清除私有标记并验证模块 |
-| 未命中、正常拒绝、内部错误 | 可选简化不适用时沿用旧实现。VV 无法证明合法时保留原拒绝报告和未修改的调用者 IR。已有的待定 guard 仅用于诊断。内部映射或 verifier 错误原样报错，不降级为正常拒绝。只有 finalizer 成功后才允许 `publishBatchAppliedRewrite` 发布可执行 guard |
+| 未命中、正常拒绝、内部错误 | VV 无法证明合法时保留原拒绝报告和未修改的调用者 IR。已有的待定 guard 仅用于诊断。内部映射或 verifier 错误原样报错，不降级为正常拒绝。只有 finalizer 成功后才允许 `publishBatchAppliedRewrite` 发布可执行 guard |
 
 ## 7. 差分验收与提交拆分
 
@@ -266,13 +315,16 @@ def test_vv_aggregation_keeps_each_loop_slot(tmp_path, second, backedge, policy)
 
 | 组别 | 输入 | 预期或核对点 |
 | --- | --- | --- |
+| 独立 SCF | `func/scf/arith`，无 else 的零结果 if、双结果 if、for 初值/回边同值、不同父操作 | 不用 BlockBatching 构建器。区分空目标和无法解释的边，单验目标、顺序与前提 |
+| 独立算术与特性适配 | 常量、消零、非整除、符号乘积、32/33 参数、i64 上下界。另测 Integer/Parameter、异轴商余、预算与位宽 | 独立算术不传轴和 factor。特性侧对比 DAG 还原、区间、动态与已溢出的区分，验证 Cyclic 的 R 相等与不相等两例 |
+| 变化性与捕获 | 嵌套深度 8/9、8,192 次操作预算、128/129 携带槽。单块 combiner 内外定义、重复捕获、返回处捕获、嵌套 region | 按实际访问次数扣预算。检查 `verifyBatchReduction` 的原失败原因、捕获顺序、去重、varying 拒绝与生成绑定，覆盖 VV 和 CV |
 | 首批正反例 | `tile_reduction_ir` 的 direct、elementwise、singleton、transpose、loop、branch、row、loop_row | 前六类拒绝跨行归约，后两类保留独立行。另测单例源维度、展平后未证实的行域，区分两种拒绝原因 |
 | 首批新增 | 双初值重复、双槽交换/不交换、if 两结果只有一槽带行域、嵌套 if/for、零次及一次循环 | 按槽对应，无跨槽误传，无静态剪枝。正例要验证未携带行域的另一结果。用两条不同失败路径核对首拒位置 |
 | 首批边界 | 空 init、首尾槽、128 个 iter_args、重复 use、回边二次增长、预算边界 | 单步测试检查目标和顺序。通过局部分析测试覆盖 65,536 与 65,537 次 use，避免先被入口或变化性预算截断 |
 | 逐元素 | 同值加法、比较、标量条件 select、fma、移位、float-to-int、同值除法、ceildivui、合法/非法 extern | 生成槽位和类型完整，安全 select 位于运算之前。非默认 fastmath、overflow、未知属性不得放行。重复输入的潜在行为修复独立验收 |
 | 布局与副作用 | 同块菱形图、一个逃逸用户、同值多槽、列布局源探测与生成图、恒假 mask、volatile、间接读、联合标量写 | 轴选择和布局报告不漂移。access ID、terminal read、效果证明、拒绝和回退保持一致 |
 | 调度与 ABI | `factor=1,2,3,8,64,65`，`axis=-1,0,1,2`，自动和语义两策略，空 grid、`G<F`、余组、完整组、循环余数 | 1 禁用，65 超过 lane 上限，其余按合法请求逐入口比较。非二次幂保持真实 F。覆盖保留 grid 的迭代分组与新增隐藏参数的 lane 分组 |
-| 负向隔离 | 关闭 CV 时出现 dot、显式 CV 的三种矩阵策略、动态 guard 别名/溢出/恢复、普通图优化用例 | CV 路径不调用新查询或生成逻辑。比较不支持原因、原 grid、候选和实际启动。检查 warm launch 没有新增图查询 |
+| 负向隔离 | 关闭 CV 时出现 dot、显式 CV 的三种矩阵策略、动态 guard 别名/溢出/恢复、普通图优化用例 | CV 不进入 VV 行域和专属生成。共用查询需对比 CV 基线。比较不支持原因、原 grid、候选和实际启动。检查 warm launch 没有新增图查询 |
 
 用已有的 [compiler](../../third_party/ascend/unittest/pytest_ut/test_block_batching_compiler.py#L239)、[memory](../../third_party/ascend/unittest/pytest_ut/test_block_batching_memory.py#L163)、[runtime](../../third_party/ascend/unittest/pytest_ut/test_block_batching_runtime.py#L268)、[e2e](../../third_party/ascend/unittest/pytest_ut/test_block_batching_e2e.py#L252) 测试承载回归。lit 入口是 [Inputs/rewrite.py](../../third_party/ascend/unittest/Conversion/General/BlockBatching/Inputs/rewrite.py)，它调用生产绑定。不要假设存在独立的 `triton-opt -block-batching` pass。
 
@@ -303,14 +355,63 @@ python -m pytest -q "$T/pytest_ut/test_block_batching_e2e.py::TestVV" \
 
 ### 7.3 提交顺序和停止条件
 
+首轮按一个可整体回退的 PR 设计，按下表拆成便于评审的提交。先消除重复，再提取已有逻辑。每个提交能独立构建和验证。每项记录自身增减，整轮按相同基线计算净额。第 2、3 批为独立候选，每批也要单独满足减量要求。
+
 | 顺序 | 文件范围 | 合入依据 |
 | --- | --- | --- |
-| 0 · 基线 | `test_block_batching_compiler.py` 新增多槽正反例，保存同输入、同请求的 A 版结果 | 先确认基线本身的行为。若新用例发现基线缺陷，单独记录，不让等价重构承担修复 |
-| 1 · 行域 | `ReductionModels.cpp` 私有查询和 `analyzeAggregation` 调用点 | 原诊断、逐槽传播、调度、IR 和报告无差异。可在此结束首轮，保留所有后续步骤为可选项 |
-| 2 · 普通逐元素 | `BatchRewrite.cpp`，必要时 `ElementwiseModels.cpp` 及其局部声明，补充 lit | 先做测试对照，证明能消除重复构造且保持生成结果。CV、特殊策略及未知算子均未被重新解释 |
-| 3 · 列布局 | `BatchMemoryView.cpp` 和 `test_block_batching_memory.py` | 按源探测、生成图分别核对闭包、自动选轴和布局回退。任何行为改变移出本批 |
-| 独立修复 | 仅在复现后处理重复输入安全值、数据槽与 mask 混用等问题 | 单独提供最小复现、基线风险、预期差异及设备结果，重新评估缓存版本。不得混入等价重构 |
+| 0 · 基线 | 在现有测试中补齐对照，保存 A 版结果 | 先确认基线行为。发现已有问题时分别记录复现与影响 |
+| 1a · 复用原生查询 | 第 1.3 节前四项，涉及 `ControlFlowModels.cpp`、`ReductionModels.cpp`、`BatchLoopSchedule.cpp` | 上下界、捕获顺序和拒绝定位相同。确认 [TritonToGraph 目标](../../third_party/ascend/lib/TritonToGraph/CMakeLists.txt#L69) 满足 RegionUtils 的链接需求。必要的构建修改计入净额 |
+| 1b · SCF 传值 | `Analysis/SCFValueFlow.h` 和 `ReductionModels.cpp` 的 VV 调用点 | 基础测试只依赖 MLIR。删除旧 for/yield 两段解释，逐槽传播、诊断、调度、IR 和报告相同 |
+| 1c · 仿射系数 | `Analysis/AffineCoefficient.h`、`BatchAffine.h/.cpp`、`BatchLayoutAnalysis.cpp` | 独立算术测试通过。两种 profile、位宽、预算、零项和动态检查一致。核实原有嵌套类型和 `expression()` 的仓外使用，正式变更不得悄悄破坏受支持的 C++ 接口 |
+| 1d · 可选清理 | `BatchLoopForm.h/.cpp` 与 `BatchAccessAnalysis.cpp` | 第 1.3 节末项满足兼容性要求后才执行。保留独立 SCF 测试能力。首轮可以在 1c 结束 |
+| 2 · 可选逐元素 | `BatchRewrite.cpp` 和 `ElementwiseModels.cpp` 的普通叶子及 lit | 能删掉现有重复构造，属性、保护输入、绑定和生成结果保持一致。无法隔离 CV 时停在测试对照 |
+| 3 · 可选列布局 | `BatchMemoryView.cpp` 和 `test_block_batching_memory.py` | 源探测和生成图分别核对闭包、自动选轴和布局回退。只有判定等价且确有减量才迁移 |
+| 独立修复 | 复现后再处理同值多槽的保护值、数据与 mask 混用 | 单独给出最小复现、基线风险、预期差异和设备结果，重新评估缓存版本 |
 
-**成本检查。** 对没有归约的逐元素算子、单个归约、多槽循环和多次共享使用分别计时。先在相同版本做 A/A，随后固定 CPU、编译参数和缓存条件交错运行 A/B。单列已解析 TTIR 上的分析与改写、冷编译、预热 host 提交和设备时间，报告样本数、P50、P95 及波动范围。计数轮和计时轮分开。首批要求新增全函数遍历、模块克隆、持久索引和 launch 查询次数都为零。若出现超过基线噪声的可重复回退，定位到具体步骤后撤回该步。这里不预设加速比例。
+**成本检查。** 对无归约、单个归约、多槽循环、多次共享使用分别计时。相同版本先做 A/A，再固定 CPU、编译参数和缓存条件交错运行 A/B。单列已解析 TTIR 上的分析与改写、冷编译、预热 host 提交和设备时间，报告样本数、P50、P95 及波动范围。计数轮和计时轮分开。首轮新增全函数遍历、模块克隆、持久索引和 launch 查询次数应为零。对大量捕获额外比较 `SetVector` 的分配成本。若出现超过基线噪声的可重复回退，定位后撤回该步。
 
-**回滚。** 每批只替换一个调用点或一组紧密相关的操作。回退对应提交即可恢复旧路径，保留新增的基线测试。若出现访问 ID 漂移、首次诊断变化、ABI 变化、CV 命中新路径或编译结果不一致，应停止扩大迁移范围。无需为过渡期引入用户可见的版本开关。
+**回滚。** 访问 ID 漂移、首次诊断变化、ABI 变化、CV 进入 VV 专用分支、编译结果不一致，均停止迁移。先撤销依赖该变更的调用点，再撤销基础实现。重新核算缩小后的范围，仍不达标时整批回退并保留基线测试。无需迁移开关或长期双实现。
+
+## 8. 减量与代码规范
+
+### 8.1 两种临时试改
+
+基于 `92d724b32` 抽出相关文件做临时试改。按 `clang-format 19.1.6` 的 LLVM 风格格式化后比较。两组是同一基线上的备选方案，不能叠加计算。第一组保留循环辅助函数，第二组额外移除它。**建议以第一组作为最低验收方案**，让删除接口与否由兼容性决定。
+
+| 变更组合 | 生产文件数 | 物理行增删 | 物理行总量 | 去空行及整行注释 |
+| --- | ---: | ---: | ---: | ---: |
+| 1a 至 1c，保留 `batchLoopCarriesValues` | 8 | +137 / −142 | 1,465 → 1,460，**−5** | 1,260 → 1,249，**−11** |
+| 1a 至 1d，另删转发函数 | 11 | +138 / −160 | 2,232 → 2,210，**−22** | 1,942 → 1,926，**−16** |
+
+上表的总量只统计各组发生变化的生产文件，新增文件从零计。两组的净差可以直接比较。首轮减量主要来自已有接口替换手写的 IR 判断。分组核算能看到新增抽象本身的代价。
+
+| 文件分组 | 物理行差 | 去空行及整行注释后的差 |
+| --- | ---: | ---: |
+| `SCFValueFlow.h` 和 `ReductionModels.cpp`，含返回值检查及捕获 | +2 | −3 |
+| `ControlFlowModels.cpp` | −5 | −5 |
+| `BatchLoopSchedule.cpp` | −8 | −5 |
+| `AffineCoefficient.h`、`BatchAffine.h/.cpp` 和 `BatchLayoutAnalysis.cpp` | +6 | +2 |
+| 可选 `BatchLoopForm.h/.cpp` 和 `BatchAccessAnalysis.cpp` | −17 | −5 |
+
+**已验证的范围**
+
+- 两组差异均通过 `git apply --check` 和 clang-format 检查。独立系数模板使用本地 LLVM `MathExtras.h` 与 Clang UBSan，覆盖精确除法、非整除、负数与零除数、消零、两个含参系数相乘、参数数目 32/33 和整数溢出。
+- 在基线与 8 文件试改上分别直接编译并运行了仓内 [AffineProfilesTest.cpp](../../third_party/ascend/unittest/BlockBatching/AffineProfilesTest.cpp)，均通过。采用 [原测试目标](../../third_party/ascend/unittest/CMakeLists.txt#L51) 所列的源码，启用断言，使用本机嵌入的 LLVM 头文件、`APInt.cpp` 和临时最小配置头，不依赖完整项目构建。
+- 对两版实际的 `normalizeBatchLoopCoordinates` 与成功后的 `selectBatchLoopLowering` 做对照。枚举 8 种下界、7 种上界、8 种步长、轴 0/1、位宽 32/64、有无携带值和 factor 1/3/8/64，共 14,336 组。12,160 组拒绝原因相同，2,176 组的分布、chunk 与调度相同。包含空表达式、负步长、常量极值、动态参数、分段上界以及 `pid×4` 配 `grid×4` 与 `grid×8` 两种情况。
+- SCF 测的是第 3.3 节的接口模型。**尚未验证**项目完整构建、真实 MLIR 的传值与捕获、布局表达式重建、VV/CV 端到端行为、设备结果和性能。第一组只余 5 行，实际所需的兼容处理、头文件和构建修改都要重新计入。
+
+### 8.2 合入检查
+
+1. **生产代码两项净差都要小于零。** 从 PR 基线到最终提交统计全部受影响的生产源码，包含移到公共目录的头文件、模板、实现、注册表、生成器输入、Python 和构建文件。对每个路径比较两端的完整文件，新增和删除的一端按零计。物理行按行数统计，第二项排除空行和整行注释，试改文件只含 `//` 注释。另列测试、文档和全部文件总增删。不得靠移目录、删除有效注释、压缩多条语句、删除测试或无关 API 来凑数。
+2. **依赖可验证。** 分别编译只包含一个新头文件的最小翻译单元，检查包含树和链接库。通用系数只依赖 C++ 与 LLVM，SCF 结构查询只依赖 LLVM 与 MLIR。两个基础文件互不包含。测试中切换轴、factor、VV/CV 策略时，同一 IR 和符号的结构查询与纯算术结果应保持相同。
+3. **符合仓库规范。** 遵循[贡献指南](../zh/community/CONTRIBUTING_zh.md#L41)、[.editorconfig](../../.editorconfig)、[.clang-format](../../.clang-format) 和 [.pre-commit-config.yaml](../../.pre-commit-config.yaml)。C++ 采用 LLVM 风格。新测试优先遵循仓内 GoogleTest 规范，现有 `AffineProfilesTest` 保留启用断言的可执行测试形式。Python 采用 PEP 8、仓库 YAPF 0.43.0 与 pytest。对外接口写明输入前提、结果寿命和失败后的状态。文件私有函数置于匿名命名空间，显式包含直接依赖，避免顺手格式化无关文件。
+4. **从干净的候选工作树复核。** 将下面的基线替换为实际 PR 基线。先核对全部文件，再分类计量。执行钩子后检查是否产生额外改动，最后完成第 7 节的真实编译与差分测试。
+
+```sh
+BASE=92d724b32
+git diff --check "$BASE" HEAD
+git diff --find-renames --numstat "$BASE" HEAD
+git diff --find-renames --stat "$BASE" HEAD
+pre-commit run --from-ref "$BASE" --to-ref HEAD
+git status --short
+```
