@@ -70,13 +70,9 @@ LogicalResult BatchAnalyzer::analyzeVariation(
             !self(self, branch.getElseRegion().front(), depth + 1))
           return false;
         if (branch.getNumResults()) {
-          auto thenYield =
-              cast<scf::YieldOp>(branch.getThenRegion().front().back());
-          auto elseYield =
-              cast<scf::YieldOp>(branch.getElseRegion().front().back());
           for (auto [result, a, b] :
-               llvm::zip(branch.getResults(), thenYield.getOperands(),
-                         elseYield.getOperands()))
+               llvm::zip(branch.getResults(), branch.thenYield().getOperands(),
+                         branch.elseYield().getOperands()))
             record(result, workspace.isVarying(a) || workspace.isVarying(b));
         }
         continue;
@@ -114,9 +110,8 @@ LogicalResult BatchAnalyzer::analyzeVariation(
           if (!self(self, *loop.getBody(), depth + 1))
             return false;
           stable = true;
-          auto yield = cast<scf::YieldOp>(loop.getBody()->back());
           for (auto [arg, value] :
-               llvm::zip(loop.getRegionIterArgs(), yield.getOperands())) {
+               llvm::zip(loop.getRegionIterArgs(), loop.getYieldedValues())) {
             if (workspace.isVarying(value) && !workspace.isVarying(arg)) {
               record(arg, true);
               stable = false;

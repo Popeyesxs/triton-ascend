@@ -1879,13 +1879,14 @@ rewriteImpl(ModuleOp module, BatchRequest request,
                      : llvm::any_of(op->getOperands(), [&](Value value) {
                          return control.isVarying(value);
                        });
-      if (isa<triton::ReduceOp, triton::ScanOp>(op))
-        for (Value capture : getBatchCombinerCaptures(op)) {
-          if (!workspace.lookupGenerated(capture))
-            return bindingError("VALUE_MAPPING_MISSING");
-          if (workspace.generatedBinding(capture).varying)
-            return rejectRewrite("UNSUPPORTED_REGION_CAPTURE");
-        }
+      auto captures = op->getNumRegions() ? getBatchCombinerCaptures(op)
+                                          : SmallVector<Value>{};
+      for (Value capture : captures) {
+        if (!workspace.lookupGenerated(capture))
+          return bindingError("VALUE_MAPPING_MISSING");
+        if (workspace.generatedBinding(capture).varying)
+          return rejectRewrite("UNSUPPORTED_REGION_CAPTURE");
+      }
       if (var &&
           (llvm::any_of(op->getOperandTypes(),
                         [](Type type) { return scalar(type).isIndex(); }) ||
@@ -1960,8 +1961,6 @@ rewriteImpl(ModuleOp module, BatchRequest request,
         replacement =
             rewriter.create<triton::AddPtrOp>(loc, resultType, base, offset);
       } else if (!var || isa<triton::ReturnOp>(op)) {
-        auto captures = op->getNumRegions() ? getBatchCombinerCaptures(op)
-                                            : SmallVector<Value>{};
         auto operands = workspace.cloneOperands(op, captures);
         if (!operands)
           return bindingError("VALUE_MAPPING_MISSING");
@@ -1990,7 +1989,6 @@ rewriteImpl(ModuleOp module, BatchRequest request,
         SmallVector<Type> results;
         for (Type type : op->getResultTypes())
           results.push_back(liftedType(type));
-        auto captures = getBatchCombinerCaptures(op);
         auto operands = workspace.cloneOperands(op, captures);
         if (!operands)
           return bindingError("VALUE_MAPPING_MISSING");

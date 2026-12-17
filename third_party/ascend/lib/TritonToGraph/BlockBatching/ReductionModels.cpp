@@ -8,8 +8,10 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
@@ -331,15 +333,9 @@ LogicalResult verifyBatchReduction(Operation *op, std::string &reason,
   // These tuple-return forms depended on the removed seeded converter.
   // Do not change the baseline converter to make a batching candidate work.
   if (isa<triton::ReduceOp>(op) && op->getNumResults() > 1) {
-    for (Value value : body.back().getOperands()) {
-      bool internal = false;
-      if (auto argument = dyn_cast<BlockArgument>(value))
-        internal = argument.getOwner() == &body;
-      else
-        internal = value.getDefiningOp()->getBlock() == &body;
-      if (!internal)
+    for (Value value : body.back().getOperands())
+      if (value.getParentBlock() != &body)
         return reject(&body.back(), "UNSUPPORTED_REDUCTION_RETURN_CAPTURE");
-    }
   }
   for (Operation &nested : body) {
     if (&nested == &body.back())
@@ -375,20 +371,9 @@ LogicalResult verifyBatchReduction(Operation *op, std::string &reason,
 }
 
 SmallVector<Value> getBatchCombinerCaptures(Operation *op) {
-  Region *region = &op->getRegion(0);
-  SmallVector<Value> values;
-  llvm::SmallPtrSet<void *, 16> seen;
-  for (Operation &nested : region->front())
-    for (Value value : nested.getOperands()) {
-      bool internal = false;
-      if (auto arg = dyn_cast<BlockArgument>(value))
-        internal = arg.getOwner()->getParent() == region;
-      else
-        internal = value.getDefiningOp()->getParentRegion() == region;
-      if (!internal && seen.insert(value.getAsOpaquePointer()).second)
-        values.push_back(value);
-    }
-  return values;
+  llvm::SetVector<Value> captures;
+  getUsedValuesDefinedAbove(op->getRegions(), captures);
+  return {captures.begin(), captures.end()};
 }
 
 Operation *rewriteBatchReduction(Operation *op, ValueRange inputs,

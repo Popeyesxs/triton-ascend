@@ -38,12 +38,6 @@ const BatchExprRef &stripWidening(const BatchExprRef &e) {
   return *cursor;
 }
 
-// Uniform means independent of the selected program axis. Segment width
-// must be the same for all F lanes so each can compute its own segment.
-bool laneUniform(const BatchExprRef &e, int gridAxis) {
-  return e && BatchExpr::isLaneUniform(e, gridAxis);
-}
-
 // Match p*R in either operand order and return R. R need only be uniform:
 // it can be a constant or a runtime value, such as rows_per_program in
 // rms_norm_backward. Use structural matching because that product need
@@ -57,7 +51,7 @@ std::optional<BatchExprRef> matchProgramTimesWidth(const BatchExprRef &e,
        {std::pair{root->lhs, root->rhs}, std::pair{root->rhs, root->lhs}}) {
     const BatchExprRef &program = stripWidening(maybeProgram);
     if (program && program->kind == K::Program && program->value == gridAxis &&
-        laneUniform(maybeWidth, gridAxis))
+        BatchExpr::isLaneUniform(maybeWidth, gridAxis))
       return maybeWidth;
   }
   return std::nullopt;
@@ -68,14 +62,14 @@ std::optional<BatchExprRef> matchProgramTimesWidth(const BatchExprRef &e,
 // the blocked-distribution positive cases.
 bool matchSegmentUpper(const BatchExprRef &upper, const BatchExprRef &width,
                        int gridAxis) {
-  if (laneUniform(upper, gridAxis))
+  if (BatchExpr::isLaneUniform(upper, gridAxis))
     return true;
   const BatchExprRef &root = stripWidening(upper);
   if (!root || root->kind != K::MinSI)
     return false;
   for (auto [maybeEnd, maybeCap] :
        {std::pair{root->lhs, root->rhs}, std::pair{root->rhs, root->lhs}}) {
-    if (!laneUniform(maybeCap, gridAxis))
+    if (!BatchExpr::isLaneUniform(maybeCap, gridAxis))
       continue;
     const BatchExprRef &end = stripWidening(maybeEnd);
     if (!end || end->kind != K::Mul)
@@ -120,9 +114,7 @@ BatchSchedule selectBatchLoopLowering(const BatchLoopFact *loop,
     return BatchSchedule::ProgramLanes;
   if ((axis->distribution == BatchLogicalAxis::Cyclic) ||
       (axis->distribution == BatchLogicalAxis::Blocked &&
-       BatchExpr::isLaneUniform(loop->lower, axis->gridAxis) &&
-       BatchExpr::isLaneUniform(loop->upper, axis->gridAxis) &&
-       BatchExpr::isLaneUniform(loop->step, axis->gridAxis)))
+       batchLoopBoundsAreLaneUniform(*loop, axis->gridAxis)))
     return BatchSchedule::SequentialIterations;
   return BatchSchedule::ProgramLanes;
 }
@@ -147,8 +139,8 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
   // step by F belongs to an unfolded scheme, not this grid /= F mapping.
   if (batchLoopConstantStep(loop)) {
     bool ok =
-        laneUniform(loop.lower, gridAxis)
-            ? laneUniform(loop.upper, gridAxis)
+        BatchExpr::isLaneUniform(loop.lower, gridAxis)
+            ? BatchExpr::isLaneUniform(loop.upper, gridAxis)
             : [&] {
                 auto width = matchProgramTimesWidth(loop.lower, gridAxis);
                 return width && matchSegmentUpper(loop.upper, *width, gridAxis);
