@@ -29,6 +29,11 @@ add_lit_testsuites(TRITON-LIT-TESTS ${CMAKE_CURRENT_SOURCE_DIR} DEPENDS ${TRITON
 
 include(${CMAKE_SOURCE_DIR}/cmake/AddTritonUnitTest.cmake)
 add_triton_ut(
+  NAME TestAscendSCFValueFlow
+  SRCS Analysis/SCFValueFlowTest.cpp
+  LIBS MLIRFuncDialect MLIRSCFDialect MLIRParser
+)
+add_triton_ut(
   NAME TestAscendBatchRewriteWorkspace
   SRCS BlockBatching/WorkspaceTest.cpp
   LIBS MLIRIR

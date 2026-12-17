@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
+#include "TritonToGraph/Analysis/SCFValueFlow.h"
 #include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -90,32 +91,12 @@ BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
       };
       if (!budget--)
         return reject("VV_AGGREGATION_ANALYSIS_BUDGET_EXCEEDED");
-      if (auto loop = dyn_cast<scf::ForOp>(op)) {
-        // Only iter_args carry tensors; bounds are scalar loop analysis facts.
-        if (use.getOperandNumber() >= 3) {
-          unsigned index = use.getOperandNumber() - 3;
-          if (index >= loop.getRegionIterArgs().size() ||
-              index >= loop.getNumResults())
-            return inconsistent();
-          merge(loop.getRegionIterArgs()[index], inputRows, inputUnknown);
-          merge(loop.getResult(index), inputRows, inputUnknown);
-        }
-        continue;
-      }
-      if (auto yield = dyn_cast<scf::YieldOp>(op)) {
-        Operation *parent = yield->getParentOp();
-        unsigned index = use.getOperandNumber();
-        if (auto loop = dyn_cast<scf::ForOp>(parent)) {
-          if (index >= loop.getRegionIterArgs().size() ||
-              index >= loop.getNumResults())
-            return inconsistent();
-          merge(loop.getRegionIterArgs()[index], inputRows, inputUnknown);
-          merge(loop.getResult(index), inputRows, inputUnknown);
-        } else if (auto branch = dyn_cast<scf::IfOp>(parent)) {
-          if (index >= branch.getNumResults())
-            return inconsistent();
-          merge(branch.getResult(index), inputRows, inputUnknown);
-        }
+      if (isa<scf::ForOp, scf::YieldOp>(op)) {
+        auto targets = graph::getSCFValueTargets(use);
+        if (failed(targets))
+          return inconsistent();
+        for (Value target : *targets)
+          merge(target, inputRows, inputUnknown);
         continue;
       }
       if (auto reduce = dyn_cast<triton::ReduceOp>(op)) {
