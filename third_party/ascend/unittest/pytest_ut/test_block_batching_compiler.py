@@ -319,6 +319,81 @@ def test_repeated_row_reduction_preserves_domain_even_through_loop(tmp_path, for
     assert module.verify()
 
 
+@pytest.mark.parametrize('second,swap,upper,slot,rejected', [
+    ('%seed', False, '%n', 1, False),
+    ('%seed', False, '%n', 0, True),
+    ('%r', False, '%n', 1, True),
+    ('%seed', True, '%n', 1, True),
+    ('%seed', True, '%zero', 1, True),
+    ('%seed', True, '%one', 1, True),
+])
+def test_vv_row_domain_through_nested_if_for(tmp_path, second, swap, upper, slot, rejected):
+    # Only %r carries row coordinates. Both branches and the backedge are
+    # considered even for a statically empty or single-iteration loop.
+    alternate = '%right, %left' if swap else '%left, %right'
+    pair = 'tensor<4xf32>, tensor<4xf32>'
+    loop = f"""    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %seed = arith.constant dense<1.0> : tensor<4xf32>
+    %loop:2 = scf.for %i = %zero to {upper} step %one iter_args(%left = %r, %right = {second}) -> ({pair}) : i32 {{
+      %cond = arith.cmpi eq, %i, %zero : i32
+      %branch:2 = scf.if %cond -> ({pair}) {{
+        scf.yield %left, %right : {pair}
+      }} else {{
+        scf.yield {alternate} : {pair}
+      }}
+      scf.yield %branch#0, %branch#1 : {pair}
+    }}
+"""
+    source = tile_reduction_ir('direct').replace('    %last = "tt.reduce"(%r)',
+                                                 loop + f'    %last = "tt.reduce"(%loop#{slot})')
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 3, 1, 'semantic_only')
+    if rejected:
+        assert report['compile_status'] == 'REJECTED', report
+        assert report['reason'] == 'VV_MULTI_AXIS_REDUCTION_NOT_SUPPORTED', report
+        assert report['operation'] == 'tt.reduce'
+        assert str(module) == before
+    else:
+        assert report['compile_status'] == 'REWRITTEN', report
+        first, last = json.loads(report['computation_json'])['aggregations']
+        assert (first['lifted_axis'], last['lifted_axis']) == (2, 0)
+        assert module.verify()
+
+
+@pytest.mark.parametrize('terminal', [False, True])
+@pytest.mark.parametrize('capture', ['%g', '%p'])
+def test_vv_scan_combiner_capture(tmp_path, terminal, capture):
+    source = reduction_ir('tuple_scan')
+    if terminal:
+        source = source.replace('tt.scan.return %value, %which', f'tt.scan.return %value, {capture}')
+    else:
+        source = source.replace('arith.addi %lhs_index, %rhs_index', f'arith.addi {capture}, {capture}')
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 3, 0, 'semantic_only')
+    if capture == '%p':
+        assert report['compile_status'] == 'REJECTED', report
+        assert report['reason'] == 'UNSUPPORTED_REGION_CAPTURE', report
+        assert report['operation'] == 'tt.scan'
+        assert str(module) == before
+    else:
+        assert report['compile_status'] == 'REWRITTEN', report
+        assert 'tt.get_num_programs' not in str(module)
+        assert module.verify()
+
+
+def test_vv_tuple_reduce_rejects_external_return(tmp_path):
+    module = parse(tmp_path, reduction_ir('maxnum_capture'))
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 3, 0, 'semantic_only')
+    assert report['compile_status'] == 'REJECTED', report
+    assert report['reason'] == 'UNSUPPORTED_REDUCTION_RETURN_CAPTURE', report
+    assert (report['operation'], report['context']) == ('tt.reduce.return', 'ReduceCombiner')
+    assert str(module) == before
+
+
 def test_singleton_source_tile_does_not_become_a_multiaxis_refusal(tmp_path):
     source = tile_reduction_ir('direct').replace('4x4xf32', '1x4xf32').replace('tensor<4xf32>', 'tensor<1xf32>')
     module, report = rewrite(tmp_path, source, 3, 1)
