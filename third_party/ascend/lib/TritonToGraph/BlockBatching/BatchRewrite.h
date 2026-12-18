@@ -41,7 +41,22 @@ private:
   SmallVector<BatchLayoutPlan, 0> sourceLayouts;
   SmallVector<BatchEffectObligation, 0> pendingEffects;
   SmallVector<unsigned, 0> pendingTerminalReads;
-  llvm::json::Object computation, matrixExtensions;
+  struct Aggregation {
+    RankedTensorType type;
+    int64_t axis = -1, loops = 0, branches = 0;
+    bool scan = false;
+    SmallVector<std::optional<unsigned>, 1> inputs;
+    struct Target {
+      unsigned id;
+      RankedTensorType type;
+      bool prefix;
+    };
+    SmallVector<Target, 1> targets;
+    bool valid() const { return type && axis >= 0 && axis < type.getRank(); }
+  };
+  std::optional<SmallVector<Aggregation, 0>> aggregations;
+  StringRef computationSchedule;
+  llvm::json::Object matrixExtensions;
   bool effectsPlanned = false;
   BatchRewriteReport report;
   triton::FuncOp function;
@@ -57,6 +72,7 @@ private:
   std::optional<BatchLogicalAxis> logicalAxis;
 
   void describeComputation();
+  llvm::json::Value computationJSON() const;
   void markAggregations();
   LogicalResult finalizeComputation(bool sequential);
   Result reject(StringRef reason);

@@ -325,14 +325,9 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
                                         ArrayRef<BatchLayoutResult> results) {
   llvm::json::Array rows;
   for (auto [plan, result] : llvm::zip_equal(plans, results)) {
-    llvm::json::Array axes, shape, effectiveShape;
-    for (auto axis : plan.localAxes)
-      axes.push_back(axis);
-    for (auto extent : plan.shape) {
-      shape.push_back(extent);
-      if (extent != 1)
-        effectiveShape.push_back(extent);
-    }
+    using Array = llvm::json::Array;
+    auto effectiveShape = llvm::make_filter_range(
+        plan.shape, [](int64_t extent) { return extent != 1; });
     rows.push_back(llvm::json::Object{
         {"access_id", plan.accessID},
         {"action", result.action == BatchLayoutPlan::Keep ? "Keep"
@@ -340,9 +335,9 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
                        ? "MemoryView"
                        : "PointwiseRegion"},
         {"selected_grid_axis", plan.gridAxis},
-        {"local_axes", std::move(axes)},
-        {"original_shape", std::move(shape)},
-        {"effective_shape", std::move(effectiveShape)},
+        {"local_axes", Array(plan.localAxes)},
+        {"original_shape", Array(plan.shape)},
+        {"effective_shape", Array(effectiveShape)},
         {"control_flow_independent", plan.controlFlowIndependent},
         {"tile_extent", plan.tileExtent},
         {"origin", plan.origin},

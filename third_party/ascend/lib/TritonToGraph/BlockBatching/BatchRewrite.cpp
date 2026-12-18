@@ -196,10 +196,8 @@ BatchRewrite::Result BatchRewrite::run(bool fuseControlFlow) {
       reason.empty() ? analyze(indexBits, fuseControlFlow) : reject(reason);
   // Keep the original description on declines. Successful VV plans add the
   // actual generated domains before this single serialization.
-  if (succeeded(result) && !computation.empty() &&
-      result->computationJSON.empty())
-    result->computationJSON =
-        llvm::formatv("{0}", llvm::json::Value(std::move(computation))).str();
+  if (succeeded(result) && aggregations && result->computationJSON.empty())
+    result->computationJSON = llvm::formatv("{0}", computationJSON()).str();
   if (succeeded(result) && result->status == "REJECTED") {
     if (result->guardJSON.empty() && workspace.facts)
       result->guardJSON =

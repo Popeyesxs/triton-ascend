@@ -212,6 +212,10 @@ def test_actual_aggregation_mapping_for_both_schedules(tmp_path, policy, expecte
     assert vv_computation_refusal(report) is None
     record, = report['computation']['aggregations']
     targets = record['mapped_operations']
+    assert record['loop_depth'] == int(inside)
+    assert record['conditional_depth'] == 0
+    assert record['direct_input_aggregations'] == [None]
+    assert [t['id'] for t in targets] == list(range(len(targets)))
     assert record['lifted_axis'] == expected_axis
     assert all(t['axis'] == expected_axis for t in targets)
     assert all(t['shape'] == ([4] if policy == 'auto' else [factor, 4]) for t in targets)

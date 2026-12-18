@@ -9,71 +9,25 @@
 
 namespace mlir::triton::cfg {
 void BatchRewrite::describeComputation() {
-  Operation *root = function;
-  llvm::json::Array aggregations;
-  llvm::DenseMap<Operation *, int64_t> ids;
-  for (Operation *op : workspace.aggregations) {
-    // SSA producers precede their users in the validated single-block regions.
-    ids[op] = ids.size();
-    llvm::json::Object record;
-    record["id"] = ids.lookup(op);
-    record["kind"] = isa<triton::ScanOp>(op) ? "scan" : "reduce";
-    auto type = op->getNumOperands()
-                    ? dyn_cast<RankedTensorType>(op->getOperand(0).getType())
-                    : RankedTensorType{};
-    auto axis = op->getAttrOfType<IntegerAttr>("axis");
-    if (type && axis && axis.getInt() >= 0 && axis.getInt() < type.getRank()) {
-      llvm::json::Array shape, effective;
-      int64_t effectiveAxis = 0;
-      for (auto [dim, extent] : llvm::enumerate(type.getShape())) {
-        shape.push_back(extent);
-        if (extent != 1) {
-          effective.push_back(extent);
-          if (static_cast<int64_t>(dim) < axis.getInt())
-            ++effectiveAxis;
-        }
-      }
-      record["original_shape"] = std::move(shape);
-      record["effective_shape"] = std::move(effective);
-      record["original_axis"] = axis.getInt();
-      record["lifted_axis"] = axis.getInt() + 1;
-      record["axis_extent"] = type.getDimSize(axis.getInt());
-      record["effective_axis"] = type.getDimSize(axis.getInt()) == 1
-                                     ? llvm::json::Value(nullptr)
-                                     : llvm::json::Value(effectiveAxis);
-      record["domain"] =
-          isa<triton::ReduceOp>(op)
-              ? "original_program_reduction"
-              : (hasBatchIndependentScanDomain(type, axis.getInt())
-                     ? "independent_row_scan"
-                     : "unsupported_multidimensional_scan");
-    } else {
-      record["domain"] = "unproven";
+  aggregations.emplace();
+  llvm::DenseMap<Operation *, std::optional<unsigned>> ids;
+  for (auto [id, op] : llvm::enumerate(workspace.aggregations)) {
+    ids[op] = id;
+    auto &a = aggregations->emplace_back();
+    a.scan = isa<triton::ScanOp>(op);
+    if (op->getNumOperands())
+      a.type = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    if (auto axis = op->getAttrOfType<IntegerAttr>("axis"))
+      a.axis = axis.getInt();
+    // Only direct SSA producers, even when the source is later rejected.
+    for (Value input : op->getOperands())
+      a.inputs.push_back(ids.lookup(input.getDefiningOp()));
+    for (Operation *p = op->getParentOp(); p && p != function.getOperation();
+         p = p->getParentOp()) {
+      a.loops += isa<scf::ForOp>(p);
+      a.branches += isa<scf::IfOp>(p);
     }
-    record["arity"] = static_cast<int64_t>(op->getNumOperands());
-    int64_t loops = 0, branches = 0;
-    for (Operation *parent = op->getParentOp(); parent && parent != root;
-         parent = parent->getParentOp()) {
-      loops += isa<scf::ForOp>(parent);
-      branches += isa<scf::IfOp>(parent);
-    }
-    record["loop_depth"] = loops;
-    record["conditional_depth"] = branches;
-    // Immediate SSA producers only; this is not a transitive dependence proof.
-    llvm::json::Array producers;
-    for (Value input : op->getOperands()) {
-      auto found = ids.find(input.getDefiningOp());
-      producers.push_back(found == ids.end()
-                              ? llvm::json::Value(nullptr)
-                              : llvm::json::Value(found->second));
-    }
-    record["direct_input_aggregations"] = std::move(producers);
-    aggregations.push_back(std::move(record));
   }
-  computation["version"] = 1;
-  computation["scope"] = "normalized_original_program";
-  computation["lane_policy"] = "separate_original_domains";
-  computation["aggregations"] = std::move(aggregations);
 }
 
 namespace {
@@ -87,79 +41,93 @@ void BatchRewrite::markAggregations() {
 }
 
 LogicalResult BatchRewrite::finalizeComputation(bool sequential) {
-  auto *sources = computation.getArray("aggregations");
-  SmallVector<llvm::json::Array> targets(sources->size());
-  Operation *root = function;
-  bool valid = true;
-  int64_t generatedId = 0;
-  root->walk([&](Operation *op) {
+  unsigned generated = 0;
+  auto walk = function.walk([&](Operation *op) -> WalkResult {
     if (!isa<triton::ReduceOp, triton::ScanOp>(op))
-      return;
-    auto id = op->getAttrOfType<IntegerAttr>(vvAggregationId);
-    op->removeAttr(vvAggregationId);
+      return WalkResult::advance();
+    auto id = dyn_cast_or_null<IntegerAttr>(op->removeAttr(vvAggregationId));
     if (!id || id.getInt() < 0 ||
-        static_cast<size_t>(id.getInt()) >= sources->size()) {
-      valid = false;
-      return;
-    }
-    auto *source = (*sources)[id.getInt()].getAsObject();
-    auto *shape = source ? source->getArray("original_shape") : nullptr;
-    auto originalAxis =
-        source ? source->getInteger("original_axis") : std::optional<int64_t>{};
-    auto type = op->getNumOperands()
-                    ? dyn_cast<RankedTensorType>(op->getOperand(0).getType())
-                    : RankedTensorType{};
+        static_cast<size_t>(id.getInt()) >= aggregations->size() ||
+        !op->getNumOperands())
+      return WalkResult::interrupt();
+    auto &a = (*aggregations)[id.getInt()];
+    auto type = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
     auto axis = op->getAttrOfType<IntegerAttr>("axis");
-    if (!source || !shape || !originalAxis || !type || !axis ||
-        source->getString("kind") !=
-            (isa<triton::ScanOp>(op) ? "scan" : "reduce") ||
-        source->getInteger("arity") != op->getNumOperands()) {
-      valid = false;
-      return;
-    }
-    // Uniform computations retain their original domain even in ProgramLanes.
-    // A varying computation must have exactly one new leading lane dimension.
-    bool prefix = !sequential && type.getRank() == shape->size() + 1;
-    if (type.getRank() != shape->size() + static_cast<size_t>(prefix) ||
+    if (!a.valid() || !type || !axis || a.scan != isa<triton::ScanOp>(op) ||
+        a.inputs.size() != op->getNumOperands())
+      return WalkResult::interrupt();
+    // A uniform operation can retain its domain in either schedule.
+    bool prefix = !sequential && type.getRank() == a.type.getRank() + 1;
+    if (type.getShape().drop_front(prefix) != a.type.getShape() ||
         (prefix && type.getDimSize(0) != request.factor) ||
-        axis.getInt() != *originalAxis + static_cast<int64_t>(prefix)) {
-      valid = false;
-      return;
-    }
-    for (auto [dim, extent] : llvm::enumerate(*shape))
-      if (extent.getAsInteger() != type.getDimSize(dim + prefix)) {
-        valid = false;
-        return;
-      }
-    llvm::json::Array generatedShape;
-    for (int64_t extent : type.getShape())
-      generatedShape.push_back(extent);
-    targets[id.getInt()].push_back(
-        llvm::json::Object{{"id", generatedId++},
-                           {"axis", axis.getInt()},
-                           {"shape", std::move(generatedShape)},
-                           {"batch_prefix", prefix}});
+        axis.getInt() != a.axis + prefix)
+      return WalkResult::interrupt();
+    a.targets.push_back({generated++, type, prefix});
+    return WalkResult::advance();
   });
-  if (!valid)
-    return root->emitError("invalid VV aggregation correspondence"), failure();
-  for (auto [id, source] : llvm::enumerate(*sources)) {
-    auto &mapped = targets[id];
-    if (mapped.empty() || (!sequential && mapped.size() != 1))
-      return root->emitError("missing VV aggregation correspondence"),
+  if (walk.wasInterrupted())
+    return function.emitError("invalid VV aggregation correspondence"),
+           failure();
+  for (const auto &a : *aggregations)
+    if (a.targets.empty() || (!sequential && a.targets.size() != 1))
+      return function.emitError("missing VV aggregation correspondence"),
              failure();
-    auto axis = mapped.front().getAsObject()->getInteger("axis");
-    for (const auto &target : mapped)
-      if (target.getAsObject()->getInteger("axis") != axis)
-        return failure();
-    auto &record = *source.getAsObject();
-    record["lifted_axis"] = *axis;
-    record["mapped_operations"] = std::move(mapped);
-  }
-  computation["version"] = 2;
-  computation["stage"] = "semantic_ttir_before_memory_views";
-  computation["schedule"] =
-      sequential ? "sequential_iterations" : "program_lanes";
+  computationSchedule = sequential ? "sequential_iterations" : "program_lanes";
   return success();
+}
+
+llvm::json::Value BatchRewrite::computationJSON() const {
+  using namespace llvm::json;
+  Array records;
+  for (auto [id, a] : llvm::enumerate(*aggregations)) {
+    Object record{{"id", id},
+                  {"kind", a.scan ? "scan" : "reduce"},
+                  {"arity", a.inputs.size()},
+                  {"loop_depth", a.loops},
+                  {"conditional_depth", a.branches},
+                  {"direct_input_aggregations", Array(a.inputs)}};
+    if (a.valid()) {
+      Array effective;
+      std::optional<unsigned> effectiveAxis;
+      for (auto [dim, extent] : llvm::enumerate(a.type.getShape()))
+        if (extent != 1) {
+          if (static_cast<int64_t>(dim) == a.axis)
+            effectiveAxis = effective.size();
+          effective.push_back(extent);
+        }
+      record["original_shape"] = Array(a.type.getShape());
+      record["effective_shape"] = std::move(effective);
+      record["original_axis"] = a.axis;
+      record["lifted_axis"] =
+          a.axis + (a.targets.empty() || a.targets.front().prefix);
+      record["axis_extent"] = a.type.getDimSize(a.axis);
+      record["effective_axis"] = effectiveAxis;
+      record["domain"] = !a.scan ? "original_program_reduction"
+                         : hasBatchIndependentScanDomain(a.type, a.axis)
+                             ? "independent_row_scan"
+                             : "unsupported_multidimensional_scan";
+    } else
+      record["domain"] = "unproven";
+    if (!a.targets.empty()) {
+      Array mapped;
+      for (auto [target, type, prefix] : a.targets)
+        mapped.push_back(Object{{"id", target},
+                                {"axis", a.axis + prefix},
+                                {"shape", Array(type.getShape())},
+                                {"batch_prefix", prefix}});
+      record["mapped_operations"] = std::move(mapped);
+    }
+    records.push_back(std::move(record));
+  }
+  Object result{{"version", computationSchedule.empty() ? 1 : 2},
+                {"scope", "normalized_original_program"},
+                {"lane_policy", "separate_original_domains"},
+                {"aggregations", std::move(records)}};
+  if (!computationSchedule.empty()) {
+    result["stage"] = "semantic_ttir_before_memory_views";
+    result["schedule"] = computationSchedule;
+  }
+  return result;
 }
 
 BatchDiagnostic snapshotBatchDiagnostic(Operation *op, llvm::StringRef stage,

@@ -1,11 +1,18 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteResult.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 
 namespace mlir::triton::cfg {
 namespace {
 llvm::json::Value exprJSON(const BatchExpr &self);
+llvm::json::Array loopsJSON(const BatchFacts &facts,
+                            const BatchFacts::Access &fact) {
+  return llvm::json::Array(llvm::map_range(fact.loopIDs, [&](unsigned id) {
+    return batchLoopJSON(*facts.findLoop(id));
+  }));
+}
 } // namespace
 
 llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
@@ -13,25 +20,16 @@ llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
   using A = llvm::json::Array;
   for (auto [id, slot] : llvm::enumerate(facts.effects())) {
     const auto &fact = facts.access(id);
-    A checks, shape, loops;
-    for (const auto &step : fact.pointerChecks)
-      checks.push_back(batchExprJSON(step));
-    if (slot.jointWidth)
-      shape.push_back(slot.jointWidth);
-    else
-      for (int64_t extent : fact.shape)
-        shape.push_back(extent);
-    for (unsigned loop : fact.loopIDs)
-      loops.push_back(batchLoopJSON(*facts.findLoop(loop)));
     accesses.push_back(llvm::json::Object{
         {"root", fact.root},
         {"offset", batchExprJSON(slot.offset ? slot.offset : fact.byteOffset)},
-        {"shape", std::move(shape)},
+        {"shape", slot.jointWidth ? A{slot.jointWidth} : A(fact.shape)},
         {"mask", batchExprJSON(slot.mask ? slot.mask : fact.mask)},
         {"write", fact.write},
         {"bytes", fact.bytes},
-        {"pointer_checks", std::move(checks)},
-        {"loops", std::move(loops)},
+        {"pointer_checks",
+         A(llvm::map_range(fact.pointerChecks, batchExprJSON))},
+        {"loops", loopsJSON(facts, fact)},
         {"volatile", fact.isVolatile},
         {"device_address", fact.deviceAddress}});
   }
@@ -46,13 +44,6 @@ llvm::json::Value
 layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
                    const BatchLayoutResult::Projection &projection) {
   const auto &fact = batch.facts().access(plan.accessID);
-  llvm::json::Array shape, checks, loops;
-  for (int64_t n : projection.shape)
-    shape.push_back(n);
-  for (unsigned id : fact.loopIDs)
-    loops.push_back(batchLoopJSON(*batch.facts().findLoop(id)));
-  for (const auto &check : projection.checks)
-    checks.push_back(batchExprJSON(check));
   return llvm::json::Object{
       {"version", 1},
       {"axis", batch.axis()},
@@ -60,19 +51,21 @@ layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
       {"access_id", plan.accessID},
       {"root", fact.root},
       {"bytes", fact.bytes},
-      {"shape", std::move(shape)},
-      {"loops", std::move(loops)},
+      {"shape", llvm::json::Array(projection.shape)},
+      {"loops", loopsJSON(batch.facts(), fact)},
       {"positive", llvm::json::Array{batchExprJSON(plan.elementStride)}},
-      {"checks", std::move(checks)},
+      {"checks",
+       llvm::json::Array(llvm::map_range(projection.checks, batchExprJSON))},
       {"pointer_checks",
        llvm::json::Array{batchExprJSON(projection.byteBase),
                          batchExprJSON(projection.byteOffset)}}};
 }
 
-llvm::json::Value batchProofJSON(const BatchFacts &facts,
-                                 llvm::ArrayRef<BatchEffectObligation> effects,
-                                 llvm::ArrayRef<unsigned> terminalIDs, int axis,
-                                 int64_t factor) {
+llvm::json::Value
+batchProofJSON(const BatchFacts &facts,
+               llvm::ArrayRef<BatchEffectObligation> effects,
+               llvm::ArrayRef<unsigned> terminalIDs, int axis, int64_t factor,
+               llvm::ArrayRef<BatchLayoutResult> layouts = {}) {
   auto wire = batchEffectsJSON(facts);
   auto &object = *wire.getAsObject();
   object["version"] = 3;
@@ -81,17 +74,17 @@ llvm::json::Value batchProofJSON(const BatchFacts &facts,
   object["memory_policy"] = "disjoint_or_terminal_store";
   object["factor"] = factor;
   object["axis"] = axis;
-  llvm::json::Array obligations, terminalReads;
+  llvm::json::Array obligations;
   for (const auto &obligation : effects)
     obligations.push_back(llvm::json::Object{
         {"access_id", static_cast<int64_t>(obligation.accessID)},
         {"rule", batchEffectRuleName(obligation.rule)},
-        {"proof", obligation.proof == BatchEffectProof::ByteDomain
-                      ? "byte_domain"
-                      : "lane_correspondence"}});
-  for (unsigned id : terminalIDs)
-    terminalReads.push_back(id);
-  object["terminal_read_ids"] = std::move(terminalReads);
+        {"proof",
+         obligation.proof == BatchEffectProof::ByteDomain ||
+                 (!layouts.empty() && layouts[obligation.accessID].rewritten)
+             ? "byte_domain"
+             : "lane_correspondence"}});
+  object["terminal_read_ids"] = llvm::json::Array(terminalIDs);
   object["obligations"] = std::move(obligations);
   return wire;
 }
@@ -116,14 +109,11 @@ BatchResult<std::string> encodeBatchGuard(const BatchAppliedRewrite &applied) {
   using Result = BatchResult<std::string>;
   const auto &plan = applied.plan();
   auto wire = batchProofJSON(plan.facts(), plan.effects(), plan.terminalReads(),
-                             plan.axis(), plan.factor());
+                             plan.axis(), plan.factor(), applied.layouts());
   auto &object = *wire.getAsObject();
-  auto &obligations = *object.getArray("obligations");
   llvm::json::Array layoutChecks;
   for (const auto &layout : applied.layouts()) {
     const auto &planned = plan.layouts()[layout.accessID];
-    if (layout.rewritten)
-      (*obligations[layout.accessID].getAsObject())["proof"] = "byte_domain";
     if (layout.projection.has_value() !=
         (planned.needsLayoutGuard() && layout.rewritten))
       return Result::error({"invalid finalized layout projection",
