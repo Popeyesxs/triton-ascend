@@ -32,15 +32,19 @@ LogicalResult groupBatchLoopIterations(scf::ForOp loop, int64_t factor);
 // A null result means no counterpart exists; reject the entire bound.
 using BatchValueRemap = llvm::function_ref<Value(Value)>;
 
-// The caller can identify equivalent queries without introducing dialect
-// dependencies here. For blocked loops, optionally return lower(1)-lower(0).
-// Abandon the candidate on failure.
+// Preserve the original entry point for callers without equivalent queries.
 BatchResult<std::array<Value, 3>>
 retileBatchLoopBounds(OpBuilder &builder, scf::ForOp loop,
                       const BatchLogicalAxis &axis, Value programId,
-                      Value foldedProgramId, BatchValueRemap remap,
-                      llvm::function_ref<bool(Value)> equivalent = {},
-                      Value *blockedSpacing = nullptr);
+                      Value foldedProgramId, BatchValueRemap remap);
+
+// The caller can identify equivalent queries without introducing dialect
+// dependencies here. For blocked loops, optionally return lower(1)-lower(0).
+// Abandon the candidate on failure.
+BatchResult<std::array<Value, 3>> retileBatchLoopBounds(
+    OpBuilder &builder, scf::ForOp loop, const BatchLogicalAxis &axis,
+    Value programId, Value foldedProgramId, BatchValueRemap remap,
+    llvm::function_ref<bool(Value)> equivalent, Value *blockedSpacing);
 
 } // namespace mlir::triton::cfg
 #endif

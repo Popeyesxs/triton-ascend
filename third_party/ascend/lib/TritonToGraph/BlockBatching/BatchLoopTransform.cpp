@@ -40,6 +40,14 @@ LogicalResult groupBatchLoopIterations(scf::ForOp loop, int64_t factor) {
                   IntegerAttr::get(IntegerType::get(context, 32), 1));
   return success();
 }
+BatchResult<std::array<Value, 3>>
+retileBatchLoopBounds(OpBuilder &builder, scf::ForOp loop,
+                      const BatchLogicalAxis &axis, Value programId,
+                      Value foldedProgramId, BatchValueRemap remap) {
+  return retileBatchLoopBounds(builder, loop, axis, programId, foldedProgramId,
+                               remap, {}, nullptr);
+}
+
 BatchResult<std::array<Value, 3>> retileBatchLoopBounds(
     OpBuilder &builder, scf::ForOp loop, const BatchLogicalAxis &axis,
     Value programId, Value foldedProgramId, BatchValueRemap remap,
