@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "mlir/Pass/PassManager.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/Transforms/Passes.h"
@@ -13,10 +14,6 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
     failedOp = op;
     reason = why.str();
     return WalkResult::interrupt();
-  };
-  auto tensorPointer = [](Type type) {
-    auto ptr = dyn_cast<triton::PointerType>(type);
-    return ptr && isa<RankedTensorType>(ptr.getPointeeType());
   };
   bool hasBlockPointers = false;
   auto checked = module.walk([&](Operation *op) -> WalkResult {
@@ -42,8 +39,8 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
       op->removeAttr(name);
     }
     bool usesBlockPointer =
-        llvm::any_of(op->getOperandTypes(), tensorPointer) ||
-        llvm::any_of(op->getResultTypes(), tensorPointer);
+        llvm::any_of(op->getOperandTypes(), triton::isTensorPointerType) ||
+        llvm::any_of(op->getResultTypes(), triton::isTensorPointerType);
     if (!usesBlockPointer)
       return WalkResult::advance();
     hasBlockPointers = true;
@@ -53,7 +50,7 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
              triton::StoreOp>(op))
       return reject(op, "UNSUPPORTED_BLOCK_POINTER_FLOW");
     for (Value operand : op->getOperands())
-      if (tensorPointer(operand.getType()) &&
+      if (triton::isTensorPointerType(operand.getType()) &&
           !isa_and_nonnull<triton::MakeTensorPtrOp, triton::AdvanceOp>(
               operand.getDefiningOp()))
         return reject(op, "UNSUPPORTED_BLOCK_POINTER_FLOW");
@@ -63,15 +60,9 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
           return reject(op, "UNSUPPORTED_OPERATION_ATTRIBUTE");
       auto ptr = cast<triton::PointerType>(op->getResult(0).getType());
       auto tile = cast<RankedTensorType>(ptr.getPointeeType());
-      if (ptr.getAddressSpace() != 1 || tile.getEncoding() ||
-          !tile.hasStaticShape() || tile.getRank() < 1 || tile.getRank() > 8)
+      if (ptr.getAddressSpace() != 1 || tile.getRank() < 1 ||
+          tile.getRank() > 8 || !batchTileElements(tile))
         return reject(op, "UNSUPPORTED_BLOCK_POINTER_TYPE");
-      int64_t elements = 1;
-      for (int64_t extent : tile.getShape()) {
-        if (extent <= 0 || extent > (1 << 20) / elements)
-          return reject(op, "UNSUPPORTED_BLOCK_POINTER_TYPE");
-        elements *= extent;
-      }
     } else {
       auto *descriptor = lookupBatchOp(op->getName().getStringRef());
       if (!descriptor || failed(verifyBatchAttributes(op, *descriptor)))

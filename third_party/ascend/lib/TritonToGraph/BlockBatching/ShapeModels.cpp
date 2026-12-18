@@ -5,6 +5,19 @@
 #include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton::cfg {
+int64_t batchTileElements(RankedTensorType tile) {
+  if (tile.getEncoding())
+    return 0;
+  int64_t count = 1;
+  for (int64_t extent : tile.getShape()) {
+    // Reject dynamic and zero extents before multiplying untrusted dimensions.
+    if (extent <= 0 || extent > kMaxBatchTileElements / count)
+      return 0;
+    count *= extent;
+  }
+  return count;
+}
+
 Operation *cloneBatchLeaf(OpBuilder &builder, Operation *op,
                           ValueRange operands, Type resultType) {
   assert(!op->getNumRegions() && !op->getNumSuccessors() &&

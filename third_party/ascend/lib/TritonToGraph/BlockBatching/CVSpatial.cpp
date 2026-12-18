@@ -167,7 +167,7 @@ class SpatialBuilder {
         prefix.insert(s.getOperation());
       }
     }
-    if (!coordinate || tile <= 0 || tile > (1 << 20) / factor)
+    if (!coordinate || tile <= 0 || tile > kMaxBatchTileElements / factor)
       return reject("CV_SPATIAL_COORDINATE_NOT_PROVEN");
     // No pid-dependent scalar bias, indirect batch offset, side effect, or
     // second interpretation of this pid may escape the recognized chain.

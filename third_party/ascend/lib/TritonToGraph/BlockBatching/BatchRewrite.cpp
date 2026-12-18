@@ -11,6 +11,7 @@
 #include "TritonToGraph/BlockBatching/BatchRangeAnalysis.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -39,22 +40,7 @@ SmallVector<int64_t, 3> staticGridExtents(ModuleOp module) {
   }
   return extents;
 }
-bool supportedType(Type type, unsigned indexBits = 0) {
-  if (auto tensor = dyn_cast<RankedTensorType>(type)) {
-    if (tensor.getEncoding() || !tensor.hasStaticShape())
-      return false;
-    int64_t elements = 1;
-    for (int64_t extent : tensor.getShape()) {
-      if (extent <= 0 || extent > (1 << 20) / elements)
-        return false;
-      elements *= extent;
-    }
-    type = tensor.getElementType();
-    if (type.isIndex())
-      return false; // Tensor index needs a separate legal representation.
-  }
-  if (type.isIndex())
-    return indexBits == 64;
+bool supportedScalar(Type type) {
   if (auto ptr = dyn_cast<triton::PointerType>(type)) {
     if (ptr.getAddressSpace() != 1)
       return false;
@@ -242,8 +228,7 @@ std::string BatchRewrite::validateSource(unsigned indexBits) {
   if (!function || function.getFunctionType().getNumResults())
     return "UNSUPPORTED_ENTRY_SIGNATURE";
   for (Value arg : function.getArguments())
-    if (isa<RankedTensorType>(arg.getType()) || arg.getType().isIndex() ||
-        arg.getType().isInteger(8) || !supportedType(arg.getType(), indexBits))
+    if (arg.getType().isInteger(8) || !supportedScalar(arg.getType()))
       return "UNSUPPORTED_ENTRY_SIGNATURE";
   if (function->hasAttr("hacc.block_mapping_owner"))
     return "ALREADY_MAPPED";
@@ -347,19 +332,23 @@ std::string BatchRewrite::validateOp(Operation &op, unsigned indexBits) {
     return "CROSS_LANE_REORDER";
   if (isa<triton::ReshapeOp>(op) && op.hasAttr("efficient_layout"))
     return "UNSUPPORTED_LAYOUT_HINT";
+  auto checkType = [&](Type type, int64_t factor) -> const char * {
+    if (type.isIndex())
+      return indexBits == 64 ? nullptr : "INDEX_LAYOUT_NOT_PROVEN";
+    auto tile = dyn_cast<RankedTensorType>(type);
+    int64_t count = tile ? batchTileElements(tile) : 1;
+    if (!count || !supportedScalar(tile ? tile.getElementType() : type))
+      return "UNSUPPORTED_TYPE_OR_RANK";
+    if (tile && count > kMaxBatchTileElements / factor)
+      return "TENSOR_SHAPE_BUDGET_EXCEEDED";
+    return nullptr;
+  };
   for (Type t : op.getOperandTypes())
-    if (!supportedType(t, indexBits))
-      return t.isIndex() ? "INDEX_LAYOUT_NOT_PROVEN"
-                         : "UNSUPPORTED_TYPE_OR_RANK";
-  for (Type t : op.getResultTypes()) {
-    if (!supportedType(t, indexBits))
-      return t.isIndex() ? "INDEX_LAYOUT_NOT_PROVEN"
-                         : "UNSUPPORTED_TYPE_OR_RANK";
-    if (auto tensor = dyn_cast<RankedTensorType>(t))
-      if (tensor.getNumElements() >
-          static_cast<int64_t>((1 << 20) / request.factor))
-        return "TENSOR_SHAPE_BUDGET_EXCEEDED";
-  }
+    if (auto *reason = checkType(t, 1))
+      return reason;
+  for (Type t : op.getResultTypes())
+    if (auto *reason = checkType(t, request.factor))
+      return reason;
   if (isa<triton::BitcastOp>(op))
     if (isa<triton::PointerType>(
             getElementTypeOrSelf(op.getOperand(0).getType())) !=

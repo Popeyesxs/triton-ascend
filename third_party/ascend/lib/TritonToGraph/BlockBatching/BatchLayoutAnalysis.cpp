@@ -3,6 +3,7 @@
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchLoopSchedule.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
@@ -256,7 +257,8 @@ const char *planAccess(const BatchFacts::Access &fact, const E &offset,
     return "ALREADY_STRUCTURED";
   }
   int64_t total;
-  if (llvm::MulOverflow(plan.tileExtent, factor, total) || total > (1 << 20))
+  if (llvm::MulOverflow(plan.tileExtent, factor, total) ||
+      total > kMaxBatchTileElements)
     return "ANALYSIS_BUDGET_EXCEEDED";
   if (plan.localAxes.size() > 1 && !rangeGroup(plan.coordinate, plan.localAxes))
     return "MULTI_AXIS_PROVENANCE_UNPROVEN";
