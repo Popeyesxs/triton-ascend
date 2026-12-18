@@ -25,8 +25,10 @@ def test_opaque_reads_must_all_reach_the_terminal_store(tmp_path, operands):
         assert json.loads(report['guard_json'])['terminal_read_ids'] == [0, 1]
     else:
         assert report['reason'] == 'UNPROVEN_MEMORY_NONINTERFERENCE', report
-        assert report['operation'] == 'tt.load'
-        assert not report['guard_json'] and str(module) == before
+        assert report['compile_status'] == 'REJECTED' and report['operation'] == 'tt.load'
+        diagnostics = json.loads(report['guard_json'])
+        assert diagnostics['version'] == 2 and 'terminal_read_ids' not in diagnostics
+        assert str(module) == before
 
 
 # Rectangular masks and shared origins
