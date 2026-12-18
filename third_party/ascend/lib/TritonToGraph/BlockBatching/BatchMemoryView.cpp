@@ -11,6 +11,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
 namespace mlir::triton::cfg {
@@ -42,9 +43,9 @@ bool canMaterialize(const BatchLayoutPlan &plan, int axis) {
 // The same closed map covers [N] and [M, N]. Only the final contiguous
 // dimension is widened; other dimensions and scalar row origins are kept.
 bool pointwiseTile(const BatchLayoutPlan &plan) {
-  return (plan.shape.size() == 1 &&
-          plan.localAxes == SmallVector<int64_t>{0}) ||
-         (plan.shape.size() == 2 && plan.localAxes == SmallVector<int64_t>{1});
+  return (plan.shape.size() == 1 || plan.shape.size() == 2) &&
+         plan.localAxes.size() == 1 &&
+         plan.localAxes.front() == static_cast<int64_t>(plan.shape.size() - 1);
 }
 } // namespace
 Value BatchMemoryRewriter::constant(int64_t n) {
@@ -53,7 +54,7 @@ Value BatchMemoryRewriter::constant(int64_t n) {
 Value BatchMemoryRewriter::wide(Value value) {
   return castBatchAddressI64(r, loc, value);
 }
-Value BatchMemoryRewriter::expression(BatchExprRef e) {
+Value BatchMemoryRewriter::expression(const BatchExprRef &e) {
   if (!e)
     return {};
   switch (e->kind) {
@@ -104,8 +105,8 @@ Value BatchMemoryRewriter::binary(K::Kind kind, Value a, Value b) {
   if (!a || !b)
     return {};
   if (a.getType() != b.getType()) {
-    a = splat(a);
-    b = splat(b);
+    a = splat(a, b.getType());
+    b = splat(b, a.getType());
   }
   switch (kind) {
   case K::Add:
@@ -128,11 +129,13 @@ Value BatchMemoryRewriter::binary(K::Kind kind, Value a, Value b) {
     return {};
   }
 }
-Value BatchMemoryRewriter::splat(Value v) {
+Value BatchMemoryRewriter::splat(Value v, Type peer) {
   if (!v || isa<RankedTensorType>(v.getType()))
     return v;
-  return r.create<triton::SplatOp>(
-      loc, RankedTensorType::get(targetShape, v.getType()), v);
+  auto tensor = dyn_cast_or_null<RankedTensorType>(peer);
+  auto type = tensor ? tensor.clone(v.getType())
+                     : RankedTensorType::get(targetShape, v.getType());
+  return r.create<triton::SplatOp>(loc, type, v);
 }
 Value BatchMemoryRewriter::expandAxis(Value value, unsigned axis) {
   Type element = cast<RankedTensorType>(value.getType()).getElementType();
@@ -157,13 +160,8 @@ Value BatchMemoryRewriter::flatRange(int64_t extent) {
   return value;
 }
 Value BatchMemoryRewriter::axisMask(Value base, Value limit, unsigned axis) {
-  Value indices = flatRange(targetShape[axis]);
-  auto broadcast = [&](Value v) {
-    return r.create<triton::SplatOp>(loc, indices.getType(), v);
-  };
-  Value index = r.create<arith::AddIOp>(loc, broadcast(base), indices);
-  Value mask = r.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, index,
-                                       broadcast(limit));
+  Value index = binary(K::Add, base, flatRange(targetShape[axis]));
+  Value mask = binary(K::SLT, index, limit);
   // Complete the one-dimensional comparison before introducing broadcast
   // axes. Adding a scalar after expand/broadcast would assign its offset to
   // those synthetic axes in the existing MaskState representation.
@@ -178,7 +176,7 @@ std::optional<unsigned> BatchMemoryRewriter::mappedAxis(int64_t id) const {
   return static_cast<unsigned>(dim);
 }
 
-Value BatchMemoryRewriter::predicate(BatchExprRef expr) {
+Value BatchMemoryRewriter::predicate(const BatchExprRef &expr) {
   llvm::DenseSet<int64_t> axes;
   auto collect = [&](int64_t id) {
     auto axis = mappedAxis(id);
@@ -202,11 +200,6 @@ Value BatchMemoryRewriter::predicate(BatchExprRef expr) {
   return comparison ? expandAxis(comparison, axis) : Value{};
 }
 
-Value BatchMemoryRewriter::reshape(Value v, ArrayRef<int64_t> shape) {
-  auto type = cast<RankedTensorType>(v.getType());
-  return r.create<triton::ReshapeOp>(
-      loc, RankedTensorType::get(shape, type.getElementType()), v);
-}
 BatchMemoryRewriter::UniformInput
 BatchMemoryRewriter::uniformInput(Value value) {
   for (unsigned depth = 0; depth < 64; ++depth) {
@@ -248,9 +241,10 @@ bool BatchMemoryRewriter::supports(Value value) {
     if (!descriptor || descriptor->model != BatchModel::Elementwise ||
         op->getNumRegions() || op->getNumResults() != 1)
       return false;
-    for (Value input : op->getOperands())
-      if (!supports(input))
-        return false;
+    if (!needsActiveMask)
+      needsActiveMask = needsBatchActiveMask(op, *descriptor);
+    if (!llvm::all_of(op->getOperands(), [&](Value v) { return supports(v); }))
+      return false;
   }
   checked.try_emplace(value, uniform);
   return true;
@@ -282,28 +276,22 @@ bool BatchMemoryRewriter::proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
   }
   if (semanticShape.empty())
     return false;
-  if (laneWidth) {
-    regionShape = semanticShape;
-    regionShape.back() *= *laneWidth;
+  if (laneWidth)
     semanticShape.insert(semanticShape.begin(), *laneWidth);
-  } else if (loads.empty() || stores.empty())
+  else if (loads.empty() || stores.empty())
     return false;
 
   // All loads belong to the same immutable block. Follow each SSA edge,
   // sharing visited results across diamonds and across multiple roots.
-  SmallVector<Value> pending;
-  llvm::DenseSet<Value> visited;
+  llvm::SetVector<Value> pending;
   for (Operation *op : loads) {
     auto load = cast<triton::LoadOp>(op);
     if (!supports(load.getOther()))
       return false;
-    pending.push_back(load.getResult());
+    pending.insert(load.getResult());
   }
-  while (!pending.empty()) {
-    Value value = pending.pop_back_val();
-    if (!visited.insert(value).second)
-      continue;
-    for (OpOperand &use : value.getUses()) {
+  for (size_t i = 0; i < pending.size(); ++i) {
+    for (OpOperand &use : pending[i].getUses()) {
       Operation *user = use.getOwner();
       if (stores.contains(user)) {
         // A shared SSA value can also occupy a non-data slot.
@@ -313,7 +301,7 @@ bool BatchMemoryRewriter::proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
       }
       if (user->getNumResults() != 1 || !supports(user->getResult(0)))
         return false;
-      pending.push_back(user->getResult(0));
+      pending.insert(user->getResult(0));
     }
   }
   return llvm::all_of(stores, [&](Operation *op) {
@@ -333,8 +321,8 @@ Value BatchMemoryRewriter::materializeRegion(Value value) {
     return {};
   OpBuilder::InsertionGuard guard(r);
   r.setInsertionPoint(op);
-  auto type = RankedTensorType::get(
-      regionShape, cast<RankedTensorType>(value.getType()).getElementType());
+  // The closure proves a common tile with only the last dimension widened.
+  auto type = cast<RankedTensorType>(value.getType()).clone(targetShape);
   Value result;
   if (Attribute attr = found->second.literal) {
     result = r.create<arith::ConstantOp>(
@@ -374,16 +362,11 @@ bool BatchMemoryRewriter::probeColumnRegion(triton::FuncOp function,
     return false;
   // The source contains neither the new varying scalar lanes nor their
   // inactive-input masks. Keep both on the existing axis-selection path.
-  for (const auto &entry : edit.checked) {
-    if (entry.second.scalar && scope.isVarying(entry.second.scalar))
-      return false;
-    Operation *op = entry.first.getDefiningOp();
-    if (const auto *descriptor = lookupBatchOp(op->getName().getStringRef()))
-      if (descriptor->model == BatchModel::Elementwise &&
-          needsBatchActiveMask(op, *descriptor))
-        return false;
-  }
-  return true;
+  return !edit.needsActiveMask &&
+         llvm::none_of(edit.checked, [&](const auto &entry) {
+           Value source = entry.second.scalar;
+           return source && scope.isVarying(source);
+         });
 }
 
 LogicalResult BatchMemoryRewriter::rewriteViews(
@@ -395,17 +378,17 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
   if (plans.size() != accesses.size() || results.size() != plans.size() ||
       !group)
     return function.emitError("incomplete memory view access mapping");
-  for (auto [id, op] : llvm::enumerate(accesses))
+  bool columnRegion = false;
+  for (auto [id, op] : llvm::enumerate(accesses)) {
     if (!isa_and_nonnull<triton::LoadOp, triton::StoreOp>(op) ||
         plans[id].accessID != id || results[id].accessID != id)
       return function.emitError("invalid memory view access mapping");
+    columnRegion |= plans[id].linearMemoryView &&
+                    plans[id].action == BatchLayoutPlan::PointwiseRegion;
+  }
 
   BatchMemoryRewriter edit(function, originalArgCount);
   edit.iterationLanes = scope.iterationLanes;
-  bool columnRegion = llvm::any_of(plans, [](const BatchLayoutPlan &plan) {
-    return plan.linearMemoryView &&
-           plan.action == BatchLayoutPlan::PointwiseRegion;
-  });
   if (columnRegion &&
       !edit.proveClosedRegion(plans, accesses, batch.axis(), batch.factor())) {
     for (auto &result : results)
@@ -464,8 +447,6 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
       targetShape.push_back(extent);
     }
   }
-  SmallVector<int64_t> expectedShape{factor};
-  llvm::append_range(expectedShape, plan.shape);
   SmallVector<scf::ForOp, 4> enclosing;
   for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
        loop = loop->getParentOfType<scf::ForOp>())
@@ -494,18 +475,16 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
     Value lower = wide(loop.getLowerBound());
     inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
   }
-  return emitView(op, batch, plan, result, group, fusedTarget, expectedShape);
+  return emitView(op, batch, plan, result, group, fusedTarget);
 }
 
 LogicalResult BatchMemoryRewriter::emitView(Operation *op,
                                             const BatchPlan &batch,
                                             const BatchLayoutPlan &plan,
                                             BatchLayoutResult &result,
-                                            Value group, unsigned fusedTarget,
-                                            ArrayRef<int64_t> expectedShape) {
+                                            Value group, unsigned fusedTarget) {
   const auto &fact = batch.facts().access(plan.accessID);
   int axis = batch.axis();
-  bool inColumnRegion = plan.action == BatchLayoutPlan::PointwiseRegion;
   int64_t count = targetShape[fusedTarget];
   // Compute the projected addresses and their proof together. Only the
   // runtime guard uses bytes. Keep the scalar pointer base separate from
@@ -603,7 +582,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   auto pointer = buildPointer(op, function.getArgument(fact.root), base.value,
                               offset.value);
   if (failed(pointer) ||
-      failed(replaceAccess(op, *pointer, mask, expectedShape, inColumnRegion)))
+      failed(replaceAccess(op, *pointer, mask, plan, batch.factor())))
     return failure();
   if (guarded) {
     auto &proof = result.projection.emplace();
@@ -652,15 +631,17 @@ FailureOr<Value> BatchMemoryRewriter::buildPointer(Operation *op, Value root,
   return pointer;
 }
 
-LogicalResult
-BatchMemoryRewriter::replaceAccess(Operation *op, Value pointer, Value mask,
-                                   ArrayRef<int64_t> expectedShape,
-                                   bool inColumnRegion) {
+LogicalResult BatchMemoryRewriter::replaceAccess(Operation *op, Value pointer,
+                                                 Value mask,
+                                                 const BatchLayoutPlan &plan,
+                                                 int64_t factor) {
+  bool inColumnRegion = plan.action == BatchLayoutPlan::PointwiseRegion;
   auto load = dyn_cast<triton::LoadOp>(op);
   auto store = dyn_cast<triton::StoreOp>(op);
   Value data = load ? load.getResult() : store.getValue();
   auto type = dyn_cast<RankedTensorType>(data.getType());
-  if (!type || type.getShape() != expectedShape)
+  if (!type || !type.getRank() || type.getDimSize(0) != factor ||
+      type.getShape().drop_front() != ArrayRef<int64_t>(plan.shape))
     return function.emitError(
         load ? "invalid semantic load shape for memory view"
              : "invalid semantic store shape for memory view");
@@ -669,7 +650,10 @@ BatchMemoryRewriter::replaceAccess(Operation *op, Value pointer, Value mask,
       (!input || (!inColumnRegion && !isa<RankedTensorType>(input.getType()))))
     return function.emitError("invalid semantic load fallback type");
   Value value =
-      inColumnRegion ? materializeRegion(input) : reshape(input, targetShape);
+      inColumnRegion
+          ? materializeRegion(input)
+          : r.create<triton::ReshapeOp>(loc, type.clone(targetShape), input)
+                .getResult();
   if (!value)
     return function.emitError(load ? "missing pointwise load fallback mapping"
                                    : "missing pointwise store value mapping");
@@ -683,7 +667,7 @@ BatchMemoryRewriter::replaceAccess(Operation *op, Value pointer, Value mask,
     if (inColumnRegion)
       bindings.map(data, replacement.getResult());
     else
-      r.replaceOp(op, reshape(replacement, expectedShape));
+      r.replaceOpWithNewOp<triton::ReshapeOp>(op, type, replacement);
   } else {
     auto replacement = r.create<triton::StoreOp>(
         loc, pointer, value, mask, store.getBoundaryCheck(), store.getCache(),
@@ -695,18 +679,16 @@ BatchMemoryRewriter::replaceAccess(Operation *op, Value pointer, Value mask,
 }
 
 LogicalResult BatchMemoryRewriter::eraseColumnSources() {
-  SmallVector<Operation *> dead;
-  for (Operation &op : *block)
-    if (loads.contains(&op) ||
-        (op.getNumResults() == 1 && checked.contains(op.getResult(0))))
-      dead.push_back(&op);
-  for (Operation *op : llvm::reverse(dead))
-    if (op->use_empty())
-      r.eraseOp(op);
-  for (Operation &op : *block)
-    if (loads.contains(&op))
+  for (Operation &op : llvm::make_early_inc_range(llvm::reverse(*block))) {
+    bool load = loads.contains(&op);
+    if (op.use_empty()) {
+      if (load ||
+          (op.getNumResults() == 1 && checked.contains(op.getResult(0))))
+        r.eraseOp(&op);
+    } else if (load)
       return function.emitError(
           "pointwise layout left an unbridged semantic load");
+  }
   return success();
 }
 } // namespace mlir::triton::cfg

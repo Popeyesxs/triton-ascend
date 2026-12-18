@@ -38,7 +38,7 @@ private:
   llvm::DenseMap<std::pair<Block *, int64_t>, Value> ranges;
   Value iterationLanes;
   Block *block;
-  SmallVector<int64_t> semanticShape, regionShape;
+  SmallVector<int64_t> semanticShape;
   llvm::DenseSet<Operation *> loads, stores;
   // A scalar constant has both a source for variation analysis and a literal
   // for materialization. Empty fields denote a load or an elementwise result.
@@ -46,6 +46,7 @@ private:
     Value scalar;
     Attribute literal;
   };
+  bool needsActiveMask = false;
   llvm::DenseMap<Value, UniformInput> checked;
   unsigned budget = 4096;
   IRMapping bindings;
@@ -54,28 +55,25 @@ private:
                                   BatchLayoutResult &result, Value group);
   LogicalResult emitView(Operation *op, const BatchPlan &batch,
                          const BatchLayoutPlan &plan, BatchLayoutResult &result,
-                         Value group, unsigned fusedTarget,
-                         ArrayRef<int64_t> expectedShape);
+                         Value group, unsigned fusedTarget);
   FailureOr<Value> buildPointer(Operation *op, Value root, Value base,
                                 Value offset);
   Value binary(BatchExpr::Kind kind, Value a, Value b);
   LogicalResult replaceAccess(Operation *op, Value pointer, Value mask,
-                              ArrayRef<int64_t> expectedShape,
-                              bool inColumnRegion);
+                              const BatchLayoutPlan &plan, int64_t factor);
   LogicalResult eraseColumnSources();
   Value constant(int64_t n);
   Value wide(Value value);
   std::optional<unsigned> mappedAxis(int64_t id) const;
-  Value splat(Value v);
+  Value splat(Value v, Type peer = {});
   Value expandAxis(Value value, unsigned axis);
   Value flatRange(int64_t extent);
   Value range(unsigned axis) {
     return expandAxis(flatRange(targetShape[axis]), axis);
   }
   Value axisMask(Value base, Value limit, unsigned axis);
-  Value predicate(BatchExprRef expr);
-  Value expression(BatchExprRef e);
-  Value reshape(Value v, ArrayRef<int64_t> shape);
+  Value predicate(const BatchExprRef &expr);
+  Value expression(const BatchExprRef &e);
   static UniformInput uniformInput(Value value);
   bool supports(Value value);
   bool proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
