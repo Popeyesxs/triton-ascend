@@ -14,6 +14,7 @@ class BatchAnalyzer {
     int root = -1;
     E offset;
     SmallVector<E> checks;
+    void shift(E change, BatchExpr::Kind kind = BatchExpr::Add);
     explicit operator bool() const { return root >= 0; }
   };
   triton::FuncOp function;
@@ -25,7 +26,7 @@ class BatchAnalyzer {
   void fail(Value, llvm::StringRef);
   std::optional<unsigned> sourceLoopID(Operation *loop);
   Operation *missingLoop = nullptr;
-  unsigned bits(Type);
+  unsigned bits(Value);
   unsigned width(Value, bool normalizedBool = false);
   std::optional<Axes> sourceAxes(Operation *, const Axes &);
   struct Summary {
