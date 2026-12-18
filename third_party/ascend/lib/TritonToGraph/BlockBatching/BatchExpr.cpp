@@ -1,13 +1,21 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchExpr.h"
 
-// Expression support extracted from BatchAccessAnalysis.cpp without semantic
-// changes. Depending only on <memory>, not MLIR or JSON, lets legality tests
-// avoid the full Triton/GPU dependency chain.
 namespace mlir::triton::cfg {
+uint32_t BatchExpr::collectKinds() const {
+  static_assert(MaxSI < 32);
+  uint32_t own = bit(kind);
+  bool binary = own & mask<Add, Sub, Mul, And, SLT, ULT, EQ, MinSI, MaxSI>;
+  bool unary = own & mask<ExtSI, ExtUI, Trunc>;
+  if (bool(lhs) != (unary || binary) || bool(rhs) != binary)
+    own |= bit(Unknown);
+  return own | (lhs ? lhs->kinds : 0) | (rhs ? rhs->kinds : 0);
+}
+
 bool BatchExpr::contains(const BatchExprRef &e, Kind kind, int64_t id) {
-  return e && ((e->kind == kind && (id < 0 || e->value == id)) ||
-               contains(e->lhs, kind, id) || contains(e->rhs, kind, id));
+  if (!e || kind > MaxSI || !(e->kinds & bit(kind)))
+    return false;
+  return id < 0 || !e->allOf(bit(kind), [id](int64_t n) { return n != id; });
 }
 BatchExprRef BatchExpr::leaf(Kind kind, int64_t value, unsigned bits,
                              int64_t extent) {

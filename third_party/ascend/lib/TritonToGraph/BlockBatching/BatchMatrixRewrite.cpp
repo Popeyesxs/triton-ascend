@@ -144,42 +144,10 @@ using A = llvm::json::Array;
 // This is an eligibility proof, distinct from the conservative byte-domain
 // proof (which may ignore unknown masks). Never admit a data-loaded predicate
 // merely because ignoring it gives an in-bounds rectangular memory footprint.
-bool structuredMaskExpr(const BatchExprRef &expr,
-                        bool allowUniformInduction = false) {
-  if (!expr)
-    return true;
+bool structuredMaskExpr(const BatchExprRef &expr, bool allowUniformInduction) {
   using K = BatchExpr;
-  switch (expr->kind) {
-  case K::Constant:
-  case K::Argument:
-  case K::Program:
-  case K::ProgramQuotient:
-  case K::ProgramRemainder:
-  case K::Grid:
-  case K::Coordinate:
-  case K::True:
-  case K::False:
-    return true;
-  case K::Add:
-  case K::Sub:
-  case K::Mul:
-  case K::ExtSI:
-  case K::ExtUI:
-  case K::Trunc:
-  case K::And:
-  case K::SLT:
-  case K::ULT:
-  case K::EQ:
-  case K::MinSI:
-  case K::MaxSI:
-    return structuredMaskExpr(expr->lhs, allowUniformInduction) &&
-           structuredMaskExpr(expr->rhs, allowUniformInduction);
-  case K::Induction:
-    return allowUniformInduction;
-  case K::Unknown:
-    return false;
-  }
-  return false;
+  return expr && !K::contains(expr, K::Unknown) &&
+         (allowUniformInduction || !K::contains(expr, K::Induction));
 }
 
 // The byte-domain summary deliberately ignores predicates it cannot use to
@@ -221,17 +189,6 @@ bool structuredControlMask(Value value, triton::FuncOp function,
 // First masked batch-MMA contract: a conjunction of rectangular upper bounds,
 // identical for all lanes of the merged program axis. Ragged per-batch bounds
 // need a different memory lowering and are deliberately not inferred here.
-bool batchUniformExpr(const BatchExprRef &expr, int axis) {
-  if (!expr)
-    return true;
-  using K = BatchExpr;
-  if ((expr->kind == K::Program || expr->kind == K::ProgramQuotient ||
-       expr->kind == K::ProgramRemainder) &&
-      expr->value == axis)
-    return false;
-  return batchUniformExpr(expr->lhs, axis) && batchUniformExpr(expr->rhs, axis);
-}
-
 bool rectangularBatchMask(const BatchExprRef &expr, unsigned rank) {
   using K = BatchExpr;
   if (!expr || expr->kind == K::True || expr->kind == K::False)
@@ -571,7 +528,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
     if (!mask || constantTrueMask(mask))
       continue;
     diagnosticOp = op;
-    if (!fact.mask || !structuredMaskExpr(fact.mask, cvControlFlow)) {
+    if (!structuredMaskExpr(fact.mask, cvControlFlow)) {
       unsigned budget = 1024;
       if (!cvControlFlow ||
           !structuredControlMask(mask, function, workspace, budget))
@@ -716,7 +673,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
       matrix.periods[op] = period.getInt();
     }
     for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
-      if (!batchUniformExpr(fact.mask, axis) ||
+      if ((fact.mask && fact.mask->usesProgramAxis(axis)) ||
           !rectangularBatchMask(fact.mask, fact.shape.size())) {
         diagnosticOp = workspace.sourceAccesses()[id];
         return reject("CV_BATCH_MASK_RECTANGLE_NOT_PROVEN");

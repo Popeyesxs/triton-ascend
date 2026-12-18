@@ -13,42 +13,25 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
-#include <functional>
 namespace mlir::triton::cfg {
 namespace {
 using K = BatchExpr;
 // Upper bounds must remain scalar. Rebuild only exact signed arithmetic
 // already covered by the original guard, never an unmodeled predicate.
-bool supportedUpper(BatchExprRef e) {
-  if (!e)
-    return false;
-  if (e->kind == K::Constant || e->kind == K::Argument || e->kind == K::Grid)
-    return true;
-  if (e->kind == K::ExtSI)
-    return supportedUpper(e->lhs);
-  if (e->kind == K::Add || e->kind == K::Sub || e->kind == K::Mul ||
-      e->kind == K::MinSI || e->kind == K::MaxSI)
-    return supportedUpper(e->lhs) && supportedUpper(e->rhs);
-  return false;
+bool supportedUpper(const BatchExprRef &e) {
+  constexpr auto allowed = K::mask<K::Constant, K::Argument, K::Grid, K::ExtSI,
+                                   K::Add, K::Sub, K::Mul, K::MinSI, K::MaxSI>;
+  return e && !(e->kinds & ~allowed);
 }
-bool supportedPredicate(BatchExprRef e, int axis, ArrayRef<int64_t> fused) {
-  if (!e)
-    return false;
-  if (e->kind == K::Unknown || e->kind == K::Induction || e->kind == K::ExtUI ||
-      e->kind == K::Trunc || e->kind == K::ULT)
-    return false;
-  // Batched get_program_id returns a group ID; each original lane ID is
-  // group*F + lane. Quotient/remainder leaves derived from that axis would
-  // give one predicate for the whole group, which is wrong for lane >= 1.
-  // Residual masks must reject them just as BatchAffineForm does for addresses.
-  if ((e->kind == K::Program || e->kind == K::ProgramQuotient ||
-       e->kind == K::ProgramRemainder) &&
-      e->value == axis)
-    return false;
-  if (e->kind == K::Coordinate && llvm::is_contained(fused, e->value))
-    return false;
-  return (!e->lhs || supportedPredicate(e->lhs, axis, fused)) &&
-         (!e->rhs || supportedPredicate(e->rhs, axis, fused));
+bool supportedPredicate(const BatchExprRef &e, int axis,
+                        ArrayRef<int64_t> fused) {
+  constexpr auto rejected =
+      K::mask<K::Unknown, K::Induction, K::ExtUI, K::Trunc, K::ULT>;
+  // A quotient or remainder of the batched group ID cannot represent each
+  // original lane ID. Reject such leaves as for direct program references.
+  return e && !(e->kinds & rejected) && !e->usesProgramAxis(axis) &&
+         e->allOf(K::bit(K::Coordinate),
+                  [&](int64_t id) { return !llvm::is_contained(fused, id); });
 }
 bool canMaterialize(const BatchLayoutPlan &plan, int axis) {
   return plan.linearMemoryView && supportedUpper(plan.upper) &&
@@ -193,18 +176,13 @@ std::optional<unsigned> BatchMemoryRewriter::mappedAxis(int64_t id) const {
 
 Value BatchMemoryRewriter::predicate(BatchExprRef expr) {
   llvm::DenseSet<int64_t> axes;
-  std::function<bool(BatchExprRef)> collect = [&](BatchExprRef node) {
-    if (!node)
-      return true;
-    if (node->kind == K::Coordinate) {
-      auto axis = mappedAxis(node->value);
-      if (!axis)
-        return false;
+  auto collect = [&](int64_t id) {
+    auto axis = mappedAxis(id);
+    if (axis)
       axes.insert(*axis);
-    }
-    return collect(node->lhs) && collect(node->rhs);
+    return axis.has_value();
   };
-  if (!collect(expr))
+  if (!expr || !expr->allOf(K::bit(K::Coordinate), collect))
     return {};
   if (axes.size() != 1)
     return splat(expression(expr));

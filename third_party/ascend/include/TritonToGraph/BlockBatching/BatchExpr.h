@@ -16,7 +16,7 @@ namespace mlir::triton::cfg {
 struct BatchExpr;
 using BatchExprRef = std::shared_ptr<const BatchExpr>;
 struct BatchExpr {
-  enum Kind {
+  enum Kind : unsigned {
     Constant,
     Argument,
     Program,
@@ -46,6 +46,26 @@ struct BatchExpr {
   int64_t value = 0, extent = 0;
   BatchExprRef lhs, rhs;
   bool rangeOrigin = false;
+
+  // Immutable DAG: summarize each node once, independently of access policy.
+  static constexpr uint32_t bit(Kind kind) {
+    return uint32_t{1} << (kind <= MaxSI ? kind : Unknown);
+  }
+  template <Kind... Ks> static constexpr uint32_t mask = (bit(Ks) | ...);
+  uint32_t collectKinds() const;
+  const uint32_t kinds = collectKinds();
+  template <typename Fn> bool allOf(uint32_t selected, const Fn &test) const {
+    if (!(kinds & selected))
+      return true;
+    return (!(bit(kind) & selected) || test(value)) &&
+           (!lhs || lhs->allOf(selected, test)) &&
+           (!rhs || rhs == lhs || rhs->allOf(selected, test));
+  }
+  bool usesProgramAxis(int axis) const {
+    return !allOf(mask<Program, ProgramQuotient, ProgramRemainder>,
+                  [axis](int64_t id) { return id != axis; });
+  }
+
   // An empty expression or an unproved bound has no constant or interval.
   static bool isLiteral(const BatchExprRef &e, int64_t n) {
     return e && e->kind == Constant && e->value == n;
