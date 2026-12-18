@@ -41,6 +41,14 @@ public:
   Value iterationLanes;
   ArrayRef<Operation *> sourceAccesses() const { return sources; }
   const auto &sourceIDsByOp() const { return sourceIDs; }
+  const BatchFacts::Access *sourceFact(Operation *op) const {
+    auto it = sourceIDs.find(op);
+    if (!facts || it == sourceIDs.end() ||
+        sources.size() != facts->accesses().size() ||
+        it->second >= sources.size() || sources[it->second] != op)
+      return nullptr;
+    return &facts->access(it->second);
+  }
   void recordAccess(Operation *op) {
     sourceIDs[op] = sources.size();
     sources.push_back(op);

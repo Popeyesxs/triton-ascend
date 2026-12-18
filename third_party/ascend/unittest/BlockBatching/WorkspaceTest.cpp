@@ -24,12 +24,20 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   EXPECT_FALSE(workspace.loopID(op));
   EXPECT_FALSE(workspace.aggregation(source));
   EXPECT_FALSE(workspace.cloneOperands(op->getOperands()));
+  EXPECT_FALSE(workspace.sourceFact(op));
   workspace.recordLoop(op, 0);
   workspace.recordAccess(op);
   EXPECT_EQ(workspace.loopID(op), 0u);
   EXPECT_TRUE(workspace.validSourceMapping(1));
+  EXPECT_FALSE(workspace.sourceFact(op));
+  auto facts = BatchFacts::createChecked({{}}, {{}}, {});
+  ASSERT_TRUE(facts);
+  workspace.facts = std::make_shared<const BatchFacts>(std::move(*facts));
+  EXPECT_EQ(workspace.sourceFact(op), &workspace.facts->access(0));
+  EXPECT_FALSE(workspace.sourceFact(module->getOperation()));
   workspace.recordAccess(op);
   EXPECT_FALSE(workspace.validSourceMapping(2));
+  EXPECT_FALSE(workspace.sourceFact(op));
 
   workspace.recordVariation(source, true);
   workspace.bindGenerated(source, replacement, false);

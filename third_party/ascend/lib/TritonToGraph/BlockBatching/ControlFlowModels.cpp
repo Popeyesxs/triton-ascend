@@ -104,13 +104,11 @@ LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
         }
       bool varying = llvm::any_of(
           op.getOperands(), [&](Value v) { return workspace.isVarying(v); });
-      if (auto load = dyn_cast<triton::LoadOp>(op); load && !varying) {
-        const auto &ids = workspace.sourceIDsByOp();
-        auto it = ids.find(&op);
-        if (it == ids.end())
+      if (isa<triton::LoadOp>(op) && !varying) {
+        const auto *access = workspace.sourceFact(&op);
+        if (!access || access->write)
           return reject(&op, "INVALID_BATCH_SOURCE_MAPPING");
-        varying = load.getIsVolatile() ||
-                  workspace.facts->access(it->second).deviceAddress;
+        varying = access->isVolatile || access->deviceAddress;
       }
       if (auto pid = dyn_cast<triton::GetProgramIdOp>(op))
         varying = static_cast<int>(pid.getAxis()) == axis;
