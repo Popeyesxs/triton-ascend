@@ -47,6 +47,9 @@ struct BatchExpr {
   BatchExprRef lhs, rhs;
   bool rangeOrigin = false;
   // An empty expression or an unproved bound has no constant or interval.
+  static bool isLiteral(const BatchExprRef &e, int64_t n) {
+    return e && e->kind == Constant && e->value == n;
+  }
   static std::optional<int64_t> constant(const BatchExprRef &);
   static std::optional<std::pair<int64_t, int64_t>>
   rangeOf(const BatchExprRef &);

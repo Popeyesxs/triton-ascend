@@ -75,10 +75,10 @@ def row_reduction(X, Y, N: tl.constexpr, B: tl.constexpr, SCAN: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=['N', 'ROWS'])
-def masked_rows(X, Y, N, ROWS, B: tl.constexpr, PITCH: tl.constexpr, MASK_STEP: tl.constexpr):
+def masked_rows(X, Y, N, ROWS, B: tl.constexpr, PITCH: tl.constexpr, MASK_STEP: tl.constexpr, START: tl.constexpr):
     col = tl.program_id(0) * B + tl.arange(0, B)
-    for row in range(ROWS):
-        index = row * PITCH + col
+    for row in range(START, ROWS):
+        index = (row - START) * PITCH + col
         keep = row * MASK_STEP + col < N
         v = tl.load(X + index, keep, 0.)
         tl.store(Y + index, v + 1., keep)
@@ -642,16 +642,16 @@ class TestVV:
         assert (y[129] == -12345).all()
         assert_applied(kernel, 2)
 
-    @pytest.mark.parametrize('mask_step', [0, 128, 256])
-    def test_mask_coordinate_is_independent_of_row_pitch(self, mask_step):
+    @pytest.mark.parametrize('mask_step,start', [(0, 0), (128, 0), (256, 0), (-128, 0), (128, 1)])
+    def test_mask_coordinate_is_independent_of_row_pitch(self, mask_step, start):
         src = torch.arange(512, dtype=torch.float32).reshape(2, 256)
         out = torch.full_like(src, -11., device='npu')
-        kernel = masked_rows[(8, )](src.npu(), out, 201 + mask_step, 2, 32, 256, mask_step, block_batching_factor=2,
-                                    block_batching_axis=0)
+        limit = 201 + (start + 1) * mask_step
+        kernel = masked_rows[(8, )](src.npu(), out, limit, start + 2, 32, 256, mask_step, start,
+                                    block_batching_factor=2, block_batching_axis=0)
         torch.npu.synchronize()
-        expected = torch.full_like(src, -11.)
-        expected[0, :201 + mask_step] = src[0, :201 + mask_step] + 1.
-        expected[1, :201] = src[1, :201] + 1.
+        rows = torch.arange(start, start + 2)[:, None]
+        expected = torch.where(rows * mask_step + torch.arange(256) < limit, src + 1., -11.)
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
         assert_applied(kernel, 2)
         plans = kernel.block_batching['layout']['accesses']

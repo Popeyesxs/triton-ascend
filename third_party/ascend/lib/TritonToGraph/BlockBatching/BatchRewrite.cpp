@@ -200,6 +200,14 @@ BatchRewrite::Result BatchRewrite::run(bool fuseControlFlow) {
       result->computationJSON.empty())
     result->computationJSON =
         llvm::formatv("{0}", llvm::json::Value(std::move(computation))).str();
+  if (succeeded(result) && result->status == "REJECTED") {
+    if (result->guardJSON.empty() && workspace.facts)
+      result->guardJSON =
+          llvm::formatv("{0}", batchEffectsJSON(*workspace.facts)).str();
+    if (plan && (plan->strategy() == BatchStrategy::VectorLanes ||
+                 plan->strategy() == BatchStrategy::MatrixBatch))
+      result->layoutJSON = serializeBatchLayouts(plan->layouts());
+  }
   return result;
 }
 
@@ -394,8 +402,6 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
     return std::move(report);
   }
   workspace.facts = std::move(collected).takeValue();
-  report.guardJSON =
-      llvm::formatv("{0}", batchEffectsJSON(*workspace.facts)).str();
   llvm::DenseSet<Operation *> replicatedLoads;
   bool probe = request.axis < 0 && !request.cv && !request.semanticOnly;
   for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
@@ -549,8 +555,6 @@ bool BatchRewrite::acceptPlan(BatchStrategy strategy,
     return false;
   }
   plan = std::move(accepted).takeValue();
-  if (lanes)
-    report.layoutJSON = serializeBatchLayouts(plan->layouts());
   return true;
 }
 
@@ -644,9 +648,6 @@ BatchRewrite::Result BatchRewrite::rewriteSequential(scf::ForOp scheduledLoop) {
                     builder.getStringAttr("block_batching"));
   // No program-grid transform or hidden extent arguments: program IDs,
   // original loop strides and terminal recurrence slots keep their ABI.
-  if (failed(verify(module)))
-    return failure();
-
   return publish(BatchRewriteFinalizer::sequentialIterations(module, plan,
                                                              originalArgCount));
 }
@@ -693,11 +694,8 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
   auto layoutResults = initialBatchLayoutResults(plan->layouts());
   if (!request.semanticOnly &&
       failed(BatchMemoryRewriter::rewriteViews(
-          module, workspace, plan->layouts(), layoutResults,
-          workspace.semanticAccesses, group, originalArgCount, plan->axis(),
-          plan->factor())))
+          function, workspace, *plan, layoutResults, group, originalArgCount)))
     return failure();
-  // Inner layout transactions may replace the entire generated body.
   workspace.invalidateGenerated();
   report.layoutJSON =
       serializeBatchLayoutResults(plan->layouts(), layoutResults);

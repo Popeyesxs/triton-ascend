@@ -360,6 +360,9 @@ def test_row_vector_capture_blocks_pointwise_region(tmp_path, requested, selecte
     assert all(not plan['rewritten'] and plan['action'] == 'Keep' for plan in layouts), layouts
     if requested == 2:
         assert all(plan['reason'] == 'EXPENSIVE_LAYOUT_BRIDGE' for plan in layouts), layouts
+        semantic = parse(tmp_path, row_vector_ir(2, calculation))
+        ascend.passes.ttir.rewrite_block_batching(semantic, 3, requested, 'semantic_only')
+        assert str(module) == str(semantic)
     assert not json.loads(report['guard_json']).get('layout_checks')
 
 

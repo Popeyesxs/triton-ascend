@@ -2,6 +2,7 @@
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_MEMORY_REWRITER_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_MEMORY_REWRITER_H
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
+#include "TritonToGraph/BlockBatching/BatchPlan.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "llvm/ADT/DenseMap.h"
@@ -16,13 +17,12 @@ public:
                                 ArrayRef<BatchLayoutPlan> plans,
                                 unsigned indexBits);
 
-  static LogicalResult rewriteViews(ModuleOp module,
+  // Called only inside the outer rewrite sandbox. A hard failure discards it.
+  static LogicalResult rewriteViews(triton::FuncOp function,
                                     const BatchRewriteWorkspace &scope,
-                                    ArrayRef<BatchLayoutPlan> plans,
-                                    SmallVectorImpl<BatchLayoutResult> &results,
-                                    ArrayRef<Operation *> semanticAccesses,
-                                    Value group, unsigned originalArgCount,
-                                    int axis, int64_t factor);
+                                    const BatchPlan &plan,
+                                    MutableArrayRef<BatchLayoutResult> results,
+                                    Value group, unsigned originalArgCount);
 
 private:
   explicit BatchMemoryRewriter(triton::FuncOp function,
@@ -47,24 +47,19 @@ private:
   llvm::DenseMap<Value, UniformInput> checked;
   unsigned budget = 4096;
   IRMapping bindings;
-  LogicalResult rewriteMemoryView(Operation *op, const BatchFacts &facts,
+  LogicalResult rewriteMemoryView(Operation *op, const BatchPlan &batch,
                                   const BatchLayoutPlan &plan,
-                                  BatchLayoutResult &result, Value mappedGroup,
-                                  bool inColumnRegion, int axis,
-                                  int64_t factor);
+                                  BatchLayoutResult &result, Value group);
   LogicalResult buildMask(const BatchLayoutPlan &plan, Value base,
-                          unsigned fused, int axis, BatchLayoutResult &result,
-                          Value &mask);
+                          unsigned fused, int axis, Value &mask);
   FailureOr<Value> buildPointer(Operation *op, const BatchLayoutPlan &plan,
                                 Value root, Value base, Value offset);
   LogicalResult replaceAccess(Operation *op, Value pointer, Value mask,
                               ArrayRef<int64_t> expectedShape,
                               bool inColumnRegion);
-  LogicalResult finish(ModuleOp sandbox, bool columnRegion);
+  LogicalResult eraseColumnSources();
   Value constant(int64_t n);
   Value wide(Value value);
-  Value upper(BatchExprRef e);
-  Value binary(BatchExpr::Kind kind, Value a, Value b);
   std::optional<unsigned> mappedAxis(int64_t id) const;
   Value splat(Value v);
   Value expandAxis(Value value, unsigned axis);

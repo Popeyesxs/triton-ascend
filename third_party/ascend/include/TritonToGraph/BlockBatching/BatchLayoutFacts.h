@@ -3,6 +3,7 @@
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
 #include "TritonToGraph/BlockBatching/BatchExpr.h"
 #include "llvm/ADT/SmallVector.h"
+#include <optional>
 #include <string>
 #include <utility>
 namespace mlir::triton::cfg {
@@ -34,6 +35,7 @@ struct BatchLayoutPlan {
   std::string location;
   BatchExprRef coordinate, upper;
   bool controlFlowIndependent = false;
+  bool needsLayoutGuard() const { return symbolic || !maskInductions.empty(); }
 };
 // The accepted plan owns its proof. An attempt records only its outcome.
 struct BatchLayoutResult {
@@ -41,7 +43,12 @@ struct BatchLayoutResult {
   BatchLayoutPlan::Action action;
   std::string reason;
   bool rewritten = false;
-  std::string runtimeGuardJSON;
+  // The materialized projection is the only input unavailable in the plan.
+  struct Projection {
+    SmallVector<int64_t> shape, coordinateMap;
+    unsigned fused;
+  };
+  std::optional<Projection> projection;
 };
 } // namespace mlir::triton::cfg
 #endif
