@@ -590,7 +590,7 @@ class TestRankedRecovery(unittest.TestCase):
         knobs.compilation.always_compile = False
 
     def run_selection(self, *, selected=4, decline=False, failure=None, arch="Ascend950", saved=None, binary_hit=True,
-                      baseline_error=None, compiled_axis=0):
+                      baseline_error=None):
         from triton.backends.ascend import block_auto as dispatch, block_batching_worker as worker
         backend = Mock(target=GPUTarget("npu", arch, 32))
         backend.parse_options.side_effect = lambda options: SimpleNamespace(block_batching_backend_revision="test", **
@@ -630,7 +630,7 @@ class TestRankedRecovery(unittest.TestCase):
             if cached_only and not binary_hit:
                 return None
             if not decline:
-                return SimpleNamespace(candidate=object(), block_batching=dict(selected_axis=compiled_axis))
+                return SimpleNamespace(candidate=object(), block_batching=dict(selected_axis=0))
             return SimpleNamespace(
                 candidate=None,
                 block_batching=decline if isinstance(decline, dict) else dict(reason="VV_TARGET_RESOURCE_REJECTED"))
@@ -666,15 +666,16 @@ class TestRankedRecovery(unittest.TestCase):
         self.assertEqual(result["selected_factor"], 2)
         saved.store.assert_not_called()
 
-    def test_automatic_axis_must_match_the_cached_binary(self):
+    def test_automatic_axis_mismatch_preserves_selection_record(self):
         record = selection_report()
         record['selection']['candidates']['a0_f2']['requested_axis'] = -1
         record['plan']['candidates'][0]['axis'] = -1
         saved = Mock(load=lambda: record)
-        selection, events = self.run_selection(saved=saved, compiled_axis=2)
+        decline = dict(reason='CANDIDATE_LAYOUT_MISMATCH', stage='bind', failure_kind='InvalidArtifact')
+        selection, events = self.run_selection(saved=saved, decline=decline)
         self.assertEqual(events, ['f1', 'binary-hit'])
         self.assertEqual(selection['selected_factor'], 1)
-        self.assertEqual(selection['compile_rejections'][0]['reason'], 'CANDIDATE_LAYOUT_MISMATCH')
+        self.assertEqual(selection['compile_rejections'], [dict(key='a0_f2', **decline)])
         self.assertEqual(record['selection']['factor'], 2)
 
     def test_evicted_binary_uses_saved_ttir_without_reselection(self):

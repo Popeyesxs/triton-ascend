@@ -322,16 +322,10 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
                 saved.restore_ttir(prepared, output)
         if result is None:
             result = compiler.compile(baseline, values, request, positions, allow_layout_retry=False)
-        refusal = result.block_batching if result.candidate is None else None
-        if refusal is None and result.block_batching.get("selected_axis") != axis:
-            # An automatic variant key contains the request (-1), not the chosen axis.
-            refusal = dict(reason="CANDIDATE_LAYOUT_MISMATCH", stage="bind", failure_kind="InvalidArtifact")
-        if refusal is not None:
-            rejection = dict(key=key, reason=refusal["reason"])
-            for name in ("stage", "failure_kind", "backend_diagnostic"):
-                if name in refusal:
-                    rejection[name] = refusal[name]
-            declines.append(rejection)
+        if result.candidate is None:
+            refusal = result.block_batching
+            fields = ("stage", "failure_kind", "backend_diagnostic")
+            declines.append(dict(key=key, reason=refusal["reason"], **{k: refusal[k] for k in fields if k in refusal}))
             selection["reason"] = "BASELINE_AFTER_CANDIDATE_REJECTION"
             factor = 1
     if factor == 1:

@@ -421,12 +421,23 @@ def test_binding_before_index_publish_and_listener_afterwards(bundle_environment
         ('bundle', self._contract is not None)))
     record = {'stage': Path('/private'), 'manifest': {}}
 
-    def variant(opts, pending):
+    def variant(opts, pending, *, cached_only=False):
         if record is None:
             pending.callback(lambda: events.append('read released'))
         return None, (index, record, {}, 'variant', None)
 
     monkeypatch.setattr(compiler, '_variant', variant)
+    # Both cache paths use the same requested axis (-1), but only the selected axis is valid.
+    compiler.prepared = dict(report=dict(selected_axis=2))
+    staged = record
+    for record in (None, staged):
+        mismatch = compiler.compile(env.base, {}, batching.BatchRequest(3, -1), [], cached_only=record is None)
+        assert mismatch.candidate is None
+        assert mismatch.block_batching == dict(reason='CANDIDATE_LAYOUT_MISMATCH', stage='bind',
+                                                failure_kind='InvalidArtifact')
+        assert events == (['read released'] if record is None else [])
+        events.clear()
+    compiler.prepared = dict(report=dict(selected_axis=0))
     bundle = compiler.compile(env.base, dict(block_batching_factor=3), batching.BatchRequest(3, 0), [0, 1, 2, 3])
     assert bundle.candidate is candidate and candidate.initializations == 0
     assert events == ['index', ('bundle', True), ('listener', False)]

@@ -789,6 +789,10 @@ class CandidateCompiler:
                             normalized.block_compile_context)):
                     raise ValueError('artifact metadata disagrees with candidate identity')
                 report = validated_candidate_report(candidate, request, IMPLEMENTATION_VERSION)
+                # An automatic key only binds the requested axis (-1). Reject before publishing the winner.
+                if self.prepared is not None and report['selected_axis'] != self.prepared['report']['selected_axis']:
+                    refusal = dict(reason='CANDIDATE_LAYOUT_MISMATCH', stage='bind', failure_kind='InvalidArtifact')
+                    return BatchKernel(baseline, None, request, refusal, positions, publish_manifest=False)
                 if retry:
                     report['layout'] = dict(report['layout'], requested_policy='auto', selected_policy='semantic_only',
                                             compile_fallback=retry)
