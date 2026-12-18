@@ -1,4 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+#include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
 #include "TritonToGraph/BlockBatching/BatchLoopForm.h"
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
@@ -11,6 +12,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/Support/Error.h"
+#include <algorithm>
 #include <optional>
 
 namespace mlir::triton::cfg {
@@ -163,7 +165,38 @@ std::optional<Axes> BatchAnalyzer::sourceAxes(Operation *op, const Axes &axes) {
   }
   return mapped;
 }
-E BatchAnalyzer::integer(Value value, const Axes &axes) {
+// Value fixes the type and data layout in this source. Projections and the
+// evaluation mode can differ, even for two uses in the same access.
+E BatchAnalyzer::evaluate(Value value, const Axes &axes,
+                          std::optional<unsigned> maskDepth) {
+  if (!value || !reason.empty())
+    return {};
+  auto read = [&] {
+    return maskDepth ? readMask(value, axes, *maskDepth)
+                     : readInteger(value, axes);
+  };
+  if (value.hasOneUse())
+    return read();
+  for (const Summary &s : summaries[value]) {
+    if (s.maskDepth == maskDepth && s.scalarBounds == scalarBounds &&
+        s.deviceAddress == allowDeviceAddress && budget >= s.cost &&
+        std::equal(axes.begin(), axes.end(), s.axes.begin(), s.axes.end(),
+                   batchExprEquivalent)) {
+      budget -= s.cost;
+      return s.result;
+    }
+  }
+  // Replay a short budget to preserve the first failing operand. Recursive
+  // evaluation may grow the table, so reacquire the bucket afterwards.
+  unsigned before = budget;
+  E result = read();
+  if (result && reason.empty() && !missingLoop)
+    summaries[value].push_back({axes, maskDepth, scalarBounds,
+                                allowDeviceAddress, before - budget, result});
+  return result;
+}
+
+E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
   if (!spend(value))
     return nullptr;
   unsigned bitWidth = bits(value.getType());
@@ -414,10 +447,8 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value value,
   base.checks.push_back(base.offset);
   return base;
 }
-E BatchAnalyzer::mask(Value value, const Axes &axes, unsigned depth) {
-  // The guard encodes a tree. Charge each use of a shared subtree against
-  // the access budget, and bound recursion even for a skinny conjunction.
-  if (!value || !spend(value))
+E BatchAnalyzer::readMask(Value value, const Axes &axes, unsigned depth) {
+  if (!spend(value))
     return nullptr;
   if (depth >= 256) {
     fail(value, "ANALYSIS_BUDGET_EXCEEDED");

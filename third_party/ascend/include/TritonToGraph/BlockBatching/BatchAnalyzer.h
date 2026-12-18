@@ -28,12 +28,27 @@ class BatchAnalyzer {
   unsigned bits(Type);
   unsigned width(Value, bool normalizedBool = false);
   std::optional<Axes> sourceAxes(Operation *, const Axes &);
-  E integer(Value, const Axes &);
+  struct Summary {
+    Axes axes;
+    std::optional<unsigned> maskDepth;
+    bool scalarBounds, deviceAddress;
+    unsigned cost;
+    E result;
+  };
+  llvm::DenseMap<Value, SmallVector<Summary, 0>> summaries;
+  E evaluate(Value, const Axes &, std::optional<unsigned> maskDepth);
+  E readInteger(Value, const Axes &);
+  E readMask(Value, const Axes &, unsigned depth);
+  E integer(Value v, const Axes &axes) {
+    return evaluate(v, axes, std::nullopt);
+  }
   std::optional<std::pair<Value, Value>> pointerRecurrence(BlockArgument);
   int rootOnly(Value, unsigned &);
   Pointer pointer(Value, const Axes &, bool normalizedBool = false);
   Pointer addressInteger(Value, const Axes &);
-  E mask(Value, const Axes &, unsigned depth = 0);
+  E mask(Value v, const Axes &axes, unsigned depth = 0) {
+    return evaluate(v, axes, depth);
+  }
 
 public:
   std::string reason;

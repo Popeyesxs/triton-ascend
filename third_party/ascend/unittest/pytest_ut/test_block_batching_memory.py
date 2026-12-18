@@ -12,7 +12,7 @@ pytestmark = pytest.mark.backend('native')
 
 
 @pytest.mark.parametrize('kind,depth,accepted', [
-    ('shared', 0, True), ('shared', 8, True), ('shared', 10, False), ('shared', 12, False),
+    ('shared', 0, True), ('shared', 8, True), ('shared', 9, False), ('shared', 10, False), ('shared', 12, False),
     ('diamond', 16, False), ('chain', 255, True), ('chain', 256, False), ('compare', 10, False),
 ])
 def test_mask_budget_counts_expanded_uses(tmp_path, kind, depth, accepted):
@@ -37,12 +37,15 @@ def test_mask_budget_counts_expanded_uses(tmp_path, kind, depth, accepted):
     assert module.verify()
     if accepted:
         assert report['compile_status'] == 'REWRITTEN', report
+        if kind == 'shared':
+            # Two access guards still encode both edges of every conjunction.
+            assert report['guard_json'].count('"and"') == 2 * (2**depth - 1)
         guard = RuntimeGuard(json.loads(report['guard_json']), 2)
         assert guard([1 << 34, 1 << 46, 8], (2, 1, 1))[0]
     else:
         assert report['compile_status'] == 'REJECTED', report
         assert report['reason'] == 'ANALYSIS_BUDGET_EXCEEDED'
-        if kind == 'chain':
+        if kind in ('chain', 'shared'):
             assert report['operation'] == 'arith.constant'
         assert not report['guard_json'] and str(module) == before
 
