@@ -420,6 +420,7 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
       return function.emitError("invalid memory view access mapping");
 
   BatchMemoryRewriter edit(function, originalArgCount);
+  edit.iterationLanes = scope.iterationLanes;
   bool columnRegion = llvm::any_of(plans, [](const BatchLayoutPlan &plan) {
     return plan.linearMemoryView &&
            plan.action == BatchLayoutPlan::PointwiseRegion;
@@ -519,6 +520,13 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
   Value offset = range(fusedTarget), mask;
   if (failed(buildMask(plan, base, fusedTarget, axis, mask)))
     return failure();
+  if (iterationLanes &&
+      llvm::is_contained(fact.loopIDs, batch.logicalAxis()->loopID)) {
+    Value extent = r.create<arith::MulIOp>(loc, wide(iterationLanes),
+                                           constant(plan.tileExtent));
+    mask = r.create<arith::AndIOp>(loc, mask,
+                                   axisMask(constant(0), extent, fusedTarget));
+  }
   auto pointer =
       buildPointer(op, plan, function.getArgument(fact.root), base, offset);
   if (failed(pointer) ||

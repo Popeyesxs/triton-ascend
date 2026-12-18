@@ -35,6 +35,7 @@ private:
   unsigned originalArgs;
   SmallVector<int64_t> targetShape, coordinateMap;
   llvm::DenseMap<int64_t, Value> inductionVars;
+  Value iterationLanes;
   Block *block;
   SmallVector<int64_t> semanticShape, regionShape;
   llvm::DenseSet<Operation *> loads, stores;

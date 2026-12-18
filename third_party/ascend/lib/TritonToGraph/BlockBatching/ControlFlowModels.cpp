@@ -85,7 +85,12 @@ LogicalResult BatchAnalyzer::analyzeVariation(
         auto varies = [&](Value v) { return workspace.isVarying(v); };
         auto controls =
             loop.getOperands().take_front(loop.getNumControlOperands());
-        record(loop.getInductionVar(), llvm::any_of(controls, varies));
+        bool varyingTrips = llvm::any_of(controls, varies);
+        record(loop.getInductionVar(), varyingTrips);
+        // Even a uniform update can execute a different number of times.
+        if (varyingTrips)
+          for (Value arg : loop.getRegionIterArgs())
+            record(arg, true);
         if (failed(graph::propagateSCFLoopFlag(
                 loop, varies, record,
                 [&](Block &nested) { return self(self, nested, depth + 1); })))

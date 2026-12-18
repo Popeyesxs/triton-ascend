@@ -29,6 +29,9 @@ private:
 public:
   std::shared_ptr<const BatchFacts> facts;
   SmallVector<Operation *> semanticAccesses;
+  // Scalar prefix of lanes entering the current cyclic iteration, before
+  // the grid mask. Shared by semantic lanes and projected memory views.
+  Value iterationLanes;
   ArrayRef<Operation *> sourceAccesses() const { return sources; }
   const auto &sourceIDsByOp() const { return sourceIDs; }
   void recordAccess(Operation *op) {
@@ -118,6 +121,7 @@ public:
   }
   void invalidateGenerated() {
     semanticAccesses.clear();
+    iterationLanes = {};
     for (auto &entry : values)
       entry.second.generated = {};
   }

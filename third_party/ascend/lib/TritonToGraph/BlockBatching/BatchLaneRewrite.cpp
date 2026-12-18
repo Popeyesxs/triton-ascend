@@ -13,6 +13,7 @@
 #include "mlir/IR/TypeUtilities.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/SaveAndRestore.h"
 
 namespace mlir::triton::cfg {
 namespace {
@@ -218,6 +219,12 @@ private:
         Value value = lift(old, type);
         if (value.getType() != type)
           return reject("REGION_YIELD_TYPE_MISMATCH");
+        if (workspace.iterationLanes && yield->getParentOp() == programLoopOp) {
+          auto arg = programLoopOp.getRegionIterArg(yielded.size());
+          value = rewriter.create<arith::SelectOp>(
+              loc, liveFor(cast<RankedTensorType>(type)), value,
+              workspace.lookupGenerated(arg));
+        }
         yielded.push_back(value);
       }
       rewriter.create<scf::YieldOp>(loc, yielded);
@@ -307,6 +314,7 @@ private:
     created->setAttrs(loop->getAttrs());
 
     clearBlock(*created.getBody());
+    llvm::SaveAndRestore<Value> restoreLive(live);
     if (failed(bindInduction(loop, created)))
       return failure();
     for (auto [from, to, initial, yielded] :
@@ -363,6 +371,23 @@ private:
     if (!rowInt || rowInt.getWidth() < 32)
       return reject("LOOP_RETILING_FAILED");
     auto rowVec = RankedTensorType::get({lanes}, rowType);
+    if (plan.logicalAxis()->distribution == BatchLogicalAxis::Cyclic) {
+      // Inside this loop 0 <= iv < upper. Lane u runs iff u*R < upper-iv.
+      // Clamp before projecting to a tile, independently of the source mask.
+      Value remaining = rewriter.create<arith::SubIOp>(
+          loc, created.getUpperBound(), created.getInductionVar());
+      Value count = rewriter.create<arith::CeilDivSIOp>(
+          loc, remaining, constant(rowType, plan.logicalAxis()->chunk));
+      count =
+          rewriter.create<arith::MinSIOp>(loc, count, constant(rowType, lanes));
+      workspace.iterationLanes = count;
+      if (rowInt.getWidth() != 32)
+        count = rewriter.create<arith::TruncIOp>(loc, i32, count);
+      Value active = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::slt, lane,
+          rewriter.create<triton::SplatOp>(loc, lane32, count));
+      live = rewriter.create<arith::AndIOp>(loc, live, active);
+    }
     Value laneIndex =
         rowInt.getWidth() == 32
             ? lane

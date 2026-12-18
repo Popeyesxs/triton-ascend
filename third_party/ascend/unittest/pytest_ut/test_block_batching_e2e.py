@@ -85,14 +85,15 @@ def masked_rows(X, Y, N, ROWS, B: tl.constexpr, PITCH: tl.constexpr, MASK_STEP: 
 
 
 @triton.jit(do_not_specialize=['N'])
-def cyclic_pointwise(X, Y, N, B: tl.constexpr):
+def cyclic_pointwise(X, Y, N, B: tl.constexpr, FIXED: tl.constexpr = False):
     pid = tl.program_id(0).to(tl.int64)
     grid = tl.num_programs(0)
     offsets = tl.arange(0, B)
     for start in range(pid * B, N, grid * B):
         idx = start + offsets
-        x = tl.load(X + idx, idx < N, 0)
-        tl.store(Y + idx, x * 2 + 1, idx < N)
+        keep = (pid * B + offsets < N) if FIXED else (idx < N)
+        x = tl.load(X + idx, keep, 0)
+        tl.store(Y + idx, x * 2 + 1, keep)
 
 
 @triton.jit(do_not_specialize=['N'])
@@ -656,6 +657,21 @@ class TestVV:
         assert_applied(kernel, 2)
         plans = kernel.block_batching['layout']['accesses']
         assert len(plans) == 2 and all(p['rewritten'] and p['action'] == 'MemoryView' for p in plans)
+
+    @pytest.mark.parametrize('grid,factor,n', [(2, 2, 65), (2, 2, 96), (2, 2, 97), (2, 2, 128), (7, 3, 480)])
+    def test_cyclic_fixed_columns_preserve_whole_active_tiles(self, grid, factor, n):
+        x = torch.arange(512, dtype=torch.float32)
+        out = torch.full_like(x, -11., device='npu')
+        kernel = cyclic_pointwise[(grid, )](x.npu(), out, n, 32, True, block_batching_factor=factor,
+                                            block_batching_axis=0)
+        # All original first tiles are full. N bounds the start of each
+        # subsequent iteration, independently of the fixed column mask.
+        end = triton.cdiv(n, 32) * 32
+        expected = torch.full_like(x, -11.)
+        expected[:end] = x[:end] * 2 + 1
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        assert_applied(kernel, factor)
+        assert all(a['rewritten'] for a in kernel.block_batching['layout']['accesses'])
 
     def test_cyclic_loop_masks_short_group_and_final_element(self):
         # Only the first program enters the last iteration. The last group has two inactive lanes.
