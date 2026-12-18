@@ -265,23 +265,20 @@ private:
       rewriter.eraseOp(&block.back());
   }
 
-  auto retile(scf::ForOp loop, Value program, bool &missing) {
-    return retileBatchLoopBounds(rewriter, loop, *plan.logicalAxis(),
-                                 pidSource->getResult(0), program,
-                                 [&](Value old) {
-                                   Value value = workspace.lookupGenerated(old);
-                                   missing |= !value;
-                                   return value;
-                                 });
-  }
-
   LogicalResult emitLoop(scf::ForOp loop, ArrayRef<Type> resultTypes,
                          Operation *&replacement) {
     // scf.for needs scalar bounds even when the body uses per-lane program IDs.
-    Value lower, upper, stride;
+    Value lower, upper, stride, rows;
     if (loop == programLoopOp) {
       bool missing = false;
-      auto retiled = retile(loop, folded, missing);
+      auto retiled = retileBatchLoopBounds(
+          rewriter, loop, *plan.logicalAxis(), pidSource->getResult(0), folded,
+          [&](Value old) {
+            Value value = workspace.lookupGenerated(old);
+            missing |= !value;
+            return value;
+          },
+          [&](Value v) { return workspace.lookupGenerated(v) == pid; }, &rows);
       if (missing)
         return bindingError();
       if (!retiled.hasValue())
@@ -315,7 +312,7 @@ private:
 
     clearBlock(*created.getBody());
     llvm::SaveAndRestore<Value> restoreLive(live);
-    if (failed(bindInduction(loop, created)))
+    if (failed(bindInduction(loop, created, rows)))
       return failure();
     for (auto [from, to, initial, yielded] :
          llvm::zip(loop.getRegionIterArgs(), created.getRegionIterArgs(), init,
@@ -340,27 +337,13 @@ private:
     return success();
   }
 
-  LogicalResult bindInduction(scf::ForOp loop, scf::ForOp created) {
+  LogicalResult bindInduction(scf::ForOp loop, scf::ForOp created, Value rows) {
     if (loop != programLoopOp) {
       workspace.bindGenerated(loop.getInductionVar(), created.getInductionVar(),
                               false);
       return success();
     }
-    // Lane u uses iv + u*R. For both distributions the proved row spacing
-    // R = lower(1) - lower(0) may differ from the schedule's chunk size.
     OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(created);
-    bool missing = false;
-    auto at = [&](int64_t p) {
-      auto bounds = retile(loop, constant(i32, p), missing);
-      return bounds.hasValue() ? std::move(bounds).takeValue()[0] : Value{};
-    };
-    Value atZero = at(0), atOne = at(1);
-    if (missing)
-      return bindingError();
-    if (!atZero || !atOne)
-      return reject("LOOP_RETILING_FAILED");
-    Value rows = rewriter.create<arith::SubIOp>(loc, atOne, atZero);
     rewriter.setInsertionPointToStart(created.getBody());
     // The induction variable may be i64 after
     // tl.program_id(0).cast(tl.int64), while tt.make_range produces i32
@@ -372,12 +355,13 @@ private:
       return reject("LOOP_RETILING_FAILED");
     auto rowVec = RankedTensorType::get({lanes}, rowType);
     if (plan.logicalAxis()->distribution == BatchLogicalAxis::Cyclic) {
+      // The cyclic lower bound and grid stride share this proven spacing.
+      rows = constant(rowType, plan.logicalAxis()->chunk);
       // Inside this loop 0 <= iv < upper. Lane u runs iff u*R < upper-iv.
       // Clamp before projecting to a tile, independently of the source mask.
       Value remaining = rewriter.create<arith::SubIOp>(
           loc, created.getUpperBound(), created.getInductionVar());
-      Value count = rewriter.create<arith::CeilDivSIOp>(
-          loc, remaining, constant(rowType, plan.logicalAxis()->chunk));
+      Value count = rewriter.create<arith::CeilDivSIOp>(loc, remaining, rows);
       count =
           rewriter.create<arith::MinSIOp>(loc, count, constant(rowType, lanes));
       workspace.iterationLanes = count;

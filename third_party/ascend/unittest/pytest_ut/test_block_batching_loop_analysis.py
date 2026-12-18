@@ -63,3 +63,22 @@ def test_loop_bounds_keep_original_access_diagnostics(tmp_path, capped, reason, 
     assert report['compile_status'] == 'REJECTED', report
     assert (report['reason'], report['operation']) == (reason, operation)
     assert str(module) == before
+
+
+@pytest.mark.parametrize('cyclic', [True, False])
+def test_retile_all_program_queries_on_selected_axis(tmp_path, cyclic):
+    from block_batching_test_utils import recurrent_ir
+    # The first query remains live after the loop. Only the second sets the lower bound.
+    source = recurrent_ir().replace('%lo = arith.muli %p, %c',
+                                    '%q = tt.get_program_id x : i32\n    %lo = arith.muli %q, %c')
+    source = source.replace('%pv = tt.splat %lo', '%post = arith.muli %p, %c : i32\n    %pv = tt.splat %post')
+    if not cyclic:
+        source = source.replace('step %step', 'step %c')
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert report['vv_lowering'] == 'vector_lanes_v1'
+    assert module.verify()
+    assert str(module).count('tt.get_program_id') == 1
+    # Either upper-IV for the cyclic tail or lower(1)-lower(0) for blocked spacing.
+    assert str(module).count('arith.subi') == 1
