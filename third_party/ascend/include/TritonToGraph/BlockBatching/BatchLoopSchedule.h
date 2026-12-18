@@ -65,5 +65,10 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis);
 // independent of this induction variable retain their original pointer.
 BatchExprRef normalizeBatchAccessOnLogicalAxis(const BatchExprRef &e,
                                                const BatchLoopFact &loop);
+// Share the substitution table between the address and its predicate.
+std::pair<BatchExprRef, BatchExprRef>
+normalizeBatchAccessOnLogicalAxis(const BatchExprRef &offset,
+                                  const BatchExprRef &mask,
+                                  const BatchLoopFact &loop);
 } // namespace mlir::triton::cfg
 #endif

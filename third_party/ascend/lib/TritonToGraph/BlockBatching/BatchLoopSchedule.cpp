@@ -131,40 +131,35 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
 
 BatchExprRef normalizeBatchAccessOnLogicalAxis(const BatchExprRef &e,
                                                const BatchLoopFact &loop) {
-  // Memoize by node identity to avoid exponential traversal of shared
-  // subtrees in the address DAG.
+  return normalizeBatchAccessOnLogicalAxis(e, {}, loop).first;
+}
+
+std::pair<BatchExprRef, BatchExprRef>
+normalizeBatchAccessOnLogicalAxis(const BatchExprRef &offset,
+                                  const BatchExprRef &mask,
+                                  const BatchLoopFact &loop) {
   std::map<const BatchExpr *, BatchExprRef> seen;
-  // Null means either a matching induction variable has no lower bound or
-  // the input itself is null. Callers treat both as an unavailable proof.
   auto rebuild = [&](auto &self, const BatchExprRef &node) -> BatchExprRef {
-    if (!node)
+    if (!K::contains(node, K::Induction))
       return node;
-    if (node->kind == BatchExpr::Induction && node->value == int64_t(loop.id))
-      return loop.lower
-                 ? BatchExpr::node(BatchExpr::Add, node->bits, loop.lower, node)
-                 : BatchExprRef();
-    if (!node->lhs && !node->rhs)
-      return node; // Other leaves are independent of this loop.
-    auto it = seen.find(node.get());
-    if (it != seen.end())
-      return it->second;
-    BatchExprRef lhs = self(self, node->lhs);
-    BatchExprRef rhs = self(self, node->rhs);
+    auto [it, inserted] = seen.try_emplace(node.get());
+    auto &result = it->second;
+    if (!inserted)
+      return result;
+    if (node->kind == K::Induction && node->value == int64_t(loop.id))
+      return result = loop.lower ? K::node(K::Add, node->bits, loop.lower, node)
+                                 : BatchExprRef{};
+    auto lhs = self(self, node->lhs);
+    auto rhs = self(self, node->rhs);
     if ((node->lhs && !lhs) || (node->rhs && !rhs))
-      return seen[node.get()] = BatchExprRef();
-    // Preserve the pointer when the entire subtree is independent of this
-    // loop: downstream checks compare plan.coordinate and predicates by
-    // pointer identity.
+      return {}; // Missing lower bound, including for subsequent uses.
     if (lhs == node->lhs && rhs == node->rhs)
-      return seen[node.get()] = node;
-    // Rebuild range nodes with range(), not node(), to preserve rangeOrigin
-    // and the rangeGroup proof. For example, _block_rms_norm_backward uses
-    // row_idx = start + arange(0,16), where start is the induction variable.
-    return seen[node.get()] =
-               node->rangeOrigin
-                   ? BatchExpr::range(lhs, rhs)
-                   : BatchExpr::node(node->kind, node->bits, lhs, rhs);
+      return result = node;
+    // Keep range provenance and cast source widths through nested loops.
+    return result = node->rangeOrigin ? K::range(lhs, rhs)
+                                      : K::node(node->kind, node->bits, lhs,
+                                                rhs, node->extent);
   };
-  return rebuild(rebuild, e);
+  return {rebuild(rebuild, offset), rebuild(rebuild, mask)};
 }
 } // namespace mlir::triton::cfg

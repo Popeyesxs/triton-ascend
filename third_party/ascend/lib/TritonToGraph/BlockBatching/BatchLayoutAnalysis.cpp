@@ -225,30 +225,32 @@ const char *planElementLayout(const BatchFacts::Access &fact,
                        : "PROVEN_DIRECTION_AND_STRIDE_CHAIN";
 }
 
-const char *planAccess(const BatchFacts::Access &fact, int64_t factor,
-                       BatchLayoutPlan &plan) {
+const char *planAccess(const BatchFacts::Access &fact, const E &offset,
+                       const E &mask, int64_t factor, BatchLayoutPlan &plan) {
   const int axis = plan.gridAxis;
   SmallVector<E> predicates;
-  conjuncts(fact.mask, predicates);
+  conjuncts(mask, predicates);
   llvm::erase_if(predicates, redundantNonnegativeBound);
-  bool bound = false, unknown = false;
-  for (const auto &predicate : predicates) {
+  bool unknown = false;
+  auto bound = predicates.end();
+  for (auto &predicate : predicates) {
     unknown |= predicate->kind == K::Unknown;
     if (K::contains(predicate, K::Program, axis)) {
-      if (bound || !bindProgramDirection(predicate, fact, plan))
+      if (bound != predicates.end() ||
+          !bindProgramDirection(predicate, fact, plan))
         unknown = true;
       else
-        bound = true;
+        bound = &predicate;
     }
   }
-  if (!K::contains(fact.byteOffset, K::Program, axis)) {
+  if (!K::contains(offset, K::Program, axis)) {
     plan.maskClass = "shared";
     return "SHARED_ACCESS";
   }
   if (unknown)
     return "MASK_NOT_INTERVAL_OR_RECTANGLE";
-  if (!bound) {
-    if (K::contains(fact.mask, K::Program, axis))
+  if (bound == predicates.end()) {
+    if (K::contains(mask, K::Program, axis))
       return "DIRECTION_UNPROVEN";
     plan.maskClass = "independent_axes";
     return "ALREADY_STRUCTURED";
@@ -260,7 +262,7 @@ const char *planAccess(const BatchFacts::Access &fact, int64_t factor,
     return "MULTI_AXIS_PROVENANCE_UNPROVEN";
   unsigned budget = 512;
   auto address = BatchAffineForm::fromExpr(
-      fact.byteOffset, budget,
+      offset, budget,
       kBatchLoopLeaves | batchLeaf(K::ProgramQuotient) |
           batchLeaf(K::ProgramRemainder),
       BatchAffineForm::Profile::Parameter, axis);
@@ -269,9 +271,7 @@ const char *planAccess(const BatchFacts::Access &fact, int64_t factor,
 
   // Remove only the exact bound consumed by the direction proof. A second
   // constraint on a collapsed coordinate cannot be emitted as a residual.
-  llvm::erase_if(predicates, [&](const E &p) {
-    return p->lhs == plan.coordinate && p->rhs == plan.upper;
-  });
+  predicates.erase(bound);
   for (const auto &predicate : predicates)
     for (int64_t local : plan.localAxes)
       if (K::contains(predicate, K::Coordinate, local))
@@ -284,30 +284,25 @@ SmallVector<BatchLayoutPlan, 0>
 planBatchLayouts(const BatchRewriteWorkspace &scope, int axis, int64_t factor) {
   SmallVector<BatchLayoutPlan, 0> plans;
   plans.reserve(scope.facts->accesses().size());
-  for (auto [id, original] : llvm::enumerate(scope.facts->accesses())) {
-    // Normalize both expressions once. A missing origin cannot be treated as
-    // a shared address, and the mask proof depends on node identity.
-    BatchFacts::Access fact = original;
-    for (unsigned loopID : original.loopIDs) {
-      const auto &loop = *scope.facts->findLoop(loopID);
-      fact.byteOffset =
-          normalizeBatchAccessOnLogicalAxis(fact.byteOffset, loop);
-      fact.mask = normalizeBatchAccessOnLogicalAxis(fact.mask, loop);
-    }
+  for (auto [id, fact] : llvm::enumerate(scope.facts->accesses())) {
+    E offset = fact.byteOffset, mask = fact.mask;
+    for (unsigned loopID : fact.loopIDs)
+      std::tie(offset, mask) = normalizeBatchAccessOnLogicalAxis(
+          offset, mask, *scope.facts->findLoop(loopID));
     auto &plan = plans.emplace_back();
     plan.accessID = id;
     plan.gridAxis = axis;
     plan.shape = fact.shape;
     Operation *source = scope.sourceAccesses()[id];
     plan.controlFlowIndependent = isa<triton::FuncOp>(source->getParentOp()) &&
-                                  !fact.deviceAddress && fact.byteOffset &&
-                                  !K::contains(fact.byteOffset, K::Unknown) &&
-                                  !K::contains(fact.mask, K::Unknown);
+                                  !fact.deviceAddress && offset &&
+                                  !K::contains(offset, K::Unknown) &&
+                                  !K::contains(mask, K::Unknown);
     llvm::raw_string_ostream stream(plan.location);
     source->getLoc().print(stream);
-    plan.reason = !fact.loopIDs.empty() && !fact.byteOffset
+    plan.reason = !fact.loopIDs.empty() && !offset
                       ? "LOOP_ORIGIN_UNPROVEN"
-                      : planAccess(fact, factor, plan);
+                      : planAccess(fact, offset, mask, factor, plan);
   }
   return plans;
 }
