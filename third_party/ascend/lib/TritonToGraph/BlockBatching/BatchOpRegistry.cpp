@@ -4,7 +4,9 @@
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <iterator>
 
 namespace mlir::triton::cfg {
 namespace {
@@ -19,7 +21,24 @@ const BatchOpDescriptor descriptors[] = {
 #include "TritonToGraph/BlockBatching/BatchOps.def"
 #undef BATCH_OP
 };
-static_assert(sizeof(descriptors) / sizeof(descriptors[0]) == 185);
+static_assert(std::size(descriptors) == 185);
+
+// Derive the public spellings from the same catalog without storing strings
+// in every hot descriptor. An out-of-bounds policy fails constant evaluation.
+constexpr auto policyNames = [] {
+  struct {
+    StringRef model[unsigned(BatchModel::Rejected) + 1];
+    StringRef attributes[unsigned(BatchAttributePolicy::Dot) + 1];
+    StringRef inactive[unsigned(BatchInactivePolicy::FloatToInt) + 1];
+  } names{};
+#define BATCH_OP(name, spec, m, a, i, enabled)                                 \
+  names.model[unsigned(BatchModel::m)] = #m;                                   \
+  names.attributes[unsigned(BatchAttributePolicy::a)] = #a;                    \
+  names.inactive[unsigned(BatchInactivePolicy::i)] = #i;
+#include "TritonToGraph/BlockBatching/BatchOps.def"
+#undef BATCH_OP
+  return names;
+}();
 
 bool allowsAttribute(BatchAttributePolicy policy, llvm::StringRef name) {
   switch (policy) {
@@ -63,66 +82,27 @@ bool allowsAttribute(BatchAttributePolicy policy, llvm::StringRef name) {
 
 llvm::ArrayRef<BatchOpDescriptor> getBatchOpRegistry() { return descriptors; }
 const BatchOpDescriptor *lookupBatchOp(llvm::StringRef name) {
-  for (const auto &descriptor : descriptors)
-    if (descriptor.name == name)
-      return &descriptor;
-  return nullptr;
+  static const auto index = [] {
+    llvm::DenseMap<StringRef, const BatchOpDescriptor *> map(
+        std::size(descriptors));
+    for (const auto &op : descriptors)
+      map.try_emplace(op.name, &op);
+    return map;
+  }();
+  return index.lookup(name);
 }
 bool isBatchOpSupported(llvm::StringRef name) {
   const auto *descriptor = lookupBatchOp(name);
   return descriptor && descriptor->implemented;
 }
 llvm::StringRef getBatchModelName(BatchModel model) {
-  switch (model) {
-#define MODEL(value)                                                           \
-  case BatchModel::value:                                                      \
-    return #value;
-    MODEL(Domain)
-    MODEL(Constant)
-    MODEL(Elementwise)
-    MODEL(Shape)
-    MODEL(Memory)
-    MODEL(Reduction)
-    MODEL(Scan)
-    MODEL(ControlFlow)
-    MODEL(IndexCast)
-    MODEL(Structural) MODEL(Deferred) MODEL(Rejected) MODEL(Dot)
-#undef MODEL
-  }
-  llvm_unreachable("unknown batch model");
+  return policyNames.model[unsigned(model)];
 }
 llvm::StringRef getBatchAttributePolicyName(BatchAttributePolicy policy) {
-  switch (policy) {
-#define POLICY(value)                                                          \
-  case BatchAttributePolicy::value:                                            \
-    return #value;
-    POLICY(None)
-    POLICY(Constant)
-    POLICY(Axis)
-    POLICY(Range)
-    POLICY(Memory)
-    POLICY(Rounding)
-    POLICY(Clamp)
-    POLICY(Compare)
-    POLICY(Overflow)
-    POLICY(FastMath)
-    POLICY(Reshape) POLICY(Transpose) POLICY(Scan) POLICY(External) POLICY(Dot)
-#undef POLICY
-  }
-  llvm_unreachable("unknown batch attribute policy");
+  return policyNames.attributes[unsigned(policy)];
 }
 llvm::StringRef getBatchInactivePolicyName(BatchInactivePolicy policy) {
-  switch (policy) {
-#define POLICY(value)                                                          \
-  case BatchInactivePolicy::value:                                             \
-    return #value;
-    POLICY(Preserve)
-    POLICY(IEEE)
-    POLICY(Zero)
-    POLICY(Positive) POLICY(Divide) POLICY(Shift) POLICY(FloatToInt)
-#undef POLICY
-  }
-  llvm_unreachable("unknown batch inactive-input policy");
+  return policyNames.inactive[unsigned(policy)];
 }
 LogicalResult verifyBatchAttributes(Operation *op,
                                     const BatchOpDescriptor &descriptor) {
