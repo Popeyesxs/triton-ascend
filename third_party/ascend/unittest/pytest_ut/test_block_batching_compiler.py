@@ -312,6 +312,11 @@ def test_multiaxis_tile_reduction_is_not_admitted_as_independent_rows(tmp_path, 
     report = dict(ascend.passes.ttir.rewrite_block_batching(module, factor, 1))
     assert report['reason'] == 'VV_MULTI_AXIS_REDUCTION_NOT_SUPPORTED', report
     assert report['operation'] == 'tt.reduce'
+    computation = json.loads(report['computation_json'])
+    assert computation['version'] == 1
+    first, last = computation['aggregations']
+    assert [first['id'], last['id']] == [0, 1]
+    assert last['direct_input_aggregations'] == ([0] if form == 'direct' else [None])
     assert str(module) == before
 
 

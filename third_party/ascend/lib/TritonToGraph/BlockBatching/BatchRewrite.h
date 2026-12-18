@@ -49,6 +49,7 @@ private:
   int axis;
   unsigned originalArgCount = 0;
   SmallVector<Operation *> validated, originals;
+  SmallVector<scf::ForOp> loops;
   Operation *pidSources[3] = {};
   bool cvControlFlow = false;
   scf::ForOp programLoopOp;
@@ -60,7 +61,7 @@ private:
   LogicalResult finalizeComputation(bool sequential);
   Result reject(StringRef reason);
   std::string validateSource(unsigned indexBits);
-  bool collect(Block &body, unsigned depth);
+  bool collect();
   std::string validateOp(Operation &op, unsigned indexBits);
   Result analyze(unsigned indexBits, bool fuseControlFlow);
   Result checkLoops(bool fuseControlFlow);

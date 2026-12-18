@@ -12,9 +12,7 @@ void BatchRewrite::describeComputation() {
   Operation *root = function;
   llvm::json::Array aggregations;
   llvm::DenseMap<Operation *, int64_t> ids;
-  root->walk([&](Operation *op) {
-    if (!isa<triton::ReduceOp, triton::ScanOp>(op))
-      return;
+  for (Operation *op : workspace.aggregations) {
     // SSA producers precede their users in the validated single-block regions.
     ids[op] = ids.size();
     llvm::json::Object record;
@@ -71,7 +69,7 @@ void BatchRewrite::describeComputation() {
     }
     record["direct_input_aggregations"] = std::move(producers);
     aggregations.push_back(std::move(record));
-  });
+  }
   computation["version"] = 1;
   computation["scope"] = "normalized_original_program";
   computation["lane_policy"] = "separate_original_domains";
@@ -82,14 +80,10 @@ namespace {
 constexpr llvm::StringLiteral vvAggregationId = "__vv_aggregation_id";
 }
 
-// Combiner validation excludes nested aggregations, so the source list
-// has the same aggregation order as the postorder computation description.
 void BatchRewrite::markAggregations() {
   Builder builder(function.getContext());
-  int64_t id = 0;
-  for (Operation *op : validated)
-    if (isa<triton::ReduceOp, triton::ScanOp>(op))
-      op->setAttr(vvAggregationId, builder.getI64IntegerAttr(id++));
+  for (auto [id, op] : llvm::enumerate(workspace.aggregations))
+    op->setAttr(vvAggregationId, builder.getI64IntegerAttr(id));
 }
 
 LogicalResult BatchRewrite::finalizeComputation(bool sequential) {

@@ -22,6 +22,11 @@ using BatchVaryingPredicate = llvm::function_ref<bool(Value)>;
 BatchResult<scf::ForOp> checkBatchLoopForm(Operation *function,
                                            BatchVaryingPredicate isVarying);
 
+// Reuse a complete preorder list from the same source IR.
+BatchResult<scf::ForOp> checkBatchLoopForm(Operation *function,
+                                           ArrayRef<scf::ForOp> loops,
+                                           BatchVaryingPredicate isVarying);
+
 // Detect values carried between iterations for BatchLoopFact::carriesValues.
 // Cross-row reductions, such as dW_row += ... followed by one final store,
 // appear as iter_args in the IR. Legality checks consume this fact.

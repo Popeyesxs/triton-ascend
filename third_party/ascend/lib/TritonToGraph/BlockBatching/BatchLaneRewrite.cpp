@@ -5,7 +5,6 @@
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
 #include "TritonToGraph/BlockBatching/ElementwiseModels.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
-#include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -421,7 +420,7 @@ private:
     // Only validated reduce/scan leaves have regions. Their captures
     // stay scalar even when the explicit tensor operands are lifted.
     if (inputs && op->getNumRegions())
-      for (Value capture : getBatchCombinerCaptures(op)) {
+      for (Value capture : workspace.combinerCaptures(op)) {
         auto binding = workspace.generatedBinding(capture);
         if (!binding.value)
           return bindingError();

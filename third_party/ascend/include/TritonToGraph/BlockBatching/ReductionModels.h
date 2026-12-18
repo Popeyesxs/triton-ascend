@@ -13,6 +13,5 @@ bool hasBatchIndependentScanDomain(RankedTensorType source, int64_t axis,
                                    unsigned firstDimension = 0);
 LogicalResult verifyBatchReduction(Operation *op, std::string &reason,
                                    Operation *&failedOp);
-SmallVector<Value> getBatchCombinerCaptures(Operation *op);
 } // namespace mlir::triton::cfg
 #endif

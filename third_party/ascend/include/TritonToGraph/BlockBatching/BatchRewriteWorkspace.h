@@ -5,6 +5,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 namespace mlir::triton::cfg {
 enum class BatchVariation { Unknown, Uniform, Varying };
@@ -23,12 +24,18 @@ private:
     llvm::SmallBitVector aggregationRows;
   };
   llvm::DenseMap<Value, ValueState> values;
+  bool indexed = false;
   SmallVector<Operation *> sources;
+  llvm::DenseMap<Operation *, SmallVector<Value, 0>> captures;
   llvm::DenseMap<Operation *, unsigned> sourceIDs, loopIDs;
 
 public:
   std::shared_ptr<const BatchFacts> facts;
-  SmallVector<Operation *> semanticAccesses;
+  SmallVector<Operation *> semanticAccesses, aggregations;
+  void indexSource(
+      Operation *function,
+      llvm::function_ref<void(Operation *, const WalkStage &)> visit = nullptr);
+  ArrayRef<Value> combinerCaptures(Operation *op);
   // Scalar prefix of lanes entering the current cyclic iteration, before
   // the grid mask. Shared by semantic lanes and projected memory views.
   Value iterationLanes;
@@ -114,7 +121,10 @@ public:
     return mapped;
   }
   void invalidateSource() {
+    indexed = false;
     sources.clear();
+    aggregations.clear();
+    captures.clear();
     sourceIDs.clear();
     loopIDs.clear();
     values.clear();

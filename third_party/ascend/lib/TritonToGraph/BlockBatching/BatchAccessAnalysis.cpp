@@ -501,6 +501,30 @@ unsigned getBatchIndexBitWidth(ModuleOp module) {
   return layout->getIndexSizeInBits(0) == 64 ? 64 : 0;
 }
 
+// The rewriter can validate in preorder during the same walk. Standalone
+// analyzers request just the postorder IDs, including for empty functions.
+void BatchRewriteWorkspace::indexSource(
+    Operation *function,
+    llvm::function_ref<void(Operation *, const WalkStage &)> visit) {
+  if (indexed)
+    return;
+  function->walk([&](Operation *op, const WalkStage &stage) {
+    if (op == function)
+      return;
+    if (visit)
+      visit(op, stage);
+    if (!stage.isAfterAllRegions())
+      return;
+    if (isa<triton::ReduceOp, triton::ScanOp>(op))
+      aggregations.push_back(op);
+    else if (isa<scf::ForOp>(op))
+      recordLoop(op, loopIDs.size());
+    else if (isa<triton::LoadOp, triton::StoreOp>(op))
+      recordAccess(op);
+  });
+  indexed = true;
+}
+
 BatchResult<std::shared_ptr<const BatchFacts>>
 BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
   using Result = BatchResult<std::shared_ptr<const BatchFacts>>;
@@ -511,25 +535,20 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     unsigned cost;
   };
   llvm::DenseMap<unsigned, LoopSummary> loopsByID;
-  unsigned loopID = 0;
-  function.walk([&](scf::ForOp loop) { workspace.recordLoop(loop, loopID++); });
-  function.walk([&](Operation *op) {
-    if (missingLoop || !reason.empty())
-      return;
+  workspace.indexSource(function);
+  for (Operation *op : workspace.sourceAccesses()) {
     auto load = dyn_cast<triton::LoadOp>(op);
     auto store = dyn_cast<triton::StoreOp>(op);
-    if (!load && !store)
-      return;
     if (load ? !load.getBoundaryCheck().empty() || load.getPadding()
              : !store.getBoundaryCheck().empty()) {
       reason = "UNNORMALIZED_BOUNDARY_CHECK";
       operation = op;
-      return;
+      break;
     }
     if (load && load.getMask() && !load.getOther()) {
       reason = "MASKED_LOAD_REQUIRES_OTHER";
       operation = op;
-      return;
+      break;
     }
     Value ptr = load ? load.getPtr() : store.getPtr();
     Value predicate = load ? load.getMask() : store.getMask();
@@ -540,7 +559,7 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     if (auto type = dyn_cast<RankedTensorType>(ptr.getType())) {
       if (type.getRank() > 8) {
         fail(ptr, "ANALYSIS_BUDGET_EXCEEDED");
-        return;
+        break;
       }
       for (auto [axis, extent] : llvm::enumerate(type.getShape())) {
         axes.push_back(K::leaf(K::Coordinate, axis, 32, extent));
@@ -577,14 +596,14 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     if (!bytes && reason.empty())
       fail(ptr, "UNSUPPORTED_POINTER_TYPE");
     if (!reason.empty())
-      return;
+      break;
     SmallVector<unsigned, 0> loops;
     // Preserve innermost-first IDs and charge the same budget per access.
     for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
          loop = loop->getParentOfType<scf::ForOp>()) {
       auto id = sourceLoopID(loop);
       if (!id)
-        return;
+        break;
       loops.push_back(*id);
       auto found = loopsByID.find(*id);
       if (found != loopsByID.end() && budget >= found->second.cost) {
@@ -601,18 +620,20 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
                          batchLoopCarriesValues(loop)};
       loopsByID.try_emplace(*id, LoopSummary{std::move(fact), before - budget});
     }
+    if (missingLoop)
+      break;
     E predicateMask = mask(predicate, axes);
     if (!reason.empty())
-      return;
-    workspace.recordAccess(op);
+      break;
     accesses.push_back(
         {base.root, bytes, write, std::move(shape), std::move(base.offset),
          std::move(predicateMask), std::move(base.checks), std::move(loops),
          isVolatile, deviceAddress, normalizedPointer,
          static_cast<int64_t>(load ? load.getCache() : store.getCache()),
          static_cast<int64_t>(load ? load.getEvict() : store.getEvict())});
-  });
-  if (missingLoop || !workspace.validSourceMapping(accesses.size())) {
+  }
+  if (missingLoop ||
+      (reason.empty() && !workspace.validSourceMapping(accesses.size()))) {
     auto first = snapshotBatchDiagnostic(
         missingLoop ? missingLoop : fallbackLocation, "source",
         missingLoop ? "MISSING_BATCH_SOURCE_LOOP"

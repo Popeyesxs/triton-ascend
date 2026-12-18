@@ -245,9 +245,10 @@ std::string BatchRewrite::validateSource(unsigned indexBits) {
   if (failed(normalizeBatchMemory(module, diagnosticOp, normalizationReason)))
     return normalizationReason;
   normalizeIdentityReductionReshapes(function);
-  describeComputation();
   originalArgCount = function.getNumArguments();
-  if (!collect(function.getBody().front(), 0))
+  bool valid = collect();
+  describeComputation();
+  if (!valid)
     return "REGION_DEPTH_EXCEEDED";
   for (Operation *op : validated)
     if (auto reason = validateOp(*op, indexBits); !reason.empty())
@@ -255,23 +256,38 @@ std::string BatchRewrite::validateSource(unsigned indexBits) {
   return {};
 }
 
-// Combiner regions have their own validation and operand contract.
-bool BatchRewrite::collect(Block &body, unsigned depth) {
-  if (depth > 8 || validated.size() > 8192)
-    return false;
-  for (Operation &op : body) {
-    if (!depth)
-      originals.push_back(&op);
-    validated.push_back(&op);
-    if (!isa<scf::IfOp, scf::ForOp>(op))
-      continue;
-    cvControlFlow = request.cv;
-    for (Region &region : op.getRegions())
-      for (Block &nested : region)
-        if (!collect(nested, depth + 1))
-          return false;
-  }
-  return true;
+// Validation and loop-form checks use preorder. Public loop and aggregation
+// IDs use postorder, even when a later source check declines the candidate.
+bool BatchRewrite::collect() {
+  unsigned depth = 0;
+  bool valid = true;
+  Operation *opaque = nullptr;
+  workspace.indexSource(function, [&](Operation *op, const WalkStage &stage) {
+    // Combiners have their own checks. Keep the full aggregation report
+    // even for a rejected nested operation.
+    if (opaque) {
+      if (op == opaque && stage.isAfterAllRegions())
+        opaque = nullptr;
+      return;
+    }
+    if (stage.isBeforeAllRegions()) {
+      if (&op->getBlock()->front() == op &&
+          (depth > 8 || validated.size() > 8192))
+        valid = false;
+      if (!depth)
+        originals.push_back(op);
+      validated.push_back(op);
+      if (auto loop = dyn_cast<scf::ForOp>(op))
+        loops.push_back(loop);
+      if (isa<scf::IfOp, scf::ForOp>(op)) {
+        cvControlFlow = request.cv;
+        ++depth;
+      } else if (op->getNumRegions())
+        opaque = op;
+    } else if (stage.isAfterAllRegions())
+      --depth;
+  });
+  return valid;
 }
 
 std::string BatchRewrite::validateOp(Operation &op, unsigned indexBits) {
@@ -357,10 +373,8 @@ std::string BatchRewrite::validateOp(Operation &op, unsigned indexBits) {
             cast<RankedTensorType>(op.getOperand(0).getType()),
             op.getAttrOfType<IntegerAttr>("axis").getInt()))
       return "VV_SCAN_DOMAIN_NOT_SUPPORTED";
-    op.walk([&](Operation *nested) {
-      if (nested != &op)
-        ++report.operations[nested->getName().getStringRef().str()];
-    });
+    for (Operation &nested : op.getRegion(0).front())
+      ++report.operations[nested.getName().getStringRef().str()];
   } else if (op.getNumRegions() && !isa<scf::IfOp, scf::ForOp>(op))
     return "BASIC_CONTROL_FLOW_NOT_IMPLEMENTED";
 
@@ -438,17 +452,16 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
 
 BatchRewrite::Result BatchRewrite::checkLoops(bool fuseControlFlow) {
   // Matrix lanes retain scalar, uniform loop bounds.
+  auto varies = [&](Value value) { return workspace.isVarying(value); };
   if (cvControlFlow)
-    for (Operation *op : validated)
-      if (auto loop = dyn_cast<scf::ForOp>(op))
-        if (workspace.isVarying(loop.getLowerBound()) ||
-            workspace.isVarying(loop.getUpperBound()) ||
-            workspace.isVarying(loop.getStep())) {
-          diagnosticOp = op;
-          return reject("CV_VARYING_LOOP_BOUND");
-        }
-  auto form = checkBatchLoopForm(
-      function, [&](Value value) { return workspace.isVarying(value); });
+    for (auto loop : loops)
+      if (llvm::any_of(
+              loop.getOperands().take_front(loop.getNumControlOperands()),
+              varies)) {
+        diagnosticOp = loop;
+        return reject("CV_VARYING_LOOP_BOUND");
+      }
+  auto form = checkBatchLoopForm(function, loops, varies);
   if (!form.hasValue()) {
     applyBatchDiagnostic(report, form.diagnostic());
     return std::move(report);
@@ -564,17 +577,13 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
   scf::ForOp scheduledLoop = programLoopOp;
   const BatchLoopFact *scheduledFact = programLoop;
   auto scheduledAxis = logicalAxis;
-  if (!scheduledLoop && loopFacts.size() == 1 &&
-      report.operations.count("scf.for") &&
-      report.operations.at("scf.for") == 1) {
-    auto loops = function.getOps<scf::ForOp>();
-    if (!loops.empty()) {
-      scheduledLoop = *loops.begin();
-      scheduledFact = &loopFacts.front();
-      auto scheduled = isSafeToBatchLoop(scheduledFact, axis);
-      scheduledAxis = scheduled.hasValue() ? std::move(scheduled).takeValue()
-                                           : std::nullopt;
-    }
+  if (!scheduledLoop && loopFacts.size() == 1 && loops.size() == 1 &&
+      loops.front()->getParentOp() == function.getOperation()) {
+    scheduledLoop = loops.front();
+    scheduledFact = &loopFacts.front();
+    auto scheduled = isSafeToBatchLoop(scheduledFact, axis);
+    scheduledAxis =
+        scheduled.hasValue() ? std::move(scheduled).takeValue() : std::nullopt;
   }
   auto loopLowering = selectBatchLoopLowering(
       scheduledFact, scheduledAxis ? &*scheduledAxis : nullptr, request.factor);

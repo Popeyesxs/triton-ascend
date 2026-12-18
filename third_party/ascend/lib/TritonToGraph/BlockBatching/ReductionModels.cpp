@@ -55,15 +55,19 @@ BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
     return Result::error(
         {"INVALID_BATCH_AGGREGATION_STATE", "aggregation", {}, {}, {}, {}});
   };
-  auto seeds = function->walk([&](triton::ReduceOp reduce) {
+  workspace.indexSource(function);
+  for (Operation *op : workspace.aggregations) {
+    auto reduce = dyn_cast<triton::ReduceOp>(op);
+    if (!reduce)
+      continue;
     if (reduce.getNumOperands() == 0)
-      return WalkResult::interrupt();
+      return inconsistent();
     auto source = shape(reduce.getOperand(0));
     int64_t axis = reduce.getAxis();
     if (axis < 0 || static_cast<size_t>(axis) >= source.size())
-      return WalkResult::interrupt();
+      return inconsistent();
     if (source[axis] == 1)
-      return WalkResult::advance();
+      continue;
     for (Value output : reduce.getResults()) {
       llvm::SmallBitVector rows(shape(output).size());
       for (auto [dim, extent] : llvm::enumerate(shape(output)))
@@ -71,10 +75,7 @@ BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
           rows.set(dim);
       merge(output, rows, false);
     }
-    return WalkResult::advance();
-  });
-  if (seeds.wasInterrupted())
-    return inconsistent();
+  }
   unsigned budget = 65536;
   while (!pending.empty()) {
     Value value = pending.pop_back_val();
@@ -346,10 +347,14 @@ LogicalResult verifyBatchReduction(Operation *op, std::string &reason,
   return success();
 }
 
-SmallVector<Value> getBatchCombinerCaptures(Operation *op) {
-  llvm::SetVector<Value> captures;
-  getUsedValuesDefinedAbove(op->getRegions(), captures);
-  return {captures.begin(), captures.end()};
+ArrayRef<Value> BatchRewriteWorkspace::combinerCaptures(Operation *op) {
+  auto [it, inserted] = captures.try_emplace(op);
+  if (inserted) {
+    llvm::SetVector<Value> inputs;
+    getUsedValuesDefinedAbove(op->getRegions(), inputs);
+    it->second = inputs.takeVector();
+  }
+  return it->second;
 }
 
 } // namespace mlir::triton::cfg

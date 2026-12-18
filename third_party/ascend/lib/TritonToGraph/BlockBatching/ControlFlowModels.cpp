@@ -2,7 +2,6 @@
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
 #include "TritonToGraph/Analysis/SCFValueFlow.h"
 #include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
-#include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
@@ -98,7 +97,7 @@ LogicalResult BatchAnalyzer::analyzeVariation(
         continue;
       }
       if (isa<triton::ReduceOp, triton::ScanOp>(op))
-        for (Value capture : getBatchCombinerCaptures(&op)) {
+        for (Value capture : workspace.combinerCaptures(&op)) {
           if (!known(capture, &op))
             return false;
           if (workspace.isVarying(capture))
