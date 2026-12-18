@@ -128,26 +128,39 @@ void normalizeIdentityReductionReshapes(triton::FuncOp function) {
   });
 }
 
-// This proof authorizes no reordering or synchronization: the store's value
-// already consumes the read through ordinary SSA dataflow. Do not infer a
-// dependency from source order, a shared root, another load, or a region
-// result.
-bool hasPureDataDependency(Value value, Value read) {
-  SmallVector<Value> pending{value};
+// Every read must belong to the same bounded DFS prefix of the terminal
+// value. Resume at the previous frontier so diamonds and earlier reads are
+// visited once. Region results and effectful producers remain barriers.
+LogicalResult proveTerminalReads(triton::StoreOp store,
+                                 ArrayRef<unsigned> reads,
+                                 ArrayRef<Operation *> sources, Block *entry,
+                                 Operation *&diagnosticOp) {
+  SmallVector<Value> pending{store.getValue()};
   llvm::DenseSet<Value> visited;
   unsigned budget = 8192;
-  while (!pending.empty() && budget--) {
-    Value current = pending.pop_back_val();
-    if (current == read)
-      return true;
-    if (!visited.insert(current).second)
+  for (unsigned id : reads) {
+    diagnosticOp = sources[id];
+    auto read = cast<triton::LoadOp>(diagnosticOp);
+    if (store->getBlock() != entry || read->getBlock() != entry ||
+        !read->isBeforeInBlock(store))
+      return failure();
+    if (visited.contains(read.getResult()))
       continue;
-    Operation *producer = current.getDefiningOp();
-    if (producer && producer->getNumRegions() == 0 &&
-        isMemoryEffectFree(producer))
-      llvm::append_range(pending, producer->getOperands());
+    while (!pending.empty() && budget) {
+      --budget;
+      Value current = pending.pop_back_val();
+      if (!visited.insert(current).second)
+        continue;
+      if (current == read.getResult())
+        break;
+      Operation *op = current.getDefiningOp();
+      if (op && !op->getNumRegions() && isMemoryEffectFree(op))
+        llvm::append_range(pending, op->getOperands());
+    }
+    if (!visited.contains(read.getResult()))
+      return failure();
   }
-  return false;
+  return success();
 }
 
 // For dynamic grids prefer the first used axis. If all static axes are
@@ -418,11 +431,10 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
     return std::move(report);
   }
   workspace.facts = std::move(collected).takeValue();
-  llvm::DenseSet<Operation *> replicatedLoads;
   bool probe = request.axis < 0 && !request.cv && !request.semanticOnly;
   for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
     if (fact.deviceAddress)
-      replicatedLoads.insert(workspace.sourceAccesses()[id]);
+      pendingTerminalReads.push_back(id);
     probe &= !fact.deviceAddress && fact.loopIDs.empty();
   }
   if (probe) {
@@ -444,7 +456,7 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
         sourceLayouts = std::move(layouts);
     }
   }
-  if (failed(analyzer.analyzeVariation(axis, replicatedLoads))) {
+  if (failed(analyzer.analyzeVariation(axis))) {
     diagnosticOp = analyzer.operation;
     return reject(analyzer.reason);
   }
@@ -511,16 +523,13 @@ BatchRewrite::Result BatchRewrite::checkLoops(bool fuseControlFlow) {
 }
 
 LogicalResult BatchRewrite::planEffects() {
-  SmallVector<triton::StoreOp> writes;
-  SmallVector<unsigned> opaqueReads;
-  bool hasVolatile = false;
+  triton::StoreOp store;
+  bool conflictingEffects = false;
   for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
     Operation *op = workspace.sourceAccesses()[id];
+    conflictingEffects |= fact.isVolatile || (fact.write && store);
     if (fact.write)
-      writes.push_back(cast<triton::StoreOp>(op));
-    if (fact.deviceAddress)
-      opaqueReads.push_back(id);
-    hasVolatile |= fact.isVolatile;
+      store = cast<triton::StoreOp>(op);
     bool uniform = !fact.write && !fact.isVolatile &&
                    !workspace.isVarying(op->getResult(0));
     BatchEffectRule rule = fact.deviceAddress ? BatchEffectRule::ReplicateEffect
@@ -536,18 +545,15 @@ LogicalResult BatchRewrite::planEffects() {
                                   : BatchEffectProof::LaneCorrespondence});
   }
   // An opaque read must feed the sole terminal write through pure SSA.
-  if (!writes.empty()) {
-    Block *entry = &function.getBody().front();
-    for (unsigned id : opaqueReads) {
-      diagnosticOp = workspace.sourceAccesses()[id];
-      auto read = cast<triton::LoadOp>(diagnosticOp);
-      if (writes.size() != 1 || hasVolatile || read->getBlock() != entry ||
-          writes.front()->getBlock() != entry ||
-          !read->isBeforeInBlock(writes.front()) ||
-          !hasPureDataDependency(writes.front().getValue(), read.getResult()))
-        return failure();
-    }
-    llvm::append_range(pendingTerminalReads, opaqueReads);
+  if (!store)
+    pendingTerminalReads.clear();
+  else if (!pendingTerminalReads.empty()) {
+    diagnosticOp = workspace.sourceAccesses()[pendingTerminalReads.front()];
+    if (conflictingEffects ||
+        failed(proveTerminalReads(store, pendingTerminalReads,
+                                  workspace.sourceAccesses(),
+                                  &function.getBody().front(), diagnosticOp)))
+      return failure();
   }
   effectsPlanned = true;
   return success();

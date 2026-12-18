@@ -4,7 +4,6 @@
 #include "TritonToGraph/BlockBatching/BatchResult.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "llvm/ADT/DenseSet.h"
 namespace mlir::triton::cfg {
 unsigned getBatchIndexBitWidth(ModuleOp module);
 class BatchAnalyzer {
@@ -59,9 +58,7 @@ public:
       : function(function), workspace(workspace), indexBits(indexBits) {}
   BatchResult<std::shared_ptr<const BatchFacts>>
   collect(bool pointerRecurrences, Operation *fallbackLocation);
-  LogicalResult
-  analyzeVariation(int axis,
-                   const llvm::DenseSet<Operation *> &replicatedLoads = {});
+  LogicalResult analyzeVariation(int axis);
   BatchResult<bool> analyzeAggregation();
 };
 } // namespace mlir::triton::cfg

@@ -8,6 +8,27 @@ from triton.backends.ascend.block_batching_guard import RuntimeGuard
 
 pytestmark = pytest.mark.backend('native')
 
+
+@pytest.mark.parametrize('operands', ['%v, %second', '%v, %v', '%second, %second'])
+def test_opaque_reads_must_all_reach_the_terminal_store(tmp_path, operands):
+    source = pointwise(0).replace(
+        '%xa = tt.addptr %xp, %idx', '''%opaque = arith.xori %idx, %nv : tensor<4xi32>
+    %xa = tt.addptr %xp, %opaque''').replace(
+            '%result = arith.addf %v, %gv', f'''%second = tt.load %xa, %mask, %zero : tensor<4x!tt.ptr<f32>>
+    %result = arith.addf {operands}''')
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert module.verify()
+    if operands == '%v, %second':
+        assert report['compile_status'] == 'REWRITTEN', report
+        assert json.loads(report['guard_json'])['terminal_read_ids'] == [0, 1]
+    else:
+        assert report['reason'] == 'UNPROVEN_MEMORY_NONINTERFERENCE', report
+        assert report['operation'] == 'tt.load'
+        assert not report['guard_json'] and str(module) == before
+
+
 # Rectangular masks and shared origins
 
 

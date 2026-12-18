@@ -8,8 +8,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 namespace mlir::triton::cfg {
-LogicalResult BatchAnalyzer::analyzeVariation(
-    int axis, const llvm::DenseSet<Operation *> &replicatedLoads) {
+LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
   workspace.beginVariationScope();
   unsigned budget = 8192;
   auto reject = [&](Operation *op, llvm::StringRef why) {
@@ -105,9 +104,14 @@ LogicalResult BatchAnalyzer::analyzeVariation(
         }
       bool varying = llvm::any_of(
           op.getOperands(), [&](Value v) { return workspace.isVarying(v); });
-      if (auto load = dyn_cast<triton::LoadOp>(op);
-          load && (load.getIsVolatile() || replicatedLoads.contains(&op)))
-        varying = true;
+      if (auto load = dyn_cast<triton::LoadOp>(op); load && !varying) {
+        const auto &ids = workspace.sourceIDsByOp();
+        auto it = ids.find(&op);
+        if (it == ids.end())
+          return reject(&op, "INVALID_BATCH_SOURCE_MAPPING");
+        varying = load.getIsVolatile() ||
+                  workspace.facts->access(it->second).deviceAddress;
+      }
       if (auto pid = dyn_cast<triton::GetProgramIdOp>(op))
         varying = static_cast<int>(pid.getAxis()) == axis;
       for (Value result : op.getResults())
