@@ -164,14 +164,17 @@ llvm::json::Value batchProofJSON(const BatchFacts &facts,
 
 // Refusal diagnostics are encoded on demand by the outer transaction. They
 // are never accepted as an execution contract or stored in a planning object.
-std::optional<std::string> encodeBatchPendingGuard(
-    const BatchFacts &facts, llvm::ArrayRef<BatchEffectObligation> effects,
-    llvm::ArrayRef<unsigned> terminalIDs, int axis, int64_t factor) {
+std::optional<std::string>
+encodeBatchPendingGuard(const BatchFacts &facts,
+                        llvm::ArrayRef<BatchEffectObligation> effects,
+                        llvm::ArrayRef<unsigned> terminalIDs, int axis,
+                        int64_t factor, const llvm::json::Object &extensions) {
   if (!BatchPlan::validEffects(facts, effects, terminalIDs))
     return std::nullopt;
-  return llvm::formatv(
-             "{0}", batchProofJSON(facts, effects, terminalIDs, axis, factor))
-      .str();
+  auto wire = batchProofJSON(facts, effects, terminalIDs, axis, factor);
+  for (const auto &entry : extensions)
+    (*wire.getAsObject())[entry.first.str()] = entry.second;
+  return llvm::formatv("{0}", wire).str();
 }
 
 BatchResult<std::string> encodeBatchGuard(const BatchAppliedRewrite &applied) {

@@ -366,6 +366,18 @@ for _ in range(20):
         self.assertEqual(result["status"], "TTIR_MODEL_UNSUPPORTED")
 
 
+def test_compiled_binary_digest_binds_the_returned_bytes(monkeypatch):
+    from triton.backends.ascend import compiler
+    metadata = dict(block_batching=dict(guard=dict(plan_fingerprint='plan')))
+    monkeypatch.setattr(compiler, '_batching_backend_revision', lambda path: 'test')
+    monkeypatch.setattr(compiler, 'validate_compilation_result', lambda data: None)
+    with patch.object(Path, 'read_bytes', side_effect=[b'compiled']) as read:
+        data = compiler._finish_batch_compilation(metadata, SimpleNamespace(block_batching_backend_revision='test'),
+                                                  'compiler', 'kernel')
+    read.assert_called_once()
+    assert metadata['block_batching_binary_sha256'] == hashlib.sha256(data).hexdigest()
+
+
 def selection_report(factor=2):
     key = "unmerged" if factor == 1 else f"a0_f{factor}"
     return dict(
@@ -578,7 +590,7 @@ class TestRankedRecovery(unittest.TestCase):
         knobs.compilation.always_compile = False
 
     def run_selection(self, *, selected=4, decline=False, failure=None, arch="Ascend950", saved=None, binary_hit=True,
-                      baseline_error=None):
+                      baseline_error=None, compiled_axis=0):
         from triton.backends.ascend import block_auto as dispatch, block_batching_worker as worker
         backend = Mock(target=GPUTarget("npu", arch, 32))
         backend.parse_options.side_effect = lambda options: SimpleNamespace(block_batching_backend_revision="test", **
@@ -617,8 +629,10 @@ class TestRankedRecovery(unittest.TestCase):
             events.append("binary-hit" if cached_only else request.factor)
             if cached_only and not binary_hit:
                 return None
+            if not decline:
+                return SimpleNamespace(candidate=object(), block_batching=dict(selected_axis=compiled_axis))
             return SimpleNamespace(
-                candidate=None if decline else object(),
+                candidate=None,
                 block_batching=decline if isinstance(decline, dict) else dict(reason="VV_TARGET_RESOURCE_REJECTED"))
 
         contract = dict(grid=[256, 1, 1], arguments=dict(X=dict(kind="tensor")))
@@ -651,6 +665,17 @@ class TestRankedRecovery(unittest.TestCase):
         self.assertEqual(events, ["f1", "binary-hit"])
         self.assertEqual(result["selected_factor"], 2)
         saved.store.assert_not_called()
+
+    def test_automatic_axis_must_match_the_cached_binary(self):
+        record = selection_report()
+        record['selection']['candidates']['a0_f2']['requested_axis'] = -1
+        record['plan']['candidates'][0]['axis'] = -1
+        saved = Mock(load=lambda: record)
+        selection, events = self.run_selection(saved=saved, compiled_axis=2)
+        self.assertEqual(events, ['f1', 'binary-hit'])
+        self.assertEqual(selection['selected_factor'], 1)
+        self.assertEqual(selection['compile_rejections'][0]['reason'], 'CANDIDATE_LAYOUT_MISMATCH')
+        self.assertEqual(record['selection']['factor'], 2)
 
     def test_evicted_binary_uses_saved_ttir_without_reselection(self):
         saved = Mock(load=lambda: selection_report())

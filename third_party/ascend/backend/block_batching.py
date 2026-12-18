@@ -14,7 +14,7 @@ import math
 import os
 import threading
 
-IMPLEMENTATION_VERSION = 57
+IMPLEMENTATION_VERSION = 58
 
 
 # Requests and the execution state owned by each compiled candidate.
@@ -527,9 +527,8 @@ class BatchKernel:
             report = deepcopy(report)
         self.request, self.block_batching = request, report
         self.positions = positions
-        from .block_batching_report import validate_vv_loop_contract
-        self._preserve_grid = (validate_vv_loop_contract(candidate.metadata._asdict())
-                               if candidate is not None else False)
+        # validated_candidate_report already checked this schedule against the exported grid.
+        self._preserve_grid = candidate is not None and report.get("vv_lowering") == "sequential_iterations_v1"
         self._contract = (ExecutionContract.from_validated_candidate(
             candidate, request, report, positions, self._preserve_grid) if candidate is not None else None)
         # Legacy performance diagnostics inspect this evaluator. Dispatch and

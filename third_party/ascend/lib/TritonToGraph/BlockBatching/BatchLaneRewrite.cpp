@@ -1,6 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
-#include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchLoopTransform.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
@@ -12,142 +11,11 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton::cfg {
 namespace {
-// Recover a pointer recurrence's affine address without carrying a complete
-// tensor of offsets into the consumer. Only an exact, constant-splat addptr
-// backedge qualifies. Unknown or conditional updates retain their old form.
-Value rebuildCVPointerRecurrence(Value argument, Value initial, Value yielded,
-                                 scf::ForOp loop, IRRewriter &rewriter) {
-  if (!isa<triton::PointerType>(getElementTypeOrSelf(argument.getType())))
-    return {};
-  auto update = yielded.getDefiningOp<triton::AddPtrOp>();
-  if (!update || update.getPtr() != argument)
-    return {};
-  Value offset = update.getOffset();
-  while (Operation *op = offset.getDefiningOp()) {
-    if (!isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp>(op))
-      break;
-    offset = op->getOperand(0);
-  }
-  auto constant = offset.getDefiningOp<arith::ConstantOp>();
-  if (!constant)
-    return {};
-  Attribute attr = constant.getValue();
-  if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
-    if (!dense.isSplat())
-      return {};
-    attr = dense.getSplatValue<Attribute>();
-  }
-  auto delta = dyn_cast<IntegerAttr>(attr);
-  if (!delta || delta.getValue().getBitWidth() > 64)
-    return {};
-  Type ivType = loop.getInductionVar().getType();
-  auto integer = dyn_cast<IntegerType>(ivType);
-  if (!ivType.isIndex() && (!integer || integer.getWidth() > 64))
-    return {};
-  OpBuilder::InsertionGuard guard(rewriter);
-  rewriter.setInsertionPointToStart(loop.getBody());
-  Location loc = update.getLoc();
-  auto asI64 = [&](Value value) -> Value {
-    if (ivType.isIndex())
-      return rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(),
-                                                 value);
-    if (integer.getWidth() < 64)
-      return rewriter.create<arith::ExtSIOp>(loc, rewriter.getI64Type(), value);
-    return value;
-  };
-  Value distance = rewriter.create<arith::SubIOp>(
-      loc, asI64(loop.getInductionVar()), asI64(loop.getLowerBound()));
-  // The accepted loop has a positive step. Unsigned distance also represents
-  // a signed range spanning zero without introducing signed-overflow flags.
-  Value iteration =
-      rewriter.create<arith::DivUIOp>(loc, distance, asI64(loop.getStep()));
-  Value advance = rewriter.create<arith::ConstantIntOp>(
-      loc, delta.getValue().getSExtValue(), 64);
-  Value displacement = rewriter.create<arith::MulIOp>(loc, iteration, advance);
-  // Repeated i32 addptr deltas are sign-extended for each pointer addition.
-  // Accumulate in i64, not i32: truncating the total could change an address
-  // after crossing 2 Gi elements even though each individual delta fits i32.
-  if (auto tensor = dyn_cast<RankedTensorType>(initial.getType()))
-    displacement = rewriter.create<triton::SplatOp>(
-        loc, RankedTensorType::get(tensor.getShape(), rewriter.getI64Type()),
-        displacement);
-  return rewriter.create<triton::AddPtrOp>(loc, initial.getType(), initial,
-                                           displacement);
-}
-
-// Reindex a pure address/predicate DAG, not a tensor-of-pointers transpose sent
-// to the memory converter. Expand-dimension axes are permuted with their
-// coordinates. A failed construction is discarded by the transactional outer
-// rewrite.
-Value permuteAddress(Value value, ArrayRef<int32_t> order, IRRewriter &rewriter,
-                     unsigned &budget) {
-  auto type = dyn_cast<RankedTensorType>(value.getType());
-  if (!type)
-    return value;
-  if (type.getRank() != static_cast<int>(order.size()) || !budget)
-    return {};
-  --budget;
-  if (llvm::all_of(llvm::enumerate(order), [](auto entry) {
-        return entry.index() == static_cast<unsigned>(entry.value());
-      }))
-    return value;
-  Operation *op = value.getDefiningOp();
-  if (!op || op->getNumResults() != 1)
-    return {};
-  SmallVector<int64_t> shape;
-  for (int axis : order)
-    shape.push_back(type.getDimSize(axis));
-  auto target = RankedTensorType::get(shape, type.getElementType());
-  if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
-    auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
-    if (!dense || !dense.isSplat())
-      return {};
-    return rewriter.create<arith::ConstantOp>(op->getLoc(), target,
-                                              dense.reshape(target));
-  }
-  if (auto trans = dyn_cast<triton::TransOp>(op)) {
-    SmallVector<int32_t> composed;
-    for (int axis : order)
-      composed.push_back(trans.getOrder()[axis]);
-    return permuteAddress(trans.getSrc(), composed, rewriter, budget);
-  }
-  SmallVector<Value> operands;
-  NamedAttrList attrs(op->getAttrs());
-  if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
-    int oldAxis = expand.getAxis();
-    SmallVector<int32_t> sourceOrder;
-    for (auto [index, axis] : llvm::enumerate(order)) {
-      if (axis == oldAxis)
-        attrs.set("axis", rewriter.getI32IntegerAttr(index));
-      else
-        sourceOrder.push_back(axis - (axis > oldAxis));
-    }
-    operands.push_back(
-        permuteAddress(expand.getSrc(), sourceOrder, rewriter, budget));
-  } else {
-    if (!isa<triton::SplatOp, triton::BroadcastOp, triton::AddPtrOp,
-             arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
-             arith::RemSIOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp,
-             arith::CmpIOp, arith::AndIOp>(op))
-      return {};
-    for (Value operand : op->getOperands())
-      operands.push_back(permuteAddress(operand, order, rewriter, budget));
-  }
-  if (llvm::any_of(operands, [](Value operand) { return !operand; }))
-    return {};
-  OperationState state(op->getLoc(), op->getName());
-  state.addOperands(operands);
-  state.addTypes(target);
-  state.addAttributes(attrs.getAttrs());
-  return rewriter.create(state)->getResult(0);
-}
-
 // Emit the plan into its private function. Traversal and bindings live here;
 // the emitter never selects an axis, a schedule, or a fallback strategy.
 class LaneEmitter {
@@ -157,7 +25,8 @@ class LaneEmitter {
   Operation *pidSource;
   scf::ForOp programLoopOp;
   unsigned originalArgCount;
-  bool cv, maskedBatch;
+  bool cv;
+  const MatrixLanes *matrix;
   int axis;
   int64_t lanes;
   IRRewriter rewriter;
@@ -177,12 +46,12 @@ public:
   LaneEmitter(triton::FuncOp function, BatchRewriteWorkspace &workspace,
               const BatchPlan &plan, Operation *pidSource,
               scf::ForOp programLoopOp, unsigned originalArgCount,
-              bool maskedBatch)
+              const MatrixLanes *matrix)
       : function(function), workspace(workspace), plan(plan),
         pidSource(pidSource), programLoopOp(programLoopOp),
         originalArgCount(originalArgCount),
-        cv(plan.strategy() == BatchStrategy::MatrixBatch),
-        maskedBatch(maskedBatch), axis(plan.axis()), lanes(plan.factor()),
+        cv(plan.strategy() == BatchStrategy::MatrixBatch), matrix(matrix),
+        axis(plan.axis()), lanes(plan.factor()),
         rewriter(function.getContext()), loc(function.getLoc()),
         i32(rewriter.getI32Type()), i64(rewriter.getI64Type()),
         lane32(RankedTensorType::get({lanes}, i32)) {}
@@ -444,9 +313,9 @@ private:
          llvm::zip(loop.getRegionIterArgs(), created.getRegionIterArgs(), init,
                    loop.getYieldedValues())) {
       Value mapped = to;
-      if (maskedBatch)
-        if (Value affine = rebuildCVPointerRecurrence(from, initial, yielded,
-                                                      created, rewriter))
+      if (matrix)
+        if (Value affine = matrix->pointerRecurrence(from, initial, yielded,
+                                                     created, rewriter))
           mapped = affine;
       workspace.bindGenerated(from, mapped, workspace.isVarying(from));
     }
@@ -569,8 +438,8 @@ private:
         return success();
       }
     Operation *replacement = nullptr;
-    if (maskedBatch && isSelectedProgramDivision(op, axis))
-      replacement = emitProgramDivision(op);
+    if (int64_t period = matrix ? matrix->periods.lookup(op) : 0)
+      replacement = matrix->division(op, period, folded, lane, rewriter);
     else if (auto cast = dyn_cast<triton::IntToPtrOp>(op)) {
       if (failed(emitPointer(cast, var, replacement)))
         return failure();
@@ -614,24 +483,6 @@ private:
     }
 
     return success();
-  }
-
-  Operation *emitProgramDivision(Operation *op) {
-    // p = g*F + u, 0 <= u < F, H > 0 and F divides H. Therefore
-    // floor(p/H) = floor(g*F/H), p%H = (g*F)%H + u. The full-group
-    // grid contract bounds p by INT32_MAX, so signed arithmetic cannot
-    // wrap. Keep the quotient scalar and the remainder unit-strided;
-    // tensor div/rem would hide that stride and force per-lane DMA loops.
-    // Original byte-domain/mask proofs remain in original coordinates.
-    int64_t divisor = *programDivisor(op);
-    Value period = constant(i32, divisor);
-    if (isa<arith::DivSIOp>(op)) {
-      Value quotient = rewriter.create<arith::DivSIOp>(loc, folded, period);
-      return rewriter.create<triton::SplatOp>(loc, lane32, quotient);
-    }
-    Value remainder = rewriter.create<arith::RemSIOp>(loc, folded, period);
-    Value start = rewriter.create<triton::SplatOp>(loc, lane32, remainder);
-    return rewriter.create<arith::AddIOp>(loc, start, lane);
   }
 
   LogicalResult emitPointer(triton::IntToPtrOp intToPtr, bool var,
@@ -679,25 +530,19 @@ private:
   LogicalResult emitLoad(triton::LoadOp load, Operation *&replacement) {
     auto type = liftedType(load.getType());
     Value ptr = liftLike(load.getPtr(), type);
-    if (maskedBatch && type.getRank() == 3) {
-      const auto &ids = workspace.sourceIDsByOp();
-      auto id = ids.find(load);
-      if (id == ids.end())
-        return reject("CV_BATCH_LOAD_ACCESS_MISSING");
-      const auto &fact = plan.facts().accesses()[id->second];
-      unsigned budget = 4096;
-      auto stride = coordinateStride(fact.byteOffset, 0, budget);
-      if (stride && *stride == static_cast<int64_t>(fact.bytes))
-        return emitTransposedLoad(load, ptr, type, id->second, replacement);
+    if (matrix) {
+      auto reason = matrix->transposeLoad(
+          load, ptr, type, rewriter,
+          [&](Value v, Type t) { return lift(v, t); }, replacement);
+      if (!reason.empty())
+        return reject(reason);
+      if (replacement)
+        return success();
     }
     Value mask = memoryMask(load.getMask(), type);
-    Value other =
-        load.getOther()
-            ? lift(load.getOther(), type)
-            : rewriter.create<arith::ConstantOp>(
-                  loc, type,
-                  DenseElementsAttr::get(
-                      type, rewriter.getZeroAttr(type.getElementType())));
+    Value other = load.getOther() ? lift(load.getOther(), type)
+                                  : rewriter.create<arith::ConstantOp>(
+                                        loc, rewriter.getZeroAttr(type));
     replacement = rewriter.create<triton::LoadOp>(
         loc, ptr, mask, mask ? other : Value{}, load.getBoundaryCheck(),
         load.getPadding(), load.getCache(), load.getEvict(),
@@ -705,43 +550,6 @@ private:
     if (auto marker = load->getAttr("was_bool_to_int8"))
       replacement->setAttr("was_bool_to_int8", marker);
 
-    return success();
-  }
-
-  // The packaged backend miscompiles a per-lane transpose assembled by
-  // insert_slice before batch MMA. Materialize the entire contiguous
-  // batch first, then transpose the last two tensor axes once. This is
-  // an exact permutation of the original addresses, independent of F.
-
-  LogicalResult emitTransposedLoad(triton::LoadOp load, Value ptr,
-                                   RankedTensorType type, unsigned id,
-                                   Operation *&replacement) {
-    if (load.getIsVolatile())
-      return reject("CV_BATCH_VOLATILE_TRANSPOSE_NOT_VALIDATED");
-    SmallVector<int32_t> order{0, 2, 1};
-    unsigned budget = 4096;
-    Value reordered = permuteAddress(ptr, order, rewriter, budget);
-    if (!reordered)
-      return reject("CV_BATCH_LOAD_LAYOUT_NOT_PROVEN");
-    Value mask, other;
-    if (load.getMask()) {
-      auto maskType =
-          RankedTensorType::get(type.getShape(), rewriter.getI1Type());
-      mask = permuteAddress(lift(load.getMask(), maskType), order, rewriter,
-                            budget);
-      if (load.getOther())
-        other = permuteAddress(lift(load.getOther(), type), order, rewriter,
-                               budget);
-      if (!mask || (load.getOther() && !other))
-        return reject("CV_BATCH_MASK_LAYOUT_NOT_PROVEN");
-    }
-    auto loaded = rewriter.create<triton::LoadOp>(
-        loc, reordered, mask, other, load.getBoundaryCheck(), load.getPadding(),
-        load.getCache(), load.getEvict(), false);
-    replacement = rewriter.create<triton::TransOp>(
-        loc, type, loaded, rewriter.getDenseI32ArrayAttr(order));
-
-    workspace.semanticAccesses[id] = loaded;
     return success();
   }
 
@@ -786,14 +594,14 @@ private:
 };
 } // namespace
 
-BatchRewrite::Result BatchRewrite::lowerLanes(bool maskedBatch) {
+BatchRewrite::Result BatchRewrite::lowerLanes(const MatrixLanes *matrix) {
   report.selectedAxis = axis;
   report.laneWidth = request.factor;
   if (failed(addProgramGridHiddenExtentArguments(function, 3)))
     return reject("HIDDEN_ARGUMENT_CONFLICT");
 
   auto group = LaneEmitter(function, workspace, *plan, pidSources[axis],
-                           programLoopOp, originalArgCount, maskedBatch)
+                           programLoopOp, originalArgCount, matrix)
                    .emit(originals);
   if (!group.hasValue()) {
     if (group.status() == decltype(group)::Status::InternalError)
@@ -801,6 +609,6 @@ BatchRewrite::Result BatchRewrite::lowerLanes(bool maskedBatch) {
     applyBatchDiagnostic(report, group.diagnostic());
     return std::move(report);
   }
-  return finalizeLanes(std::move(group).takeValue(), maskedBatch);
+  return finalizeLanes(std::move(group).takeValue(), matrix != nullptr);
 }
 } // namespace mlir::triton::cfg

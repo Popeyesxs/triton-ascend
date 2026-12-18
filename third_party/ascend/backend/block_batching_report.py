@@ -65,7 +65,10 @@ def admit_batch_rewrite(report, opt, layout_policy, batch_source):
     report["layout"] = json.loads(report.pop("layout_json"))
     report["layout"].update(requested_policy=opt.block_batching_layout, selected_policy=layout_policy)
     report["guard"] = json.loads(report.pop("guard_json"))
-    report["guard"]["axis"] = report["selected_axis"]
+    # Check the native mapping before signing it, without overwriting its axis.
+    if (report["guard"].get("axis") != report["selected_axis"]
+            or report["guard"].get("factor") != opt.block_batching_factor):
+        raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
     if report.get("cv_lowering") in CV_MASKED_BATCH_LOWERINGS:
         report["guard"]["require_same_fractal_bounds"] = True
         from .block_batching_guard import static_cv_mask_refusal
@@ -92,9 +95,7 @@ def _skip_vv_checks(report):
 
 
 def _row_rank(access):
-    shape = access.get("original_shape", [])
-    if shape is None or any(type(extent) is not int or extent <= 0 for extent in shape):
-        return None
+    shape = access["original_shape"]
     # Retain the existing distinction between scalar accesses and a
     # one-element row while ignoring singleton coordinate dimensions.
     return max(1, sum(extent != 1 for extent in shape)) if shape else 0
@@ -132,6 +133,10 @@ def vv_layout_refusal(report):
     accesses = report.get("layout", {}).get("accesses", [])
     if any(access.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED" for access in accesses):
         return "VV_SYMBOLIC_LAYOUT_NOT_PROVEN"
+    for access in accesses:
+        shape = access.get("original_shape")
+        if not isinstance(shape, list) or any(type(d) is not int or d <= 0 for d in shape):
+            raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
     if _has_independent_row_layout(report):
         return None
     operations = report.get("operations", {})
@@ -268,8 +273,39 @@ def validate_vv_loop_contract(metadata):
     return True
 
 
+def _validate_batch_grid(metadata, cv):
+    """Check the exported launch mapping both at compilation and after cache lookup."""
+    from .program_grid import ProgramGridContractError, normalize_program_grid_transforms
+    report = metadata["block_batching"]
+    guard = report.get("guard", {})
+    axis, requested = report.get("selected_axis"), report.get("requested_axis")
+    width = report.get("lane_width")
+    axes = (axis, requested, metadata.get("block_batching_axis"), guard.get("axis"))
+    factors = (width, report.get("requested_factor"), report.get("candidate_factor"),
+               metadata.get("block_batching_factor"), guard.get("factor"))
+    if (any(type(n) is not int for n in axes + factors) or axis not in (0, 1, 2) or axis != guard["axis"]
+            or requested not in (-1, axis) or requested != metadata["block_batching_axis"] or not 2 <= width <= 64
+            or any(n != width for n in factors)):
+        raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="validate")
+    if validate_vv_loop_contract(metadata):
+        return
+    mismatch = "CV_GRID_CONTRACT_MISMATCH" if cv else "VV_GRID_CONTRACT_MISMATCH"
+    try:
+        contract = normalize_program_grid_transforms(metadata.get("program_grid_transforms"))
+    except ProgramGridContractError as error:
+        raise BatchCompileError(mismatch, kind="InvalidArtifact", stage="validate") from error
+    # The v3 parser guarantees three original extents and a single ceil-div.
+    transform = contract["transforms"][0]
+    if contract["version"] != 3 or transform["axis"] != axis or transform["factor"] != width:
+        raise BatchCompileError(mismatch, kind="InvalidArtifact", stage="validate")
+    if (metadata.get("program_grid_mapping_applied") is not True
+            or any(metadata.get(key) is not False for key in ("row_coalescing_applied", "ptsm_cap_authorized"))
+            or metadata.get("coalesce_factor", 1) != 1):
+        raise BatchCompileError("CV_MAPPING_CONFLICT" if cv else "VV_MAPPING_CONFLICT", kind="InvalidArtifact",
+                                stage="validate")
+
+
 def _validate_cv_contract(metadata):
-    from .program_grid import normalize_program_grid_transforms
     report = metadata["block_batching"]
     full_tile_lowerings = ("rank3_full_tile_batch_v1", "rank3_full_tile_batch_v2")
     lowerings = {
@@ -319,15 +355,7 @@ def _validate_cv_contract(metadata):
             raise BatchCompileError("CV_MASKED_BATCH_DOT_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     if report.get("tail_policy") != "full_groups_only":
         raise BatchCompileError("CV_TAIL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
-    contract = normalize_program_grid_transforms(metadata.get("program_grid_transforms"))
-    expected = dict(order=0, kind="ceil_div", axis=report["selected_axis"], factor=report["lane_width"],
-                    persistent_coverage=False, grid_stride_abi_verified=False)
-    if (contract is None or contract["version"] != 3 or contract["hidden_extent_axes"] != [0, 1, 2]
-            or contract["transforms"] != [expected]):
-        raise BatchCompileError("CV_GRID_CONTRACT_MISMATCH", kind='InvalidArtifact', stage='validate')
-    if (metadata.get("program_grid_mapping_applied") is not True
-            or any(metadata.get(key) is not False for key in ("row_coalescing_applied", "ptsm_cap_authorized"))):
-        raise BatchCompileError("CV_MAPPING_CONFLICT", kind='InvalidArtifact', stage='validate')
+    _validate_batch_grid(metadata, cv=True)
     auto_blockify = metadata.get("auto_blockify_enabled")
     if auto_blockify is not False and auto_blockify is not True:
         raise BatchCompileError("CV_MAPPING_CONFLICT", kind='InvalidArtifact', stage='validate')
@@ -358,7 +386,7 @@ def validate_compilation_result(metadata):
         if decline is not None:
             return decline
     else:
-        validate_vv_loop_contract(metadata)
+        _validate_batch_grid(metadata, cv=False)
     metadata["block_batching"].update(
         compile_status="COMPILED_GUARDED",
         owner="block_batching",
@@ -385,7 +413,8 @@ def validated_candidate_report(candidate, request, implementation_version):
             or native_report.get("validation_policy") != (CV_VALIDATION_POLICY if cv else VALIDATION_POLICY)):
         raise BatchCompileError("CANDIDATE_VALIDATION_MISSING", kind='InvalidArtifact', stage='validate')
     if (native_report.get("implementation_version") != implementation_version
-            or native_report.get("lane_width") != request.factor):
+            or native_report.get("lane_width") != request.factor
+            or native_report.get("requested_axis") != request.axis):
         raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind='InvalidArtifact', stage='validate')
     if cv and native_report.get("tail_policy") != "full_groups_only":
         raise BatchCompileError("CV_CONTRACT_MISMATCH", kind='InvalidArtifact', stage='validate')
@@ -397,5 +426,5 @@ def validated_candidate_report(candidate, request, implementation_version):
     if (not validate_plan_binding(guard)
             or getattr(candidate.metadata, "block_batching_plan_sha256", None) != guard.get("plan_fingerprint")):
         raise BatchCompileError("CANDIDATE_PLAN_CHANGED", kind='InvalidArtifact', stage='validate')
-    validate_vv_loop_contract(candidate.metadata._asdict())
+    _validate_batch_grid(candidate.metadata._asdict(), cv)
     return dict(native_report)

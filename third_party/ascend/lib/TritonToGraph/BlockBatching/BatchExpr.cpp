@@ -5,6 +5,10 @@
 // changes. Depending only on <memory>, not MLIR or JSON, lets legality tests
 // avoid the full Triton/GPU dependency chain.
 namespace mlir::triton::cfg {
+bool BatchExpr::contains(const BatchExprRef &e, Kind kind, int64_t id) {
+  return e && ((e->kind == kind && (id < 0 || e->value == id)) ||
+               contains(e->lhs, kind, id) || contains(e->rhs, kind, id));
+}
 BatchExprRef BatchExpr::leaf(Kind kind, int64_t value, unsigned bits,
                              int64_t extent) {
   return std::make_shared<BatchExpr>(

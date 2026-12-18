@@ -531,6 +531,15 @@ def test_only_marked_launcher_abi_mismatch_selects_baseline(bundle_environment, 
         assert env.wrapper.candidate is env.candidate
 
 
+@pytest.mark.parametrize('shape', [None, '4', {}, [0], [-1], [True], [1.0]])
+def test_malformed_vv_shape_is_not_a_scalar_or_a_proven_row(shape):
+    access = dict(action='Keep', rewritten=False, mask_class='independent_axes', original_shape=shape)
+    report = dict(owner='block_batching', cv_mode='disabled', lane_width=2, layout=dict(accesses=[access]),
+                  operations={'tt.load': 1, 'tt.store': 1})
+    with pytest.raises(worker.BatchCompileError, match='CANDIDATE_LAYOUT_MISMATCH'):
+        report_module.vv_layout_refusal(report)
+
+
 def test_report_validation_returns_capability_value_or_raises_internal_error():
     report = importlib.import_module(PACKAGE + '.block_batching_report')
     unsupported = dict(block_batching={'cv_mode': 'disabled'}, mix_mode='aic', workspace_size=0)

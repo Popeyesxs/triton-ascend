@@ -474,21 +474,18 @@ BatchRewrite::Result BatchRewrite::checkLoops(bool fuseControlFlow) {
 
   logicalAxis = std::move(legality).takeValue();
 
-  if (request.cv)
-    return rewriteCV(fuseControlFlow);
-  if (failed(planEffects()))
+  if (!request.cv && failed(planEffects()))
     return reject("UNPROVEN_MEMORY_NONINTERFERENCE");
-  auto result = rewriteVV();
-  // A decline may occur before or after the plan takes the obligations.
-  // Neither form of this diagnostic guard is executable.
-  if (succeeded(result) && result->status != "REWRITTEN") {
-    auto guard = plan
-                     ? encodeBatchPendingGuard(plan->facts(), plan->effects(),
-                                               plan->terminalReads(),
-                                               plan->axis(), plan->factor())
-                     : encodeBatchPendingGuard(*workspace.facts, pendingEffects,
-                                               pendingTerminalReads, axis,
-                                               request.factor);
+  auto result = request.cv ? rewriteCV(fuseControlFlow) : rewriteVV();
+  // Before acceptance the candidate owns the obligations. After acceptance
+  // the immutable plan owns them. Declines retain diagnostic evidence only.
+  if (succeeded(result) && result->status == "REJECTED" && effectsPlanned) {
+    auto guard = encodeBatchPendingGuard(
+        *workspace.facts,
+        plan ? plan->effects()
+             : ArrayRef<BatchEffectObligation>(pendingEffects),
+        plan ? plan->terminalReads() : ArrayRef<unsigned>(pendingTerminalReads),
+        axis, request.factor, matrixExtensions);
     if (!guard)
       return failure();
     result->guardJSON = std::move(*guard);
@@ -535,6 +532,7 @@ LogicalResult BatchRewrite::planEffects() {
     }
     llvm::append_range(pendingTerminalReads, opaqueReads);
   }
+  effectsPlanned = true;
   return success();
 }
 
@@ -633,7 +631,6 @@ BatchRewrite::Result BatchRewrite::rewriteSequential(scf::ForOp scheduledLoop) {
   report.vvLowering = "sequential_iterations_v1";
   report.selectedAxis = plan->axis();
   report.laneWidth = plan->factor();
-  report.layoutJSON = serializeBatchLayouts(plan->layouts());
   if (failed(markBatchEffects(workspace.sourceAccesses())))
     return module.emitError("missing source VV effect"), failure();
   workspace.invalidateSource();
@@ -697,12 +694,10 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
           function, workspace, *plan, layoutResults, group, originalArgCount)))
     return failure();
   workspace.invalidateGenerated();
-  report.layoutJSON =
-      serializeBatchLayoutResults(plan->layouts(), layoutResults);
 
   if (request.cv)
     return publish(BatchRewriteFinalizer::matrixLanes(
-        module, plan, originalArgCount, report.guardJSON,
+        module, plan, originalArgCount, std::move(matrixExtensions),
         std::move(layoutResults)));
   return publish(BatchRewriteFinalizer::programLanes(
       module, plan, originalArgCount, std::move(layoutResults)));
@@ -713,7 +708,10 @@ BatchRewrite::Result
 BatchRewrite::publish(BatchResult<BatchAppliedRewrite> applied) {
   if (!applied.hasValue())
     return module.emitError(applied.diagnostic().reason), failure();
-  auto encoded = encodeBatchGuard(std::move(applied).takeValue());
+  auto verified = std::move(applied).takeValue();
+  report.layoutJSON = serializeBatchLayoutResults(verified.plan().layouts(),
+                                                  verified.layouts());
+  auto encoded = encodeBatchGuard(verified);
   if (!encoded.hasValue())
     return module.emitError(encoded.diagnostic().reason), failure();
   report.guardJSON = std::move(encoded).takeValue();

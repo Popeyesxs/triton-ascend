@@ -46,18 +46,18 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::sequentialIterations(
 }
 BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::matrixLanes(
     ModuleOp module, std::shared_ptr<const BatchPlan> plan,
-    unsigned originalArgCount, StringRef matrixGuard,
+    unsigned originalArgCount, llvm::json::Object extensions,
     SmallVector<BatchLayoutResult, 0> layouts) {
   return createChecked(module, std::move(plan), originalArgCount,
                        std::move(layouts), BatchVerification::StructuredMatrix,
-                       BatchSchedule::ProgramLanes, matrixGuard);
+                       BatchSchedule::ProgramLanes, std::move(extensions));
 }
 
 BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
     ModuleOp module, std::shared_ptr<const BatchPlan> plan,
     unsigned originalArgCount, SmallVector<BatchLayoutResult, 0> layouts,
     BatchVerification verification, BatchSchedule schedule,
-    StringRef matrixGuard) {
+    llvm::json::Object extensions) {
   using Result = BatchResult<BatchAppliedRewrite>;
   auto fail = [](StringRef reason) {
     return Result::error({reason.str(), "finalize", {}, {}, {}, {}});
@@ -102,19 +102,10 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
       return fail("invalid finalized batch grid transform");
   }
   llvm::SmallVector<BatchMappedEffect, 0> mappings;
-  llvm::json::Object extensions;
   if (matrix) {
-    auto parsed = llvm::json::parse(matrixGuard);
-    if (!parsed) {
-      llvm::consumeError(parsed.takeError());
-      return fail("invalid matrix guard extensions");
-    }
-    auto *object = parsed->getAsObject();
-    if (!object)
-      return fail("invalid matrix guard extensions");
-    for (auto &entry : *object)
-      if (entry.first.str().compare(0, 3, "cv_") == 0)
-        extensions[entry.first.str()] = std::move(entry.second);
+    for (const auto &entry : extensions)
+      if (!StringRef(entry.first).starts_with("cv_"))
+        return fail("invalid matrix guard extension");
   } else {
     // Source memory policy is authoritative even after the original IR is gone.
     const auto &facts = plan->facts();

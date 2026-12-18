@@ -32,12 +32,6 @@ E toBatchExpr(const Coefficient &c) {
   return result;
 }
 
-bool contains(E e, K::Kind kind, int64_t id = -1) {
-  if (!e)
-    return false;
-  return (e->kind == kind && (id < 0 || e->value == id)) ||
-         contains(e->lhs, kind, id) || contains(e->rhs, kind, id);
-}
 void conjuncts(E mask, SmallVectorImpl<E> &out) {
   if (!mask)
     return;
@@ -94,8 +88,8 @@ bool rangeGroup(E e, ArrayRef<int64_t> axes) {
 // into the overload set through ADL.
 bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
                           BatchLayoutPlan &plan) {
-  if (predicate->kind != K::SLT || contains(predicate->rhs, K::Coordinate) ||
-      contains(predicate->rhs, K::Program))
+  if (predicate->kind != K::SLT || K::contains(predicate->rhs, K::Coordinate) ||
+      K::contains(predicate->rhs, K::Program))
     return false;
   unsigned budget = 256;
   auto form =
@@ -240,21 +234,21 @@ const char *planAccess(const BatchFacts::Access &fact, int64_t factor,
   bool bound = false, unknown = false;
   for (const auto &predicate : predicates) {
     unknown |= predicate->kind == K::Unknown;
-    if (contains(predicate, K::Program, axis)) {
+    if (K::contains(predicate, K::Program, axis)) {
       if (bound || !bindProgramDirection(predicate, fact, plan))
         unknown = true;
       else
         bound = true;
     }
   }
-  if (!contains(fact.byteOffset, K::Program, axis)) {
+  if (!K::contains(fact.byteOffset, K::Program, axis)) {
     plan.maskClass = "shared";
     return "SHARED_ACCESS";
   }
   if (unknown)
     return "MASK_NOT_INTERVAL_OR_RECTANGLE";
   if (!bound) {
-    if (contains(fact.mask, K::Program, axis))
+    if (K::contains(fact.mask, K::Program, axis))
       return "DIRECTION_UNPROVEN";
     plan.maskClass = "independent_axes";
     return "ALREADY_STRUCTURED";
@@ -280,7 +274,7 @@ const char *planAccess(const BatchFacts::Access &fact, int64_t factor,
   });
   for (const auto &predicate : predicates)
     for (int64_t local : plan.localAxes)
-      if (contains(predicate, K::Coordinate, local))
+      if (K::contains(predicate, K::Coordinate, local))
         return "MASK_NOT_INTERVAL_OR_RECTANGLE";
   return planElementLayout(fact, *address, std::move(predicates), factor, plan);
 }
@@ -307,8 +301,8 @@ planBatchLayouts(const BatchRewriteWorkspace &scope, int axis, int64_t factor) {
     Operation *source = scope.sourceAccesses()[id];
     plan.controlFlowIndependent = isa<triton::FuncOp>(source->getParentOp()) &&
                                   !fact.deviceAddress && fact.byteOffset &&
-                                  !contains(fact.byteOffset, K::Unknown) &&
-                                  !contains(fact.mask, K::Unknown);
+                                  !K::contains(fact.byteOffset, K::Unknown) &&
+                                  !K::contains(fact.mask, K::Unknown);
     llvm::raw_string_ostream stream(plan.location);
     source->getLoc().print(stream);
     plan.reason = !fact.loopIDs.empty() && !fact.byteOffset
@@ -364,7 +358,9 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
          result.rewritten ? "strided_block_candidate" : "semantic"},
         {"symbolic_stride", plan.symbolic},
         {"element_stride", batchExprJSON(plan.elementStride)},
-        {"proof_scope", plan.needsLayoutGuard()
+        // Symbolic strides always require a proof. A shifted mask adds
+        // one only if the physical view was actually materialized.
+        {"proof_scope", plan.symbolic || result.projection
                             ? "original_and_layout_runtime_guard"
                             : "existing_guard_no_wrap"}});
   }

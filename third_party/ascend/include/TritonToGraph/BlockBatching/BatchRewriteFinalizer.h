@@ -18,7 +18,7 @@ public:
                        unsigned originalArgCount);
   static BatchResult<BatchAppliedRewrite>
   matrixLanes(ModuleOp module, std::shared_ptr<const BatchPlan> plan,
-              unsigned originalArgCount, StringRef matrixGuard,
+              unsigned originalArgCount, llvm::json::Object extensions,
               SmallVector<BatchLayoutResult, 0> layouts = {});
 
 private:
@@ -27,7 +27,7 @@ private:
                 unsigned originalArgCount,
                 SmallVector<BatchLayoutResult, 0> layouts,
                 BatchVerification verification, BatchSchedule schedule,
-                StringRef matrixGuard);
+                llvm::json::Object extensions);
 };
 } // namespace mlir::triton::cfg
 #endif

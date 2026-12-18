@@ -116,8 +116,7 @@ def test_dispatch_keeps_gate_order_and_schedule_grid(bundle_environment, monkeyp
         assert original_grid == grid
         return True, 'PROVEN_AT_RUNTIME'
 
-    report_module = importlib.import_module(PACKAGE + '.block_batching_report')
-    monkeypatch.setattr(report_module, 'validate_vv_loop_contract', lambda metadata: preserve)
+    env.report['vv_lowering'] = 'sequential_iterations_v1' if preserve else 'vector_lanes_v1'
     monkeypatch.setattr(guard_module, 'RuntimeGuard', lambda specification, factor: guard)
     env.wrapper = batching.BatchKernel(env.base, env.candidate, batching.BatchRequest(3, 0), env.report, [0, 1, 2, 3])
     env.wrapper._init_handles()
@@ -262,6 +261,84 @@ def _guard_spec(version, accesses):
             terminal_read_ids=[],
             obligations=[dict(access_id=i, rule='SupportedEffect', proof='byte_domain') for i in range(len(accesses))])
     return guard
+
+
+def _candidate_grid(kind, requested):
+    grouped, cv = kind == 'iterations', kind == 'cv'
+    guard = _guard_spec(3, [dict(root=0, offset=['const', 0, 64], mask=None, loops=[])])
+    guard['axis'] = 2
+    if grouped:
+        loop = dict(id=0, bits=32, lower=['const', 0, 32], upper=['const', 8, 32], step=['const', 1, 32])
+        guard['accesses'][0]['loops'].append(loop)
+        guard['loop_schedule'] = dict(version=1, kind='sequential_iterations_v1', grid_policy='preserve', factor=2,
+                                      loop=loop)
+    report = dict(implementation_version=batching.IMPLEMENTATION_VERSION, requested_axis=requested, selected_axis=2,
+                  lane_width=2, requested_factor=2, candidate_factor=2, guard=guard, cv_mode='disabled',
+                  vv_lowering='sequential_iterations_v1' if grouped else 'vector_lanes_v1')
+    if cv:
+        report.update(cv_mode='independent_batch_v1', cv_lowering='batched_matmul', vv_lowering='',
+                      tail_policy='full_groups_only')
+    grid = dict(
+        version=3, extent_source='runtime_original_grid', hidden_extent_axes=[0, 1, 2],
+        hidden_argument_order=['originalGridX', 'originalGridY', 'originalGridZ'], hidden_argument_types=['i32'] * 3,
+        transforms=[
+            dict(order=0, kind='ceil_div', axis=2, factor=2, persistent_coverage=False, grid_stride_abi_verified=False)
+        ])
+    return dict(block_batching=report, block_batching_factor=2, block_batching_axis=requested,
+                mix_mode='mix' if cv else 'aiv', auto_blockify_enabled=False, ptsm_cap_authorized=False,
+                row_coalescing_applied=False, program_grid_mapping_applied=not grouped,
+                program_grid_transforms=None if grouped else grid)
+
+
+@pytest.mark.parametrize('kind', ['lanes', 'iterations', 'cv'])
+@pytest.mark.parametrize('requested', [-1, 2])
+def test_compiled_grid_matches_request_and_guard(kind, requested):
+    reports = importlib.import_module(PACKAGE + '.block_batching_report')
+    metadata = _candidate_grid(kind, requested)
+    guard = metadata['block_batching']['guard']
+    guard_module.bind_plan(guard, 'input')
+    metadata.update(block_batching_plan_sha256=guard['plan_fingerprint'],
+                    block_batching_binary_sha256=hashlib.sha256(b'code').hexdigest())
+    assert reports.validate_compilation_result(metadata) is None
+    candidate = SimpleNamespace(metadata=namedtuple('Metadata', metadata)(**metadata), kernel=b'code')
+    request = batching.BatchRequest(2, requested)
+    assert reports.validated_candidate_report(candidate, request, batching.IMPLEMENTATION_VERSION)['selected_axis'] == 2
+    with pytest.raises(worker_module.BatchCompileError, match='CANDIDATE_LAYOUT_MISMATCH'):
+        reports.validated_candidate_report(candidate, batching.BatchRequest(2, 0), batching.IMPLEMENTATION_VERSION)
+    # Metadata can diverge after compilation without changing the binary or guard digest.
+    if kind == 'iterations':
+        metadata['program_grid_mapping_applied'] = True
+    else:
+        metadata['program_grid_transforms']['transforms'][0]['factor'] = 4
+    candidate.metadata = candidate.metadata._replace(**metadata)
+    with pytest.raises(worker_module.BatchCompileError, match='GRID_CONTRACT_MISMATCH'):
+        reports.validated_candidate_report(candidate, request, batching.IMPLEMENTATION_VERSION)
+
+
+@pytest.mark.parametrize('where,field,bad', [
+    ('metadata', 'program_grid_transforms', None),
+    ('metadata', 'program_grid_mapping_applied', False),
+    ('metadata', 'row_coalescing_applied', True),
+    ('metadata', 'ptsm_cap_authorized', True),
+    ('metadata', 'block_batching_factor', 4),
+    ('metadata', 'block_batching_axis', -1),
+    ('transform', 'axis', 1),
+    ('transform', 'factor', 4),
+    ('guard', 'axis', 0),
+    ('guard', 'factor', 4),
+    ('report', 'selected_axis', 0),
+    ('report', 'requested_axis', 1),
+    ('report', 'lane_width', 4),
+])
+def test_inconsistent_vv_grid_rejected_before_publication(where, field, bad):
+    reports = importlib.import_module(PACKAGE + '.block_batching_report')
+    metadata = _candidate_grid('lanes', 2)
+    report = metadata['block_batching']
+    dict(metadata=metadata, guard=report['guard'], report=report,
+         transform=metadata['program_grid_transforms']['transforms'][0])[where][field] = bad
+    with pytest.raises(worker_module.BatchCompileError, match='MISMATCH|MAPPING_CONFLICT'):
+        reports.validate_compilation_result(metadata)
+    assert 'compile_status' not in report
 
 
 @pytest.mark.parametrize('version', [1, 2, 3])

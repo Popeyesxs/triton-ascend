@@ -366,6 +366,17 @@ def test_row_vector_capture_blocks_pointwise_region(tmp_path, requested, selecte
     assert not json.loads(report['guard_json']).get('layout_checks')
 
 
+def test_semantic_loop_keeps_source_mask_proof(tmp_path):
+    from block_batching_test_utils import recurrent_ir
+    source = recurrent_ir()
+    planned = analyze(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(parse(tmp_path, source), 3, 0, 'semantic_only')
+    assert report['compile_status'] == 'REWRITTEN'
+    assert json.loads(report['layout_json'])['accesses'] == planned
+    assert planned[0]['proof_scope'] == 'existing_guard_no_wrap'
+    assert not json.loads(report['guard_json']).get('layout_checks')
+
+
 def test_division_repeated_slots_and_sibling_captures(tmp_path):
     # One value has two safe fills. The scale is captured by both branches
     # and its lane broadcast must dominate the use in each sibling block.

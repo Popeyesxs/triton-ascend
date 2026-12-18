@@ -85,11 +85,6 @@ jointScalarStoreEffects(triton::FuncOp function,
   }
   return effects;
 }
-bool hasUnknown(E expression) {
-  return expression &&
-         (expression->kind == K::Unknown || hasUnknown(expression->lhs) ||
-          hasUnknown(expression->rhs));
-}
 } // namespace
 
 bool BatchAnalyzer::spend(Value value) {
@@ -560,7 +555,8 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
         summaryUnavailable = true;
       }
     }
-    bool deviceAddress = summaryUnavailable || hasUnknown(base.offset);
+    bool deviceAddress =
+        summaryUnavailable || K::contains(base.offset, K::Unknown);
     if (deviceAddress) {
       base.offset = nullptr;
       base.checks.clear();

@@ -3,15 +3,25 @@
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_BATCH_REWRITE_H
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
+#include "mlir/IR/PatternMatch.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/Support/JSON.h"
 
 namespace mlir::triton::cfg {
 
-bool isSelectedProgramDivision(Operation *op, int axis);
-std::optional<int64_t> programDivisor(Operation *op);
-std::optional<int64_t> coordinateStride(BatchExprRef expr, int axis,
-                                        unsigned &budget);
+// Only the proven packed matrix path needs lane-specific address changes.
+struct MatrixLanes {
+  BatchRewriteWorkspace &workspace;
+  llvm::DenseMap<Operation *, int64_t> periods{};
+
+  Value pointerRecurrence(Value argument, Value initial, Value yielded,
+                          scf::ForOp loop, IRRewriter &r) const;
+  Operation *division(Operation *op, int64_t period, Value folded, Value lane,
+                      IRRewriter &r) const;
+  StringRef transposeLoad(triton::LoadOp load, Value ptr, RankedTensorType type,
+                          IRRewriter &r, function_ref<Value(Value, Type)> lift,
+                          Operation *&replacement) const;
+};
 
 // One candidate owns one sandbox. Source facts and the accepted plan outlive
 // the source IR. Generated values never cross a sandbox boundary.
@@ -31,7 +41,8 @@ private:
   SmallVector<BatchLayoutPlan, 0> sourceLayouts;
   SmallVector<BatchEffectObligation, 0> pendingEffects;
   SmallVector<unsigned, 0> pendingTerminalReads;
-  llvm::json::Object computation;
+  llvm::json::Object computation, matrixExtensions;
+  bool effectsPlanned = false;
   BatchRewriteReport report;
   triton::FuncOp function;
   Operation *diagnosticOp;
@@ -59,7 +70,7 @@ private:
   Result rewriteVV();
   Result rewriteSequential(scf::ForOp scheduledLoop);
   Result rewriteCV(bool fuseControlFlow);
-  Result lowerLanes(bool maskedBatch = false);
+  Result lowerLanes(const MatrixLanes *matrix = nullptr);
   Result finalizeLanes(Value group, bool maskedBatch);
   Result publish(BatchResult<BatchAppliedRewrite> applied);
 };

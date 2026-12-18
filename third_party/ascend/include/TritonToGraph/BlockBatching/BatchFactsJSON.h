@@ -22,9 +22,11 @@ namespace mlir::triton::cfg {
 llvm::json::Value batchEffectsJSON(const BatchFacts &facts);
 // Diagnostic-only pending proof; successful contracts require a finalized
 // rewrite.
-std::optional<std::string> encodeBatchPendingGuard(
-    const BatchFacts &facts, llvm::ArrayRef<BatchEffectObligation> effects,
-    llvm::ArrayRef<unsigned> terminalReads, int axis, int64_t factor);
+std::optional<std::string>
+encodeBatchPendingGuard(const BatchFacts &facts,
+                        llvm::ArrayRef<BatchEffectObligation> effects,
+                        llvm::ArrayRef<unsigned> terminalReads, int axis,
+                        int64_t factor, const llvm::json::Object &extensions);
 
 llvm::json::Value batchExprJSON(const BatchExprRef &expr);
 

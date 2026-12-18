@@ -50,6 +50,7 @@ struct BatchExpr {
   static bool isLiteral(const BatchExprRef &e, int64_t n) {
     return e && e->kind == Constant && e->value == n;
   }
+  static bool contains(const BatchExprRef &e, Kind kind, int64_t id = -1);
   static std::optional<int64_t> constant(const BatchExprRef &);
   static std::optional<std::pair<int64_t, int64_t>>
   rangeOf(const BatchExprRef &);

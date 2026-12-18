@@ -908,9 +908,11 @@ def _finish_batch_compilation(metadata, opt, npu_compiler_path, bin_path):
         decline = validate_compilation_result(metadata)
         if decline is not None:
             return decline
-        metadata["block_batching_binary_sha256"] = hashlib.sha256(Path(bin_path).read_bytes()).hexdigest()
+    binary = Path(bin_path).read_bytes()
+    if "block_batching" in metadata:
+        metadata["block_batching_binary_sha256"] = hashlib.sha256(binary).hexdigest()
         metadata["block_batching_plan_sha256"] = metadata["block_batching"]["guard"]["plan_fingerprint"]
-    return Path(bin_path).read_bytes()
+    return binary
 
 
 def try_compile_with_config(linalg: str, ub_config: Dict[str, Any], metadata: dict, opt) -> Tuple[bool, str]:
