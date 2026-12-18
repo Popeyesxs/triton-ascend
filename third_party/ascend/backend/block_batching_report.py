@@ -354,9 +354,9 @@ def _validate_cv_contract(metadata):
     if report.get("tail_policy") != "full_groups_only":
         raise BatchCompileError("CV_TAIL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     _validate_batch_grid(metadata, cv=True)
-    if metadata["auto_blockify_enabled"] and (
-            report.get("cv_lowering") not in CV_AUTO_BLOCKIFY_LOWERINGS or metadata.get("mix_mode") != "mix"
-            or metadata.get("has_auto_blockify_blacklist_op") is not False):
+    if metadata["auto_blockify_enabled"] and (report.get("cv_lowering") not in CV_AUTO_BLOCKIFY_LOWERINGS
+                                              or metadata.get("mix_mode") != "mix"
+                                              or metadata.get("has_auto_blockify_blacklist_op") is not False):
         return BatchDecline("CV_AUTO_BLOCKIFY_NOT_PROVEN", 'npubin')
     # v1 validates independent programs, not cross-program synchronization.
     # Standard MIX/AIC workspace and per-core CV synchronization are retained.

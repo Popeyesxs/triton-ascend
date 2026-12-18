@@ -12,8 +12,15 @@ pytestmark = pytest.mark.backend('native')
 
 
 @pytest.mark.parametrize('kind,depth,accepted', [
-    ('shared', 0, True), ('shared', 8, True), ('shared', 9, False), ('shared', 10, False), ('shared', 12, False),
-    ('diamond', 16, False), ('chain', 255, True), ('chain', 256, False), ('compare', 10, False),
+    ('shared', 0, True),
+    ('shared', 8, True),
+    ('shared', 9, False),
+    ('shared', 10, False),
+    ('shared', 12, False),
+    ('diamond', 16, False),
+    ('chain', 255, True),
+    ('chain', 256, False),
+    ('compare', 10, False),
 ])
 def test_mask_budget_counts_expanded_uses(tmp_path, kind, depth, accepted):
     if kind == 'compare':
@@ -24,8 +31,9 @@ def test_mask_budget_counts_expanded_uses(tmp_path, kind, depth, accepted):
     else:
         lines = ['%m0 = arith.constant dense<true> : tensor<4xi1>']
         if kind == 'diamond':
-            lines = ['%m0 = arith.cmpi slt, %idx, %nv : tensor<4xi32>',
-                     '%m1 = arith.cmpi slt, %range, %nv : tensor<4xi32>']
+            lines = [
+                '%m0 = arith.cmpi slt, %idx, %nv : tensor<4xi32>', '%m1 = arith.cmpi slt, %range, %nv : tensor<4xi32>'
+            ]
         for i in range(len(lines) - 1, depth):
             rhs = {'shared': i, 'diamond': i - 1, 'chain': 0}[kind]
             lines.append(f'%m{i + 1} = arith.andi %m{i}, %m{rhs} : tensor<4xi1>')

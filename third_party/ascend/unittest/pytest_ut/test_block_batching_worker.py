@@ -434,7 +434,7 @@ def test_binding_before_index_publish_and_listener_afterwards(bundle_environment
         mismatch = compiler.compile(env.base, {}, batching.BatchRequest(3, -1), [], cached_only=record is None)
         assert mismatch.candidate is None
         assert mismatch.block_batching == dict(reason='CANDIDATE_LAYOUT_MISMATCH', stage='bind',
-                                                failure_kind='InvalidArtifact')
+                                               failure_kind='InvalidArtifact')
         assert events == (['read released'] if record is None else [])
         events.clear()
     compiler.prepared = dict(report=dict(selected_axis=0))

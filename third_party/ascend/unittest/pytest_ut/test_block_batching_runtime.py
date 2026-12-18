@@ -310,8 +310,12 @@ def test_compiled_grid_matches_request_and_guard(kind, requested):
     invalid = SimpleNamespace(metadata=candidate.metadata._replace(block_batching=stale), kernel=b'code')
     with pytest.raises(worker_module.BatchCompileError, match='CANDIDATE_LAYOUT_MISMATCH'):
         reports.validated_candidate_report(invalid, request, batching.IMPLEMENTATION_VERSION)
-    for corrupt in ({'coalesce_axis': 0}, {'coalesce_grid_ceil_div': True}, {'coalesce_factor': True},
-                    {'auto_blockify_enabled': None}):
+    for corrupt in (
+        {'coalesce_axis': 0},
+        {'coalesce_grid_ceil_div': True},
+        {'coalesce_factor': True},
+        {'auto_blockify_enabled': None},
+    ):
         changed = dict(metadata, **corrupt)
         with pytest.raises(worker_module.BatchCompileError, match='MAPPING_CONFLICT|GRID_CONTRACT_MISMATCH'):
             reports.validate_compilation_result(changed)
