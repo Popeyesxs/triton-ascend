@@ -15,11 +15,10 @@ inline constexpr llvm::StringLiteral kBatchSafeInputAttr =
 bool needsBatchActiveMask(Operation *op, const BatchOpDescriptor &descriptor);
 
 // Rewrite a single-result leaf. Sanitize its lifted operands in place before
-// evaluation. A required lane mask must have the common shape and i1 elements.
-FailureOr<Operation *>
-rewriteBatchElementwise(Operation *op, const BatchOpDescriptor &descriptor,
-                        MutableArrayRef<Value> operands,
-                        RankedTensorType resultType, Value activeMask,
-                        IRRewriter &rewriter);
+// evaluation. Request the shared i1 lane mask only on the first unsafe slot.
+FailureOr<Operation *> rewriteBatchElementwise(
+    Operation *op, const BatchOpDescriptor &descriptor,
+    MutableArrayRef<Value> operands, RankedTensorType resultType,
+    function_ref<Value()> getActiveMask, IRRewriter &rewriter);
 } // namespace mlir::triton::cfg
 #endif

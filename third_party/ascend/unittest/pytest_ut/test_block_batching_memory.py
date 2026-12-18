@@ -338,7 +338,8 @@ def test_row_relative_vector_does_not_expand_unbridged_dataflow(tmp_path, calcul
 
 
 @pytest.mark.parametrize('requested,selected', [(-1, 0), (2, 2)])
-def test_row_vector_capture_blocks_pointwise_region(tmp_path, requested, selected):
+@pytest.mark.parametrize('out_operand', ['%branch', '%sv'], ids=['reverse-and-forward', 'forward-only'])
+def test_row_vector_capture_blocks_pointwise_region(tmp_path, requested, selected, out_operand):
     # The load has a same-block consumer and a use captured by a nested block.
     # Neither the source probe nor the semantic clone may widen just one path.
     calculation = '''%square = arith.mulf %v, %v : tensor<4xf32>
@@ -348,7 +349,7 @@ def test_row_vector_capture_blocks_pointwise_region(tmp_path, requested, selecte
     } else {
       scf.yield %sv : tensor<4xf32>
     }
-    %out = arith.addf %square, %branch : tensor<4xf32>'''
+    %out = arith.addf %square, RESULT : tensor<4xf32>'''.replace('RESULT', out_operand)
     module = parse(tmp_path, row_vector_ir(2, calculation))
     report = ascend.passes.ttir.rewrite_block_batching(module, 3, requested)
     assert report['compile_status'] == 'REWRITTEN', report
@@ -360,3 +361,37 @@ def test_row_vector_capture_blocks_pointwise_region(tmp_path, requested, selecte
     if requested == 2:
         assert all(plan['reason'] == 'EXPENSIVE_LAYOUT_BRIDGE' for plan in layouts), layouts
     assert not json.loads(report['guard_json']).get('layout_checks')
+
+
+def test_division_repeated_slots_and_sibling_captures(tmp_path):
+    # One value has two safe fills. The scale is captured by both branches
+    # and its lane broadcast must dominate the use in each sibling block.
+    calculation = '''%iv = arith.fptosi %v : tensor<4xf32> to tensor<4xi32>
+    %one = arith.constant dense<1> : tensor<4xi32>
+    %odd = arith.ori %iv, %one : tensor<4xi32>
+    %q = arith.divsi %odd, %odd : tensor<4xi32>
+    %qf = arith.sitofp %q : tensor<4xi32> to tensor<4xf32>
+    %cond = arith.cmpi slt, %n, %sx : i32
+    %out = scf.if %cond -> (tensor<4xf32>) {
+      %a = arith.addf %qf, %sv : tensor<4xf32>
+      scf.yield %a : tensor<4xf32>
+    } else {
+      %b = arith.subf %qf, %sv : tensor<4xf32>
+      scf.yield %b : tensor<4xf32>
+    }'''
+    module = parse(tmp_path, row_vector_ir(2, calculation))
+    report = ascend.passes.ttir.rewrite_block_batching(module, 3, 2, 'semantic_only')
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert module.verify()
+    selects, divisions = {}, []
+
+    def collect(op):
+        if op.get_name() == 'arith.select':
+            selects[op.get_result(0).id()] = tuple(op.get_operand(i).id() for i in range(3))
+        if op.get_name() == 'arith.divsi':
+            divisions.append((op.get_operand(0).id(), op.get_operand(1).id()))
+
+    module.walk(collect)
+    (dividend, divisor), = divisions
+    assert selects[dividend][:2] == selects[divisor][:2]
+    assert selects[dividend][2] != selects[divisor][2]

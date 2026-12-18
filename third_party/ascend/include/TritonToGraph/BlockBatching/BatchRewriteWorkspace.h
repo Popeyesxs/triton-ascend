@@ -99,18 +99,15 @@ public:
     return i == values.end() ? GeneratedBinding{} : i->second.generated;
   }
   Value lookupGenerated(Value v) const { return generatedBinding(v).value; }
-  // Every external operand must be rebound before clone() sees it. MLIR's
-  // default for an omitted entry would retain the original source Value.
-  std::optional<IRMapping> cloneOperands(Operation *op,
-                                         ValueRange captures = {}) const {
+  // An omitted entry would leave the original SSA value in the clone.
+  std::optional<IRMapping> cloneOperands(ValueRange inputs) const {
     IRMapping mapped;
-    for (ValueRange range : {ValueRange(op->getOperands()), captures})
-      for (Value v : range) {
-        Value generated = lookupGenerated(v);
-        if (!generated)
-          return std::nullopt;
-        mapped.map(v, generated);
-      }
+    for (Value input : inputs) {
+      Value value = lookupGenerated(input);
+      if (!value)
+        return std::nullopt;
+      mapped.map(input, value);
+    }
     return mapped;
   }
   void invalidateSource() {

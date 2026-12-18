@@ -335,6 +335,8 @@ private:
           false);
       return success();
     }
+    if (!isa<scf::YieldOp, scf::IfOp, scf::ForOp>(op))
+      return emitLeaf(op);
     for (Value operand : op->getOperands())
       if (!workspace.lookupGenerated(operand))
         return bindingError();
@@ -352,8 +354,6 @@ private:
       rewriter.create<scf::YieldOp>(loc, yielded);
       return success();
     }
-    if (!isa<scf::IfOp, scf::ForOp>(op))
-      return emitLeaf(op);
     auto resultTypes =
         llvm::map_to_vector(op->getResults(), [&](Value v) -> Type {
           return workspace.isVarying(v) ? Type(liftedType(v.getType()))
@@ -431,7 +431,6 @@ private:
           loc, arith::CmpIPredicate::slt, lower, upper);
       gate = rewriter.create<scf::IfOp>(loc, resultTypes, nonempty, true);
       for (Region &region : gate->getRegions())
-
         clearBlock(region.front());
       rewriter.setInsertionPointToEnd(&gate.getThenRegion().front());
     }
@@ -516,21 +515,45 @@ private:
                    : llvm::any_of(op->getOperands(), [&](Value value) {
                        return workspace.isVarying(value);
                      });
-    auto captures = op->getNumRegions() ? getBatchCombinerCaptures(op)
-                                        : SmallVector<Value>{};
-    for (Value capture : captures) {
-      if (!workspace.lookupGenerated(capture))
+    // Only validated operations reach emission. Keep mapping local to each
+    // clone, since clone also records results and nested block arguments.
+    const auto *descriptor =
+        var ? lookupBatchOp(op->getName().getStringRef()) : nullptr;
+    std::optional<IRMapping> inputs;
+    if (!var) {
+      inputs = workspace.cloneOperands(op->getOperands());
+      if (!inputs)
         return bindingError();
-      if (workspace.generatedBinding(capture).varying)
-        return reject("UNSUPPORTED_REGION_CAPTURE");
+    } else if ((descriptor && descriptor->model == BatchModel::Shape &&
+                !isa<triton::SplatOp>(op)) ||
+               isa<triton::ReduceOp, triton::ScanOp, triton::DotOp>(op)) {
+      // Preserve each operand's domain, including MxK, KxN and MxN for dot.
+      inputs.emplace();
+      for (Value operand : op->getOperands()) {
+        Value value = lift(operand, liftedType(operand.getType()));
+        if (!value)
+          return bindingError();
+        inputs->map(operand, value);
+      }
+    } else if (isa<triton::LoadOp, triton::StoreOp, triton::IntToPtrOp>(op)) {
+      for (Value operand : op->getOperands())
+        if (!workspace.lookupGenerated(operand))
+          return bindingError();
     }
-    if (var && (llvm::any_of(op->getOperandTypes(),
-                             [](Type type) {
-                               return getElementTypeOrSelf(type).isIndex();
-                             }) ||
-                llvm::any_of(op->getResultTypes(), [](Type type) {
-                  return getElementTypeOrSelf(type).isIndex();
-                })))
+    // Only validated reduce/scan leaves have regions. Their captures
+    // stay scalar even when the explicit tensor operands are lifted.
+    if (inputs && op->getNumRegions())
+      for (Value capture : getBatchCombinerCaptures(op)) {
+        auto binding = workspace.generatedBinding(capture);
+        if (!binding.value)
+          return bindingError();
+        if (binding.varying)
+          return reject("UNSUPPORTED_REGION_CAPTURE");
+        inputs->map(capture, binding.value);
+      }
+    auto index = [](Type type) { return getElementTypeOrSelf(type).isIndex(); };
+    if (var && (llvm::any_of(op->getOperandTypes(), index) ||
+                llvm::any_of(op->getResultTypes(), index)))
       return reject("VARYING_INDEX_NOT_IMPLEMENTED");
     // Every store must be lane-exclusive. The original-domain host proof also
     // checks axes not batched by this request.
@@ -539,9 +562,10 @@ private:
 
     if (var)
       if (auto splat = dyn_cast<triton::SplatOp>(op)) {
-        workspace.bindGenerated(
-            splat.getResult(),
-            lift(splat.getSrc(), liftedType(splat.getType())), true);
+        Value value = lift(splat.getSrc(), liftedType(splat.getType()));
+        if (!value)
+          return bindingError();
+        workspace.bindGenerated(splat.getResult(), value, true);
         return success();
       }
     Operation *replacement = nullptr;
@@ -550,12 +574,14 @@ private:
     else if (auto cast = dyn_cast<triton::IntToPtrOp>(op)) {
       if (failed(emitPointer(cast, var, replacement)))
         return failure();
-    } else if (!var || isa<triton::ReturnOp>(op)) {
-      auto operands = workspace.cloneOperands(op, captures);
-      if (!operands)
-        return bindingError();
-      replacement = rewriter.clone(*op, *operands);
-
+    } else if (!var) {
+      replacement = rewriter.clone(*op, *inputs);
+    } else if (inputs) {
+      auto results =
+          llvm::map_to_vector(op->getResultTypes(), [&](Type type) -> Type {
+            return liftedType(type);
+          });
+      replacement = cloneWithLaneAxis(op, results, *inputs, rewriter);
     } else if (auto load = dyn_cast<triton::LoadOp>(op)) {
       if (failed(emitLoad(load, replacement)))
         return failure();
@@ -567,7 +593,9 @@ private:
           loc, ptr, lift(store.getValue(), type), mask,
           store.getBoundaryCheck(), store.getCache(), store.getEvict());
 
-    } else if (failed(emitComputation(op, captures, replacement)))
+    } else if (!descriptor)
+      return reject("UNSUPPORTED_BATCH_OP");
+    else if (failed(emitComputation(op, *descriptor, replacement)))
       return failure();
 
     const auto &ids = workspace.sourceIDsByOp();
@@ -717,27 +745,9 @@ private:
     return success();
   }
 
-  LogicalResult emitComputation(Operation *op, ValueRange captures,
+  LogicalResult emitComputation(Operation *op,
+                                const BatchOpDescriptor &descriptor,
                                 Operation *&replacement) {
-    const auto &descriptor = *lookupBatchOp(op->getName().getStringRef());
-    if (descriptor.model == BatchModel::Shape ||
-        isa<triton::ReduceOp, triton::ScanOp, triton::DotOp>(op)) {
-      auto operands = workspace.cloneOperands(op, captures);
-      if (!operands)
-        return bindingError();
-      // Preserve each input domain (e.g. MxK, KxN, MxN for dot). Unary
-      // shape ops already consume a varying input with the lane prefix.
-      if (isa<triton::JoinOp, triton::ReduceOp, triton::ScanOp, triton::DotOp>(
-              op))
-        for (Value input : op->getOperands())
-          operands->map(input, lift(input, liftedType(input.getType())));
-      auto results =
-          llvm::map_to_vector(op->getResultTypes(), [&](Type type) -> Type {
-            return liftedType(type);
-          });
-      replacement = cloneWithLaneAxis(op, results, *operands, rewriter);
-      return success();
-    }
     if (op->getNumResults() != 1)
       return reject("UNSUPPORTED_RESULT_SCHEMA");
     if (descriptor.model != BatchModel::Elementwise &&
@@ -746,9 +756,10 @@ private:
     auto type = liftedType(op->getResult(0).getType());
     auto inputs = llvm::map_to_vector(
         op->getOperands(), [&](Value v) { return liftLike(v, type); });
-    Value mask = needsBatchActiveMask(op, descriptor) ? liveFor(type) : Value{};
-    auto result =
-        rewriteBatchElementwise(op, descriptor, inputs, type, mask, rewriter);
+    if (llvm::is_contained(inputs, Value{}))
+      return bindingError();
+    auto result = rewriteBatchElementwise(
+        op, descriptor, inputs, type, [&] { return liveFor(type); }, rewriter);
     if (failed(result))
       return bindingError("missing active mask for an inactive lane");
     replacement = *result;

@@ -3,7 +3,6 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/IRMapping.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -57,16 +56,18 @@ bool needsBatchActiveMask(Operation *op, const BatchOpDescriptor &descriptor) {
   });
 }
 
-FailureOr<Operation *>
-rewriteBatchElementwise(Operation *op, const BatchOpDescriptor &descriptor,
-                        MutableArrayRef<Value> operands,
-                        RankedTensorType resultType, Value activeMask,
-                        IRRewriter &rewriter) {
+FailureOr<Operation *> rewriteBatchElementwise(
+    Operation *op, const BatchOpDescriptor &descriptor,
+    MutableArrayRef<Value> operands, RankedTensorType resultType,
+    function_ref<Value()> getActiveMask, IRRewriter &rewriter) {
   Location loc = op->getLoc();
+  Value activeMask;
   for (auto [index, operand] : llvm::enumerate(operands)) {
     auto fill = inactiveFill(op, descriptor, index);
     if (fill == InactiveFill::Preserve)
       continue;
+    if (!activeMask)
+      activeMask = getActiveMask();
     if (!activeMask)
       return failure();
     // Selecting the result is too late for division, shifts and FP-to-int.
@@ -94,11 +95,10 @@ rewriteBatchElementwise(Operation *op, const BatchOpDescriptor &descriptor,
     return rewriter.create<arith::AddIOp>(loc, quotient, increment)
         .getOperation();
   }
-  // Preserve the existing last binding for repeated SSA operands, including
-  // slots with different safe inputs. ceildivui above uses each slot directly.
-  IRMapping mapping;
-  mapping.map(op->getOperands(), operands);
-  Operation *result = rewriter.cloneWithoutRegions(*op, mapping);
+  // IRMapping is keyed by Value. For divsi %x, %x the inactive dividend
+  // and divisor must still receive different replacements (zero and one).
+  Operation *result = rewriter.cloneWithoutRegions(*op);
+  result->setOperands(operands);
   result->getResult(0).setType(resultType);
   return result;
 }

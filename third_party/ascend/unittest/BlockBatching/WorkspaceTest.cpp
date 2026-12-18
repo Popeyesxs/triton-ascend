@@ -23,7 +23,7 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   BatchRewriteWorkspace workspace;
   EXPECT_FALSE(workspace.loopID(op));
   EXPECT_FALSE(workspace.aggregation(source));
-  EXPECT_FALSE(workspace.cloneOperands(op));
+  EXPECT_FALSE(workspace.cloneOperands(op->getOperands()));
   workspace.recordLoop(op, 0);
   workspace.recordAccess(op);
   EXPECT_EQ(workspace.loopID(op), 0u);
@@ -41,14 +41,14 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   ASSERT_TRUE(domain);
   EXPECT_TRUE(domain->first.none());
   EXPECT_TRUE(domain->second);
-  auto operands = workspace.cloneOperands(op);
+  auto operands = workspace.cloneOperands(op->getOperands());
   ASSERT_TRUE(operands);
   EXPECT_EQ(operands->lookupOrNull(source), replacement);
-  EXPECT_FALSE(workspace.cloneOperands(op, {replacement}));
+  EXPECT_FALSE(workspace.cloneOperands({source, replacement}));
 
   workspace.invalidateGenerated();
   EXPECT_FALSE(workspace.lookupGenerated(source));
-  EXPECT_FALSE(workspace.cloneOperands(op));
+  EXPECT_FALSE(workspace.cloneOperands(op->getOperands()));
   EXPECT_TRUE(workspace.aggregation(source));
   EXPECT_EQ(workspace.loopID(op), 0u);
 
@@ -57,7 +57,7 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   EXPECT_FALSE(workspace.loopID(op));
   EXPECT_FALSE(workspace.aggregation(source));
   EXPECT_FALSE(workspace.lookupGenerated(source));
-  EXPECT_FALSE(workspace.cloneOperands(op));
+  EXPECT_FALSE(workspace.cloneOperands(op->getOperands()));
 }
 
 TEST(BatchRewriteWorkspaceTest, NarrowerMergePreservesPreviouslyKnownRows) {

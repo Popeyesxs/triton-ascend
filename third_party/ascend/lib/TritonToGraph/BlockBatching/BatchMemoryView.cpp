@@ -443,8 +443,8 @@ bool BatchMemoryRewriter::proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
     for (OpOperand &use : value.getUses()) {
       Operation *user = use.getOwner();
       if (stores.contains(user)) {
-        // Preserve the store-value test even if the same SSA value is reused.
-        if (cast<triton::StoreOp>(user).getValue() != use.get())
+        // A shared SSA value can also occupy a non-data slot.
+        if (&cast<triton::StoreOp>(user).getValueMutable() != &use)
           return false;
         continue;
       }
