@@ -88,7 +88,6 @@ from triton.backends.ascend.program_grid import (
     DEFAULT_GRAPH_OPTIMIZATION_RULE_MASK,
     PROGRAM_GRID_TRANSFORMS_ATTR,
     ProgramGridContractError,
-    get_persistent_transform,
     normalize_graph_optimization_rule_mask,
     normalize_program_grid_transforms,
 )
@@ -241,14 +240,10 @@ def _finalize_program_launch_policy(metadata, opt):
     if mapping_applied and row_coalescing_applied:
         raise RuntimeError("program-grid mapping conflicts with legacy RowCoalescing")
 
-    persistent_transform = get_persistent_transform(transforms) if transforms is not None else None
-    ptsm_cap_authorized = False
-    if persistent_transform is not None:
-        if metadata["mix_mode"] != "aiv":
-            raise RuntimeError("persistent program-grid transform requires final mix_mode=aiv")
-        if not (persistent_transform["persistent_coverage"] and persistent_transform["grid_stride_abi_verified"]):
-            raise RuntimeError("persistent program-grid transform lacks coverage/ABI verification")
-        ptsm_cap_authorized = True
+    # Normalization already proved that persistent coverage and grid-stride ABI agree.
+    ptsm_cap_authorized = transforms is not None and any(t["persistent_coverage"] for t in transforms["transforms"])
+    if ptsm_cap_authorized and metadata["mix_mode"] != "aiv":
+        raise RuntimeError("persistent program-grid transform requires final mix_mode=aiv")
 
     if opt.is_pure_simt:
         auto_blockify_enabled = _is_auto_map_parallel_blocks_enabled() and not row_coalescing_applied

@@ -295,6 +295,7 @@ def _candidate_grid(kind, requested):
 def test_compiled_grid_matches_request_and_guard(kind, requested):
     reports = importlib.import_module(PACKAGE + '.block_batching_report')
     metadata = _candidate_grid(kind, requested)
+    metadata.update(coalesce_factor=1, coalesce_axis=-1, coalesce_grid_ceil_div=False)
     guard = metadata['block_batching']['guard']
     guard_module.bind_plan(guard, 'input')
     metadata.update(block_batching_plan_sha256=guard['plan_fingerprint'],
@@ -305,6 +306,14 @@ def test_compiled_grid_matches_request_and_guard(kind, requested):
     assert reports.validated_candidate_report(candidate, request, batching.IMPLEMENTATION_VERSION)['selected_axis'] == 2
     with pytest.raises(worker_module.BatchCompileError, match='CANDIDATE_LAYOUT_MISMATCH'):
         reports.validated_candidate_report(candidate, batching.BatchRequest(2, 0), batching.IMPLEMENTATION_VERSION)
+    for corrupt in ({'coalesce_axis': 0}, {'coalesce_grid_ceil_div': True}, {'coalesce_factor': True},
+                    {'auto_blockify_enabled': None}):
+        changed = dict(metadata, **corrupt)
+        with pytest.raises(worker_module.BatchCompileError, match='MAPPING_CONFLICT|GRID_CONTRACT_MISMATCH'):
+            reports.validate_compilation_result(changed)
+        invalid = SimpleNamespace(metadata=candidate.metadata._replace(**changed), kernel=b'code')
+        with pytest.raises(worker_module.BatchCompileError, match='MAPPING_CONFLICT|GRID_CONTRACT_MISMATCH'):
+            reports.validated_candidate_report(invalid, request, batching.IMPLEMENTATION_VERSION)
     # Metadata can diverge after compilation without changing the binary or guard digest.
     if kind == 'iterations':
         metadata['program_grid_mapping_applied'] = True
@@ -313,6 +322,15 @@ def test_compiled_grid_matches_request_and_guard(kind, requested):
     candidate.metadata = candidate.metadata._replace(**metadata)
     with pytest.raises(worker_module.BatchCompileError, match='GRID_CONTRACT_MISMATCH'):
         reports.validated_candidate_report(candidate, request, batching.IMPLEMENTATION_VERSION)
+
+
+def test_grid_application_normalizes_each_input_once(monkeypatch):
+    grid = importlib.import_module(PACKAGE + '.program_grid')
+    normalize = Mock(wraps=grid.normalize_program_grid_transforms)
+    monkeypatch.setattr(grid, 'normalize_program_grid_transforms', normalize)
+    contract = _candidate_grid('lanes', 2)['program_grid_transforms']
+    assert grid.apply_program_grid_transforms((3, 4, 5), contract) == (3, 4, 3)
+    normalize.assert_called_once_with(contract)
 
 
 @pytest.mark.parametrize('where,field,bad', [

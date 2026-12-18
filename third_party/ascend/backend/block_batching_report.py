@@ -95,26 +95,19 @@ def _skip_vv_checks(report):
 
 
 def _row_rank(access):
-    shape = access["original_shape"]
-    # Retain the existing distinction between scalar accesses and a
-    # one-element row while ignoring singleton coordinate dimensions.
-    return max(1, sum(extent != 1 for extent in shape)) if shape else 0
+    shape = access.get("original_shape")
+    if not isinstance(shape, list) or any(type(d) is not int or d <= 0 for d in shape):
+        return None
+    # Distinguish scalar accesses from one-element rows.
+    return max(1, sum(d != 1 for d in shape)) if shape else 0
 
 
-def _has_independent_row_layout(report):
-    """Recognize top-level row accesses already covered by the source proof.
-
-    This does not certify the backend memory form. The subsequent lowering
-    check and per-launch byte-domain proof remain mandatory.
-    """
-    if any(report.get("operations", {}).get(op) for op in ("scf.for", "scf.if")):
-        return False
-    accesses = report.get("layout", {}).get("accesses", [])
-    return bool(accesses) and all(
-        access.get("control_flow_independent") is True and access.get("proof_scope") == "existing_guard_no_wrap"
-        and access.get("action") == "Keep" and access.get("rewritten") is False and access.get("reason") ==
-        "ALREADY_STRUCTURED" and access.get("mask_class") == "independent_axes" and _row_rank(access) == 1
-        for access in accesses)
+def _independent_rows(rows, operations):
+    """Source proof only. The memory lowering and runtime guard are checked separately."""
+    return bool(rows) and not (operations.get("scf.for") or operations.get("scf.if")) and all(
+        rank == 1 and a.get("control_flow_independent") is True and a.get("proof_scope") == "existing_guard_no_wrap"
+        and a.get("action") == "Keep" and a.get("rewritten") is False and a.get("reason") == "ALREADY_STRUCTURED"
+        and a.get("mask_class") == "independent_axes" for a, rank in rows)
 
 
 def vv_layout_refusal(report):
@@ -133,13 +126,12 @@ def vv_layout_refusal(report):
     accesses = report.get("layout", {}).get("accesses", [])
     if any(access.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED" for access in accesses):
         return "VV_SYMBOLIC_LAYOUT_NOT_PROVEN"
-    for access in accesses:
-        shape = access.get("original_shape")
-        if not isinstance(shape, list) or any(type(d) is not int or d <= 0 for d in shape):
-            raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
-    if _has_independent_row_layout(report):
-        return None
+    rows = [(a, _row_rank(a)) for a in accesses]
+    if any(rank is None for _, rank in rows):
+        raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
     operations = report.get("operations", {})
+    if _independent_rows(rows, operations):
+        return None
     if (not operations.get("tt.load") or not operations.get("tt.store")
             or any(operations.get(name) for name in ("tt.reduce", "tt.scan", "tt.dot"))):
         return None
@@ -150,8 +142,8 @@ def vv_layout_refusal(report):
     independent = any(access.get("mask_class") == "independent_axes" for access in accesses)
     if independent and all(
             access.get("action") == "Keep" and access.get("rewritten") is False and (
-                (access.get("mask_class") == "independent_axes" and _row_rank(access) == 1) or
-                (access.get("mask_class") == "shared" and _row_rank(access) in (0, 1))) for access in accesses):
+                (access.get("mask_class") == "independent_axes" and rank == 1) or
+                (access.get("mask_class") == "shared" and rank in (0, 1))) for access, rank in rows):
         return "VV_POINTWISE_MEMORY_VIEW_REQUIRED"
     return None
 
@@ -238,8 +230,10 @@ def memory_compile_options(metadata, compiler_path, supports_inlining):
     """
     report = metadata.get("block_batching", {})
     lowering = report.get("memory_lowering", {})
-    observation = report.get("layout", {}).get("lowering_observation", {})
-    row_copy = (_has_independent_row_layout(report) and observation.get("stage") == "ttadapter"
+    layout = report.get("layout", {})
+    observation = layout.get("lowering_observation", {})
+    rows = [(a, _row_rank(a)) for a in layout.get("accesses", [])]
+    row_copy = (_independent_rows(rows, report.get("operations", {})) and observation.get("stage") == "ttadapter"
                 and observation.get("scope") == "module" and observation.get("indirect_load_ops") == 0
                 and observation.get("indirect_store_ops") == 0 and type(observation.get("memref_copy_ops")) is int
                 and observation["memref_copy_ops"] > 0)
@@ -251,6 +245,15 @@ def memory_compile_options(metadata, compiler_path, supports_inlining):
     lowering["structured_row_copy"] = row_copy
     lowering["libcall_inlining"] = bool(supports_inlining(compiler_path))
     return ["--enable-lib-call-no-inline=false"] if lowering["libcall_inlining"] else []
+
+
+def _batch_grid_flags(metadata, mapped):
+    # The launcher requires explicit booleans and no residual row coalescing.
+    factor, axis = metadata.get("coalesce_factor", 1), metadata.get("coalesce_axis", -1)
+    return (metadata.get("program_grid_mapping_applied") is mapped and metadata.get("row_coalescing_applied") is False
+            and metadata.get("ptsm_cap_authorized") is False and type(metadata.get("auto_blockify_enabled")) is bool
+            and type(factor) is int and factor == 1 and type(axis) is int and axis == -1
+            and metadata.get("coalesce_grid_ceil_div", False) is False)
 
 
 def validate_vv_loop_contract(metadata):
@@ -265,10 +268,7 @@ def validate_vv_loop_contract(metadata):
     except (GuardFailure, KeyError, TypeError) as error:
         raise BatchCompileError('VV_LOOP_SCHEDULE_MISMATCH', kind='InvalidArtifact', stage='validate') from error
     if (not grouped or loop is None or report.get('cv_mode') != 'disabled'
-            or metadata.get('program_grid_transforms') is not None
-            or metadata.get('program_grid_mapping_applied') is not False
-            or metadata.get('row_coalescing_applied') is not False or metadata.get('ptsm_cap_authorized') is not False
-            or metadata.get('coalesce_factor', 1) != 1):
+            or metadata.get('program_grid_transforms') is not None or not _batch_grid_flags(metadata, mapped=False)):
         raise BatchCompileError('VV_LOOP_GRID_CONTRACT_MISMATCH', kind='InvalidArtifact', stage='validate')
     return True
 
@@ -298,9 +298,7 @@ def _validate_batch_grid(metadata, cv):
     transform = contract["transforms"][0]
     if contract["version"] != 3 or transform["axis"] != axis or transform["factor"] != width:
         raise BatchCompileError(mismatch, kind="InvalidArtifact", stage="validate")
-    if (metadata.get("program_grid_mapping_applied") is not True
-            or any(metadata.get(key) is not False for key in ("row_coalescing_applied", "ptsm_cap_authorized"))
-            or metadata.get("coalesce_factor", 1) != 1):
+    if not _batch_grid_flags(metadata, mapped=True):
         raise BatchCompileError("CV_MAPPING_CONFLICT" if cv else "VV_MAPPING_CONFLICT", kind="InvalidArtifact",
                                 stage="validate")
 
@@ -356,11 +354,9 @@ def _validate_cv_contract(metadata):
     if report.get("tail_policy") != "full_groups_only":
         raise BatchCompileError("CV_TAIL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     _validate_batch_grid(metadata, cv=True)
-    auto_blockify = metadata.get("auto_blockify_enabled")
-    if auto_blockify is not False and auto_blockify is not True:
-        raise BatchCompileError("CV_MAPPING_CONFLICT", kind='InvalidArtifact', stage='validate')
-    if auto_blockify and (report.get("cv_lowering") not in CV_AUTO_BLOCKIFY_LOWERINGS or metadata.get("mix_mode")
-                          != "mix" or metadata.get("has_auto_blockify_blacklist_op") is not False):
+    if metadata["auto_blockify_enabled"] and (
+            report.get("cv_lowering") not in CV_AUTO_BLOCKIFY_LOWERINGS or metadata.get("mix_mode") != "mix"
+            or metadata.get("has_auto_blockify_blacklist_op") is not False):
         return BatchDecline("CV_AUTO_BLOCKIFY_NOT_PROVEN", 'npubin')
     # v1 validates independent programs, not cross-program synchronization.
     # Standard MIX/AIC workspace and per-core CV synchronization are retained.

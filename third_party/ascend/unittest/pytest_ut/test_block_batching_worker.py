@@ -550,6 +550,16 @@ def test_malformed_vv_shape_is_not_a_scalar_or_a_proven_row(shape):
     with pytest.raises(worker.BatchCompileError, match='CANDIDATE_LAYOUT_MISMATCH'):
         report_module.vv_layout_refusal(report)
 
+    access.update(control_flow_independent=True, proof_scope='existing_guard_no_wrap', reason='ALREADY_STRUCTURED')
+    report['layout']['lowering_observation'] = dict(stage='ttadapter', scope='module', indirect_load_ops=0,
+                                                    indirect_store_ops=0, memref_copy_ops=1)
+    metadata = dict(block_batching=report, block_batching_factor=2, target=SimpleNamespace(arch='Ascend950'),
+                    mix_mode='aiv', parallel_mode='simd')
+    for missing in (False, True):
+        if missing:
+            del access['original_shape']
+        assert report_module.memory_compile_options(metadata, 'compiler', lambda _: True) == []
+
 
 def test_report_validation_returns_capability_value_or_raises_internal_error():
     report = importlib.import_module(PACKAGE + '.block_batching_report')

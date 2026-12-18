@@ -234,15 +234,17 @@ def apply_program_grid_transforms(
     launch_grid = [_integer(value, f"grid[{axis}]", minimum=0 if batch else 1) for axis, value in enumerate(grid)]
     if batch and any(extent > I32_MAX for extent in launch_grid):
         raise ProgramGridContractError("v3 original grid extent exceeds i32")
+    persistent = None
     for transform in normalized["transforms"]:
         axis = transform["axis"]
+        if transform["persistent_coverage"]:
+            persistent = transform
         if transform["kind"] == "cap":
             if launch_grid[1:] != [1, 1]:
                 raise ProgramGridContractError("grouped reduction requires a one-dimensional launch")
             launch_grid[axis] = min(launch_grid[axis], transform["factor"])
         else:
             launch_grid[axis] = (launch_grid[axis] + transform["factor"] - 1) // transform["factor"]
-    persistent = get_persistent_transform(normalized)
     if persistent is not None:
         cores = _integer(physical_core_count, "physical_core_count", minimum=1)
         axis = persistent["axis"]
