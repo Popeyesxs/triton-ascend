@@ -400,6 +400,38 @@ def test_view_widens_iv_before_subtracting_negative_origin(tmp_path):
     assert check_guard(guard, [1 << 36, 1 << 45, 8], (2, 1, 1), 2) == (True, 'PROVEN_AT_RUNTIME')
 
 
+@pytest.mark.parametrize('layout', ['e-p:64:64', 'e-p:32:32', None])
+@pytest.mark.parametrize('mask_only', [True, False])
+def test_view_index_induction_requires_proven_layout(tmp_path, layout, mask_only):
+    source = pointwise(0)
+    if layout:
+        source = source.replace('module {', f'module attributes {{llvm.data_layout = "{layout}"}} {{')
+    loop = """%lo = arith.constant 0 : index
+    %hi = arith.constant 1 : index
+    %col = arith.extsi %idx : tensor<4xi32> to tensor<4xi64>
+    %limit = arith.extsi %nv : tensor<4xi32> to tensor<4xi64>
+    scf.for %i = %lo to %hi step %hi : index {
+      %iv = arith.index_cast %i : index to i64
+      %rows = tt.splat %iv : i64 -> tensor<4xi64>
+      %shifted = arith.addi %rows, %col : tensor<4xi64>"""
+    mask, addr = ('%shifted', '%col') if mask_only else ('%col', '%shifted')
+    source = source.replace('%mask = arith.cmpi slt, %idx, %nv : tensor<4xi32>',
+                            loop + f'\n      %mask = arith.cmpi slt, {mask}, %limit : tensor<4xi64>')
+    source = source.replace('p, %idx : tensor<4x!tt.ptr<f32>>, tensor<4xi32>',
+                            f'p, {addr} : tensor<4x!tt.ptr<f32>>, tensor<4xi64>')
+    module = parse(tmp_path, source.replace('    tt.return', '    }\n    tt.return'))
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0)
+    assert module.verify()
+    if layout != 'e-p:64:64':
+        assert report['reason'] == 'INDEX_LAYOUT_NOT_PROVEN', report
+        assert str(module) == before
+        return
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert len(json.loads(report['guard_json'])['layout_checks']) == 2
+    assert all(view['rewritten'] for view in json.loads(report['layout_json'])['accesses'])
+
+
 def test_semantic_loop_keeps_source_mask_proof(tmp_path):
     from block_batching_test_utils import recurrent_ir
     source = recurrent_ir()

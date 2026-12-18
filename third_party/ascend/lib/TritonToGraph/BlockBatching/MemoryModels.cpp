@@ -8,6 +8,19 @@
 #include <algorithm>
 #include <utility>
 namespace mlir::triton::cfg {
+Value castBatchAddressI64(OpBuilder &builder, Location loc, Value value) {
+  if (!value)
+    return {};
+  if (value.getType().isIndex())
+    return builder.create<arith::IndexCastOp>(loc, builder.getI64Type(), value);
+  auto integer = dyn_cast<IntegerType>(value.getType());
+  if (!integer || integer.getWidth() > 64)
+    return {};
+  if (integer.getWidth() == 64)
+    return value;
+  return builder.create<arith::ExtSIOp>(loc, builder.getI64Type(), value);
+}
+
 bool isBatchBoolToByteCast(Operation *op) {
   auto cast = dyn_cast_or_null<triton::BitcastOp>(op);
   if (!cast)

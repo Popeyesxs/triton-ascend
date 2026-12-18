@@ -14,6 +14,8 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
                                    std::string &reason);
 bool isBatchBoolToByteCast(Operation *op);
 bool isBatchNormalizedBoolLoad(Operation *op);
+// Signed scalar address arithmetic. Source validation requires 64-bit index.
+Value castBatchAddressI64(OpBuilder &builder, Location loc, Value value);
 // Only a module owned by block batching may provide lowering evidence.
 struct BatchMemoryObservation {
   unsigned indirectLoads = 0, indirectStores = 0, copies = 0, transposes = 0;

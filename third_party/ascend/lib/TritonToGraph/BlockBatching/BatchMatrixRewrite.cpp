@@ -3,6 +3,7 @@
 #include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
 #include "TritonToGraph/BlockBatching/CVSpatial.h"
+#include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -433,23 +434,15 @@ Value MatrixLanes::pointerRecurrence(Value argument, Value initial,
   if (!constant || !matchPattern(constant.getValue(), m_ConstantInt(&delta)) ||
       delta.getBitWidth() > 64)
     return {};
-  Type ivType = loop.getInductionVar().getType();
-  auto integer = dyn_cast<IntegerType>(ivType);
-  if (!ivType.isIndex() && (!integer || integer.getWidth() > 64))
-    return {};
   OpBuilder::InsertionGuard guard(rewriter);
   rewriter.setInsertionPointToStart(loop.getBody());
   Location loc = update.getLoc();
-  auto asI64 = [&](Value value) -> Value {
-    if (ivType.isIndex())
-      return rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(),
-                                                 value);
-    if (integer.getWidth() < 64)
-      return rewriter.create<arith::ExtSIOp>(loc, rewriter.getI64Type(), value);
-    return value;
-  };
-  Value distance = rewriter.create<arith::SubIOp>(
-      loc, asI64(loop.getInductionVar()), asI64(loop.getLowerBound()));
+  auto asI64 = [&](Value v) { return castBatchAddressI64(rewriter, loc, v); };
+  Value iv = asI64(loop.getInductionVar());
+  if (!iv)
+    return {};
+  Value distance =
+      rewriter.create<arith::SubIOp>(loc, iv, asI64(loop.getLowerBound()));
   // The accepted loop has a positive step. Unsigned distance also represents
   // a signed range spanning zero without introducing signed-overflow flags.
   Value iteration =

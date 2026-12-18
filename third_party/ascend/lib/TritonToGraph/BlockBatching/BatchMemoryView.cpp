@@ -5,6 +5,7 @@
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
 #include "TritonToGraph/BlockBatching/ElementwiseModels.h"
+#include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
@@ -67,12 +68,7 @@ Value BatchMemoryRewriter::constant(int64_t n) {
   return r.create<arith::ConstantIntOp>(loc, n, 64);
 }
 Value BatchMemoryRewriter::wide(Value value) {
-  if (!value || !isa<IntegerType>(value.getType()) ||
-      cast<IntegerType>(value.getType()).getWidth() > 64)
-    return {};
-  if (value.getType().isInteger(64))
-    return value;
-  return r.create<arith::ExtSIOp>(loc, r.getI64Type(), value);
+  return castBatchAddressI64(r, loc, value);
 }
 Value BatchMemoryRewriter::expression(BatchExprRef e) {
   if (!e)
@@ -504,13 +500,6 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
       result.reason = "LOOP_MASK_UNIT_MISMATCH";
       return success();
     }
-  if (llvm::any_of(enclosing, [](scf::ForOp loop) {
-        return loop.getInductionVar().getType().isIndex();
-      })) {
-    result.action = BatchLayoutPlan::Keep;
-    result.reason = "INDEX_LAYOUT_NOT_PROVEN";
-    return success();
-  }
   // Both endpoints can fit i32 even when their difference does not.
   for (auto [id, loop] : llvm::zip_equal(fact.loopIDs, enclosing)) {
     if (inductionVars.contains(id))
