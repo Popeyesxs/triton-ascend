@@ -28,6 +28,7 @@ private:
   BatchRequest request;
   BatchRewriteWorkspace workspace;
   std::shared_ptr<const BatchPlan> plan;
+  SmallVector<BatchLayoutPlan, 0> sourceLayouts;
   SmallVector<BatchEffectObligation, 0> pendingEffects;
   SmallVector<unsigned, 0> pendingTerminalReads;
   llvm::json::Object computation;
@@ -54,8 +55,7 @@ private:
   Result checkLoops(bool fuseControlFlow);
   LogicalResult planEffects();
   bool acceptPlan(BatchStrategy strategy,
-                  std::optional<BatchLogicalAxis> loopAxis,
-                  SmallVector<BatchLayoutPlan, 0> layouts = {});
+                  std::optional<BatchLogicalAxis> loopAxis);
   Result rewriteVV();
   Result rewriteSequential(scf::ForOp scheduledLoop);
   Result rewriteCV(bool fuseControlFlow);

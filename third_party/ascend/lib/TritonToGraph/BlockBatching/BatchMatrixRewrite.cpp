@@ -600,8 +600,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
   } else if (report.structuredMasks) {
     return staticLanes("static_masked_lanes_v1");
   }
-  if (!acceptPlan(BatchStrategy::MatrixBatch, logicalAxis,
-                  planBatchLayouts(workspace, axis, request.factor)))
+  if (!acceptPlan(BatchStrategy::MatrixBatch, logicalAxis))
     return failure();
   return lowerLanes(batchMatmul);
 }

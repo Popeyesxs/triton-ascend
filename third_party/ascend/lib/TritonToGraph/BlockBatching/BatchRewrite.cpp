@@ -394,25 +394,34 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
     return std::move(report);
   }
   workspace.facts = std::move(collected).takeValue();
-  if (request.axis < 0 && !request.cv && !request.semanticOnly) {
-    // Do not trade a full group for a shorter contiguous column.
-    for (int candidate = 0; candidate < 3; ++candidate)
-      if (pidSources[candidate] &&
-          (extents.empty() || extents[candidate] > 1) &&
-          (extents.empty() || extents[candidate] >= request.factor ||
-           extents[axis] < request.factor) &&
-          BatchMemoryRewriter::probeColumnRegion(function, workspace, candidate,
-                                                 request.factor)) {
-        axis = candidate;
-        break;
-      }
-  }
   report.guardJSON =
       llvm::formatv("{0}", batchEffectsJSON(*workspace.facts)).str();
   llvm::DenseSet<Operation *> replicatedLoads;
-  for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses()))
+  bool probe = request.axis < 0 && !request.cv && !request.semanticOnly;
+  for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
     if (fact.deviceAddress)
       replicatedLoads.insert(workspace.sourceAccesses()[id]);
+    probe &= !fact.deviceAddress && fact.loopIDs.empty();
+  }
+  if (probe) {
+    // Do not trade a full group for a shorter contiguous column.
+    for (int candidate = 0; candidate < 3; ++candidate) {
+      if (!pidSources[candidate] ||
+          (!extents.empty() &&
+           (extents[candidate] <= 1 || (extents[candidate] < request.factor &&
+                                        extents[axis] >= request.factor))))
+        continue;
+      auto layouts = planBatchLayouts(workspace, candidate, request.factor);
+      if (BatchMemoryRewriter::probeColumnRegion(function, workspace, layouts,
+                                                 indexBits)) {
+        axis = candidate;
+        sourceLayouts = std::move(layouts);
+        return checkLoops(fuseControlFlow);
+      }
+      if (candidate == axis)
+        sourceLayouts = std::move(layouts);
+    }
+  }
   if (failed(analyzer.analyzeVariation(axis, replicatedLoads))) {
     diagnosticOp = analyzer.operation;
     return reject(analyzer.reason);
@@ -524,19 +533,23 @@ LogicalResult BatchRewrite::planEffects() {
 }
 
 bool BatchRewrite::acceptPlan(BatchStrategy strategy,
-                              std::optional<BatchLogicalAxis> loopAxis,
-                              SmallVector<BatchLayoutPlan, 0> layouts) {
+                              std::optional<BatchLogicalAxis> loopAxis) {
+  bool lanes = strategy == BatchStrategy::VectorLanes ||
+               strategy == BatchStrategy::MatrixBatch;
+  if (lanes && sourceLayouts.empty())
+    sourceLayouts = planBatchLayouts(workspace, axis, request.factor);
+  if (!lanes)
+    sourceLayouts.clear();
   auto accepted = BatchPlan::createChecked(
       workspace.facts, axis, request.factor, strategy, loopAxis,
-      std::move(layouts), std::move(pendingEffects),
+      std::move(sourceLayouts), std::move(pendingEffects),
       std::move(pendingTerminalReads));
   if (!accepted.hasValue()) {
     module.emitError(accepted.diagnostic().reason);
     return false;
   }
   plan = std::move(accepted).takeValue();
-  if (strategy == BatchStrategy::VectorLanes ||
-      strategy == BatchStrategy::MatrixBatch)
+  if (lanes)
     report.layoutJSON = serializeBatchLayouts(plan->layouts());
   return true;
 }
@@ -571,8 +584,7 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
       return failure();
     return rewriteSequential(scheduledLoop);
   }
-  if (!acceptPlan(BatchStrategy::VectorLanes, scheduledAxis,
-                  planBatchLayouts(workspace, axis, request.factor)))
+  if (!acceptPlan(BatchStrategy::VectorLanes, scheduledAxis))
     return failure();
   ArrayRef<BatchLayoutPlan> layouts = plan->layouts();
 

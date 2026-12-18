@@ -10,11 +10,11 @@
 namespace mlir::triton::cfg {
 class BatchMemoryRewriter {
 public:
-  // Read-only proof for automatic axis selection. Uses the same closed-region
-  // check as the memory rewrite and requires unit-stride column accesses.
+  // A successful source proof leaves the selected axis's variation in scope.
   static bool probeColumnRegion(triton::FuncOp function,
-                                const BatchRewriteWorkspace &scope, int axis,
-                                int64_t factor);
+                                BatchRewriteWorkspace &scope,
+                                ArrayRef<BatchLayoutPlan> plans,
+                                unsigned indexBits);
 
   static LogicalResult rewriteViews(ModuleOp module,
                                     const BatchRewriteWorkspace &scope,

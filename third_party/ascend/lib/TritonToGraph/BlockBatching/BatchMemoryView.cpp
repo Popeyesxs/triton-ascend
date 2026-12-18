@@ -494,29 +494,25 @@ Value BatchMemoryRewriter::materializeRegion(Value value) {
 }
 
 bool BatchMemoryRewriter::probeColumnRegion(triton::FuncOp function,
-                                            const BatchRewriteWorkspace &scope,
-                                            int axis, int64_t factor) {
-  auto plans = planBatchLayouts(scope, axis, factor);
-  if (plans.empty())
+                                            BatchRewriteWorkspace &scope,
+                                            ArrayRef<BatchLayoutPlan> plans,
+                                            unsigned indexBits) {
+  if (plans.empty() || llvm::any_of(plans, [](const BatchLayoutPlan &plan) {
+        return plan.action != BatchLayoutPlan::PointwiseRegion ||
+               !isConstant(plan.elementStride, 1);
+      }))
     return false;
-  for (const auto &plan : plans) {
-    const auto &access = scope.facts->access(plan.accessID);
-    if (plan.action != BatchLayoutPlan::PointwiseRegion ||
-        !isConstant(plan.elementStride, 1) || access.deviceAddress ||
-        !access.loopIDs.empty())
-      return false;
-  }
+  int axis = plans.front().gridAxis;
   BatchMemoryRewriter edit(function);
-  if (!edit.proveClosedRegion(plans, scope.sourceAccesses(), axis))
-    return false;
-  BatchRewriteWorkspace probe;
-  BatchAnalyzer analyzer(function, 0, probe);
-  if (failed(analyzer.analyzeVariation(axis)))
+  // Failed probes discard their diagnostic. Each analyzeVariation starts a
+  // new scope without invalidating aggregation facts or source identities.
+  if (!edit.proveClosedRegion(plans, scope.sourceAccesses(), axis) ||
+      failed(BatchAnalyzer(function, indexBits, scope).analyzeVariation(axis)))
     return false;
   // The source contains neither the new varying scalar lanes nor their
   // inactive-input masks. Keep both on the existing axis-selection path.
   for (const auto &entry : edit.checked) {
-    if (entry.second.scalar && probe.isVarying(entry.second.scalar))
+    if (entry.second.scalar && scope.isVarying(entry.second.scalar))
       return false;
     Operation *op = entry.first.getDefiningOp();
     if (const auto *descriptor = lookupBatchOp(op->getName().getStringRef()))

@@ -2,6 +2,7 @@
 #include "TritonToGraph/BlockBatching/BatchLoopForm.h"
 
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
+#include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton::cfg {
 
@@ -11,28 +12,18 @@ BatchResult<scf::ForOp> checkBatchLoopForm(Operation *function,
   BatchDiagnostic first;
   auto walk = function->walk<WalkOrder::PreOrder>([&](scf::ForOp loop) {
     scf::ForOp outer = programLoop;
-    // A loop nested inside a program-axis loop must have its bounds and step
-    // defined outside that outer loop. Otherwise the F lanes could require
-    // different inner-loop lengths. This checks definition sites, not dataflow,
-    // so it conservatively rejects even invariant constants defined inside the
-    // outer body until canonicalization hoists them.
-    if (outer && outer->isProperAncestor(loop)) {
-      for (Value bound :
-           {loop.getLowerBound(), loop.getUpperBound(), loop.getStep()})
-        if (outer->isAncestor(bound.getParentBlock()->getParentOp())) {
+    auto bounds = loop.getOperands().take_front(loop.getNumControlOperands());
+    // Nested bounds must be defined outside the program loop, even when
+    // their arithmetic appears invariant.
+    if (outer && outer->isProperAncestor(loop))
+      for (Value bound : bounds)
+        if (!outer.isDefinedOutsideOfLoop(bound)) {
           first = snapshotBatchDiagnostic(loop, "loop_form",
                                           "INNER_TRIP_COUNT_NOT_INVARIANT");
           return WalkResult::interrupt();
         }
-      // Bounds defined outside the outer loop but varying with pid form a
-      // nested program-axis loop; reject it below.
-    }
-    // Any varying bound or step makes this a program-axis loop. Checking only
-    // the lower bound would miss a constant-lower/varying-upper loop whose
-    // lanes have different trip counts. Coordinate normalization must reject
-    // unsupported forms; the control-flow model delegates bound checks here.
-    if (!isVarying(loop.getLowerBound()) && !isVarying(loop.getUpperBound()) &&
-        !isVarying(loop.getStep()))
+    // A varying upper bound or step also changes the trip count.
+    if (llvm::none_of(bounds, isVarying))
       return WalkResult::advance();
     // Allow one program-axis loop directly at function top level, not inside
     // scf.if or another loop, and not alongside a second program-axis loop.

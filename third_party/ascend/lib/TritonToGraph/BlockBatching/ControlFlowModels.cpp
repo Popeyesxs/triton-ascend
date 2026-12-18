@@ -5,33 +5,10 @@
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 namespace mlir::triton::cfg {
-namespace {
-
-// Accept a positive constant step or num_programs times a positive constant.
-// The latter covers cyclic loops such as range(pid, N, num_programs): it is
-// not constant, but the grid has at least one program. This is deliberately
-// limited to those forms, not a general symbolic positivity proof.
-bool provenPositiveStep(Value step) {
-  if (step.getDefiningOp<triton::GetNumProgramsOp>())
-    return true;
-  // Sign extension preserves positive values, so inspect its operand.
-  // Casting tl.program_id(0) to tl.int64 can wrap all loop bounds in
-  // extsi; those wrappers must not prevent a positivity proof.
-  if (auto widened = step.getDefiningOp<arith::ExtSIOp>())
-    return provenPositiveStep(widened.getIn());
-  if (auto product = step.getDefiningOp<arith::MulIOp>())
-    return provenPositiveStep(product.getLhs()) &&
-           provenPositiveStep(product.getRhs());
-  auto constant = step.getDefiningOp<arith::ConstantOp>();
-  auto amount =
-      constant ? dyn_cast<IntegerAttr>(constant.getValue()) : IntegerAttr{};
-  return amount && !amount.getValue().isNegative() &&
-         !amount.getValue().isZero();
-}
-
-} // namespace
 LogicalResult BatchAnalyzer::analyzeVariation(
     int axis, const llvm::DenseSet<Operation *> &replicatedLoads) {
   workspace.beginVariationScope();
@@ -48,6 +25,28 @@ LogicalResult BatchAnalyzer::analyzeVariation(
   };
   auto record = [&](Value v, bool varies) {
     workspace.recordVariation(v, varies);
+  };
+  // Steps are immutable SSA DAGs. Check each distinct factor once, even
+  // across fixed-point visits. A failed proof ends this analysis immediately.
+  llvm::SmallDenseSet<Value, 8> checked;
+  auto positiveStep = [&](Value step) {
+    SmallVector<Value> pending{step};
+    while (!pending.empty()) {
+      Value v = pending.pop_back_val();
+      if (!checked.insert(v).second ||
+          v.getDefiningOp<triton::GetNumProgramsOp>())
+        continue;
+      Operation *op = v.getDefiningOp();
+      if (isa_and_nonnull<arith::ExtSIOp, arith::MulIOp>(op)) {
+        llvm::append_range(pending, op->getOperands());
+        continue;
+      }
+      APInt n;
+      if (!isa_and_nonnull<arith::ConstantOp>(op) ||
+          !matchPattern(op, m_ConstantInt(&n)) || !n.isStrictlyPositive())
+        return false;
+    }
+    return true;
   };
   auto block = [&](auto &&self, Block &body, unsigned depth) -> bool {
     if (depth > 8)
@@ -77,16 +76,16 @@ LogicalResult BatchAnalyzer::analyzeVariation(
         continue;
       }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
-        if (!provenPositiveStep(loop.getStep()))
+        if (!positiveStep(loop.getStep()))
           return reject(&op, "UNPROVEN_POSITIVE_LOOP_STEP");
         if (loop.getNumRegionIterArgs() > 128)
           return reject(&op, "ANALYSIS_BUDGET_EXCEEDED");
         // A varying bound makes the semantic IV vary. The form and
         // coordinate checks decide whether scalar retiled bounds are legal.
         auto varies = [&](Value v) { return workspace.isVarying(v); };
-        record(loop.getInductionVar(), varies(loop.getLowerBound()) ||
-                                           varies(loop.getUpperBound()) ||
-                                           varies(loop.getStep()));
+        auto controls =
+            loop.getOperands().take_front(loop.getNumControlOperands());
+        record(loop.getInductionVar(), llvm::any_of(controls, varies));
         if (failed(graph::propagateSCFLoopFlag(
                 loop, varies, record,
                 [&](Block &nested) { return self(self, nested, depth + 1); })))
@@ -130,14 +129,12 @@ bool cvLoopNeedsZeroTripGuard(scf::ForOp loop) {
       return pointer.getPtr() == iterArg;
     if (auto branch = value.getDefiningOp<scf::IfOp>()) {
       unsigned index = cast<OpResult>(value).getResultNumber();
-      for (Region &region : branch->getRegions()) {
-        if (!region.hasOneBlock())
-          return false;
-        Value yielded = region.front().getTerminator()->getOperand(index);
-        if (!self(self, yielded, iterArg, depth + 1))
-          return false;
-      }
-      return true;
+      return branch.getThenRegion().hasOneBlock() &&
+             branch.getElseRegion().hasOneBlock() &&
+             self(self, branch.thenYield().getOperand(index), iterArg,
+                  depth + 1) &&
+             self(self, branch.elseYield().getOperand(index), iterArg,
+                  depth + 1);
     }
     return false;
   };

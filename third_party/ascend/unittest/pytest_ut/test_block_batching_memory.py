@@ -208,6 +208,11 @@ def test_auto_column_selection_retains_old_axis_for_unbridged_dataflow(tmp_path,
     assert report['compile_status'] == 'REWRITTEN', report
     assert report['selected_axis'] == 0
     assert module.verify()
+    # A failed column probe must leave no variation facts on the fallback axis.
+    explicit = parse(tmp_path, source)
+    reference = ascend.passes.ttir.rewrite_block_batching(explicit, 2, 0)
+    assert report == dict(reference, requested_axis=-1)
+    assert str(module) == str(explicit)
 
 
 # Row-relative vectors

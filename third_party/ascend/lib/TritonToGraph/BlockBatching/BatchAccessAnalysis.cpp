@@ -5,6 +5,7 @@
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -189,11 +190,9 @@ E BatchAnalyzer::integer(Value value, const Axes &axes) {
   }
   Operation *op = value.getDefiningOp();
   if (auto c = dyn_cast<arith::ConstantOp>(op)) {
-    if (auto attr = dyn_cast<IntegerAttr>(c.getValue()))
-      return constant(attr.getInt(), bitWidth);
-    if (auto attr = dyn_cast<DenseIntElementsAttr>(c.getValue());
-        attr && attr.isSplat())
-      return constant(attr.getSplatValue<APInt>().getSExtValue(), bitWidth);
+    APInt n;
+    if (matchPattern(c.getValue(), m_ConstantInt(&n)))
+      return constant(n.getSExtValue(), bitWidth);
   } else if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
     return K::leaf(K::Program, static_cast<int64_t>(pid.getAxis()), 32);
   } else if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op)) {
@@ -269,19 +268,21 @@ BatchAnalyzer::pointerRecurrence(BlockArgument arg) {
   auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
   if (!loop || arg == loop.getInductionVar())
     return std::nullopt;
-  auto step = loop.getStep().getDefiningOp<arith::ConstantOp>();
-  auto amount = step ? dyn_cast<IntegerAttr>(step.getValue()) : IntegerAttr{};
-  // For unit-step loops the exact iteration number is iv - lower. General
-  // division / data-dependent recurrence is intentionally not approximated.
-  if (!amount || amount.getInt() != 1)
+  // A unit step makes the iteration count exactly iv - lower.
+  auto step = loop.getConstantStep();
+  if (!step || step->getSExtValue() != 1 ||
+      !loop.getStep().getDefiningOp<arith::ConstantOp>())
     return std::nullopt;
-  Value initial = loop.getTiedLoopInit(arg)->get();
-  Value next = loop.getTiedLoopYieldedValue(arg)->get();
+  // Both tied-operand queries scan iter_args. Use the verified SCF slot
+  // directly, also when the same initial value appears in several slots.
+  unsigned slot = arg.getArgNumber() - loop.getNumInductionVars();
+  Value initial = loop.getInitArgs()[slot];
+  Value next = loop.getYieldedValues()[slot];
   if (next == arg)
     return std::make_pair(initial, Value{});
   auto advance = next.getDefiningOp<triton::AddPtrOp>();
   if (!advance || advance.getPtr() != arg ||
-      loop->isAncestor(advance.getOffset().getParentBlock()->getParentOp()))
+      !loop.isDefinedOutsideOfLoop(advance.getOffset()))
     return std::nullopt;
   return std::make_pair(initial, advance.getOffset());
 }
@@ -424,13 +425,9 @@ E BatchAnalyzer::mask(Value value, const Axes &axes) {
   Operation *op = value.getDefiningOp();
   if (!op)
     return K::leaf(K::Unknown);
-  if (auto c = dyn_cast<arith::ConstantOp>(op)) {
-    if (auto attr = dyn_cast<IntegerAttr>(c.getValue()))
-      return K::leaf(attr.getInt() ? K::True : K::False);
-    if (auto attr = dyn_cast<DenseIntElementsAttr>(c.getValue());
-        attr && attr.isSplat())
-      return K::leaf(attr.getSplatValue<APInt>().isZero() ? K::False : K::True);
-  }
+  APInt n;
+  if (isa<arith::ConstantOp>(op) && matchPattern(op, m_ConstantInt(&n)))
+    return K::leaf(n.isZero() ? K::False : K::True);
   if (auto mapped = sourceAxes(op, axes))
     return mask(op->getOperand(0), *mapped);
   if (auto splat = dyn_cast<triton::SplatOp>(op))
@@ -504,7 +501,11 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
   using Result = BatchResult<std::shared_ptr<const BatchFacts>>;
   pointerRecurrences = recurrences;
   SmallVector<BatchFacts::Access, 0> accesses;
-  llvm::DenseMap<unsigned, BatchLoopFact> loopsByID;
+  struct LoopSummary {
+    BatchLoopFact fact;
+    unsigned cost;
+  };
+  llvm::DenseMap<unsigned, LoopSummary> loopsByID;
   unsigned loopID = 0;
   function.walk([&](scf::ForOp loop) { workspace.recordLoop(loop, loopID++); });
   function.walk([&](Operation *op) {
@@ -579,12 +580,20 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
       if (!id)
         return;
       loops.push_back(*id);
-      loopsByID.try_emplace(
-          *id, BatchLoopFact{*id, bits(loop.getInductionVar().getType()),
-                             integer(loop.getLowerBound(), {}),
-                             integer(loop.getUpperBound(), {}),
-                             integer(loop.getStep(), {}),
-                             batchLoopCarriesValues(loop)});
+      auto found = loopsByID.find(*id);
+      if (found != loopsByID.end() && budget >= found->second.cost) {
+        budget -= found->second.cost;
+        continue;
+      }
+      // Replay a short budget to preserve the exact failing operand.
+      unsigned before = budget;
+      BatchLoopFact fact{*id,
+                         bits(loop.getInductionVar().getType()),
+                         integer(loop.getLowerBound(), {}),
+                         integer(loop.getUpperBound(), {}),
+                         integer(loop.getStep(), {}),
+                         batchLoopCarriesValues(loop)};
+      loopsByID.try_emplace(*id, LoopSummary{std::move(fact), before - budget});
     }
     E predicateMask = mask(predicate, axes);
     if (!reason.empty())
@@ -617,7 +626,7 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
       jointScalarStoreEffects(function, accesses, workspace.sourceAccesses());
   SmallVector<BatchLoopFact, 0> table;
   for (auto &entry : loopsByID)
-    table.push_back(std::move(entry.second));
+    table.push_back(std::move(entry.second.fact));
   auto frozen = BatchFacts::createChecked(std::move(accesses), std::move(slots),
                                           std::move(table));
   if (!frozen) {
