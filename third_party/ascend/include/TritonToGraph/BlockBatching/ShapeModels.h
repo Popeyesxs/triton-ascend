@@ -4,6 +4,11 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 namespace mlir::triton::cfg {
+// A shared input may be specialized differently at each operand slot, e.g.
+// safe fills of divsi %x, %x or a dot's matrix and wider accumulator.
+Operation *cloneBatchLeaf(OpBuilder &builder, Operation *op,
+                          ValueRange operands, Type resultType);
+
 // Clone one validated shape, reduction, scan or dot with a leading lane
 // dimension. The mapping must cover operands and combiner captures.
 Operation *cloneWithLaneAxis(Operation *op, TypeRange results,

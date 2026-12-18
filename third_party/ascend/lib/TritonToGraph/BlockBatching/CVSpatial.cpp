@@ -2,6 +2,7 @@
 #include "TritonToGraph/BlockBatching/CVSpatial.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -63,15 +64,6 @@ class SpatialBuilder {
            (desc->model == BatchModel::Elementwise ||
             desc->model == BatchModel::IndexCast || isa<triton::AddPtrOp>(op));
   }
-  Operation *clone(Operation *op, ValueRange operands, Type result = {}) {
-    IRMapping args;
-    for (auto [old, next] : llvm::zip(op->getOperands(), operands))
-      args.map(old, next);
-    auto copy = rw.clone(*op, args);
-    if (result)
-      copy->getResult(0).setType(result);
-    return copy;
-  }
 
   // Independent of pid is insufficient: arange(M) may still vary WITHIN a
   // tile. Only resize values proved invariant along the concatenated axis.
@@ -95,26 +87,26 @@ class SpatialBuilder {
             op->getLoc(), type,
             DenseElementsAttr::get(type, dense.getSplatValue<Attribute>()));
     } else if (isa<triton::SplatOp>(op)) {
-      result =
-          clone(op, {mapped.lookup(op->getOperand(0))}, type)->getResult(0);
+      result = cloneBatchLeaf(rw, op, {mapped.lookup(op->getOperand(0))}, type)
+                   ->getResult(0);
     } else if (auto b = dyn_cast<triton::BroadcastOp>(op)) {
       auto src = cast<RankedTensorType>(b.getSrc().getType());
       Value operand = src.getShape()[d] == 1
                           ? mapped.lookup(b.getSrc())
                           : widenUniform(b.getSrc(), d, depth + 1);
       if (operand)
-        result = clone(op, {operand}, type)->getResult(0);
+        result = cloneBatchLeaf(rw, op, {operand}, type)->getResult(0);
     } else if (auto e = dyn_cast<triton::ExpandDimsOp>(op)) {
       if (d == e.getAxis()) {
         result = rw.create<triton::BroadcastOp>(op->getLoc(), type,
                                                 mapped.lookup(v));
       } else if (Value src = widenUniform(e.getSrc(), d - (d > e.getAxis()),
                                           depth + 1)) {
-        result = clone(op, {src}, type)->getResult(0);
+        result = cloneBatchLeaf(rw, op, {src}, type)->getResult(0);
       }
     } else if (auto t = dyn_cast<triton::TransOp>(op)) {
       if (Value src = widenUniform(t.getSrc(), t.getOrder()[d], depth + 1))
-        result = clone(op, {src}, type)->getResult(0);
+        result = cloneBatchLeaf(rw, op, {src}, type)->getResult(0);
     } else if (elementwise(op) && op->getNumResults() == 1) {
       SmallVector<Value> operands;
       for (Value a : op->getOperands()) {
@@ -130,7 +122,7 @@ class SpatialBuilder {
           return {};
         operands.push_back(next);
       }
-      result = clone(op, operands, type)->getResult(0);
+      result = cloneBatchLeaf(rw, op, operands, type)->getResult(0);
     }
     if (result)
       uniformCache[key] = result;
@@ -438,9 +430,9 @@ class SpatialBuilder {
       Value acc = materialize(dot.getC(), d);
       if (!acc)
         return reject("CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN");
-      auto copy =
-          clone(op, {mapped.lookup(dot.getA()), mapped.lookup(dot.getB()), acc},
-                wider(dot.getType(), d));
+      auto copy = cloneBatchLeaf(
+          rw, op, {mapped.lookup(dot.getA()), mapped.lookup(dot.getB()), acc},
+          wider(dot.getType(), d));
       mapped.map(dot.getResult(), copy->getResult(0));
       expanded[dot.getResult()] = d;
       lowering = d == 0 ? "m_concat_matmul" : "n_concat_matmul";
@@ -490,7 +482,7 @@ class SpatialBuilder {
                       : Type{};
     if (op->getNumResults() && !result)
       return reject("CV_SPATIAL_SCALAR_RESULT_NOT_SUPPORTED");
-    auto copy = clone(op, operands, result);
+    auto copy = cloneBatchLeaf(rw, op, operands, result);
     if (result) {
       mapped.map(op->getResult(0), copy->getResult(0));
       expanded[op->getResult(0)] = resultDim;

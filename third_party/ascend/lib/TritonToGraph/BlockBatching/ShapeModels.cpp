@@ -5,6 +5,18 @@
 #include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton::cfg {
+Operation *cloneBatchLeaf(OpBuilder &builder, Operation *op,
+                          ValueRange operands, Type resultType) {
+  assert(!op->getNumRegions() && !op->getNumSuccessors() &&
+         op->getNumOperands() == operands.size() &&
+         op->getNumResults() == (resultType ? 1u : 0u));
+  Operation *copy = builder.cloneWithoutRegions(*op);
+  copy->setOperands(operands);
+  if (resultType)
+    copy->getResult(0).setType(resultType);
+  return copy;
+}
+
 Operation *cloneWithLaneAxis(Operation *op, TypeRange results,
                              IRMapping &operands, IRRewriter &rewriter) {
   if (isa<triton::UnsplatOp>(op))

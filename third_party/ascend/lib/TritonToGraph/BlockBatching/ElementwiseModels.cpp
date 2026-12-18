@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/ElementwiseModels.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -95,11 +96,6 @@ FailureOr<Operation *> rewriteBatchElementwise(
     return rewriter.create<arith::AddIOp>(loc, quotient, increment)
         .getOperation();
   }
-  // IRMapping is keyed by Value. For divsi %x, %x the inactive dividend
-  // and divisor must still receive different replacements (zero and one).
-  Operation *result = rewriter.cloneWithoutRegions(*op);
-  result->setOperands(operands);
-  result->getResult(0).setType(resultType);
-  return result;
+  return cloneBatchLeaf(rewriter, op, operands, resultType);
 }
 } // namespace mlir::triton::cfg

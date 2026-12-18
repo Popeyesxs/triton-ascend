@@ -8,6 +8,11 @@
 // CHECK-SAME: %__hacc_original_grid_y: i32
 // CHECK-SAME: %__hacc_original_grid_z: i32
 // CHECK: tensor<3x4xf32>
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0> : tensor<3x4xi32>
+// CHECK: %[[NUM:.*]] = arith.select %[[LIVE:[a-zA-Z0-9_]+]], %[[ODD:[a-zA-Z0-9_]+]], %[[ZERO]]
+// CHECK: %[[ONE:.*]] = arith.constant dense<1> : tensor<3x4xi32>
+// CHECK: %[[DEN:.*]] = arith.select %[[LIVE]], %[[ODD]], %[[ONE]]
+// CHECK: arith.divsi %[[NUM]], %[[DEN]]
 // CHECK-NOT: tt.get_num_programs
 // CHECK: tt.return
 
@@ -30,7 +35,12 @@ module {
     %ya = tt.addptr %yp, %idx : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
     %zero = arith.constant dense<0.0> : tensor<4xf32>
     %v = tt.load %xa, %mask, %zero : tensor<4x!tt.ptr<f32>>
-    %result = arith.addf %v, %gv : tensor<4xf32>
+    %one = arith.constant dense<1> : tensor<4xi32>
+    %odd = arith.ori %idx, %one : tensor<4xi32>
+    %q = arith.divsi %odd, %odd : tensor<4xi32>
+    %qf = arith.sitofp %q : tensor<4xi32> to tensor<4xf32>
+    %scaled = arith.mulf %v, %qf : tensor<4xf32>
+    %result = arith.addf %scaled, %gv : tensor<4xf32>
     tt.store %ya, %result, %mask : tensor<4x!tt.ptr<f32>>
     tt.return
   }

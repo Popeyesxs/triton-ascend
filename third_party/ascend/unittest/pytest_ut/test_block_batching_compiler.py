@@ -24,6 +24,10 @@ def _shared_accumulator_ir(direction, initializer):
     source = source.replace('%limit: i32)', '%limit: i32, %init: !tt.ptr<f32>)')
     if direction == 'batch':
         source = source.replace('%bp = tt.addptr %yp, %boff', '%bp = tt.addptr %yp, %coff')
+    if initializer == 'same_operand':
+        # The unchanged matrix input and the widened accumulator share one SSA value.
+        inputs = '%a, %zero, %zero' if direction == 'm' else '%zero, %b, %zero'
+        return source.replace('%a, %b, %zero', inputs)
     if initializer == 'constant':
         setup = '%initial = arith.constant dense<1.25> : tensor<4x4xf32>'
     elif initializer == 'scalar':
@@ -44,7 +48,8 @@ def _shared_accumulator_ir(direction, initializer):
 
 @pytest.mark.parametrize('factor', [2, 4])
 @pytest.mark.parametrize('direction,initializer', [('m', 'constant'), ('m', 'scalar'), ('m', 'column'),
-                                                   ('n', 'constant'), ('n', 'scalar'), ('n', 'row')])
+                                                   ('n', 'constant'), ('n', 'scalar'), ('n', 'row'),
+                                                   ('m', 'same_operand'), ('n', 'same_operand')])
 def test_spatial_widens_shared_accumulator(tmp_path, factor, direction, initializer):
     module = parse(tmp_path, _shared_accumulator_ir(direction, initializer))
     report = dict(ascend.passes.ttir.rewrite_block_batching(module, factor, 0, 'semantic_only', True, None))

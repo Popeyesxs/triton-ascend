@@ -4,6 +4,7 @@
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
 #include "TritonToGraph/BlockBatching/CVSpatial.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -132,10 +133,7 @@ Value permuteAddress(Value value, ArrayRef<int32_t> order, IRRewriter &rewriter,
   }
   if (llvm::is_contained(operands, Value{}))
     return {};
-  // Reindex operand slots independently. The whitelist excludes regions.
-  Operation *copy = rewriter.cloneWithoutRegions(*op);
-  copy->setOperands(operands);
-  copy->getResult(0).setType(target);
+  Operation *copy = cloneBatchLeaf(rewriter, op, operands, target);
   if (newAxis)
     cast<triton::ExpandDimsOp>(copy).setAxis(*newAxis);
   return copy->getResult(0);
