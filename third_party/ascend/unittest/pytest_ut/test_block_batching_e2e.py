@@ -85,15 +85,28 @@ def masked_rows(X, Y, N, ROWS, B: tl.constexpr, PITCH: tl.constexpr, MASK_STEP: 
 
 
 @triton.jit(do_not_specialize=['N'])
-def cyclic_pointwise(X, Y, N, B: tl.constexpr, FIXED: tl.constexpr = False):
+def cyclic_pointwise(X, Y, N, B: tl.constexpr, FIXED: tl.constexpr = False, GRID: tl.constexpr = 0):
     pid = tl.program_id(0).to(tl.int64)
-    grid = tl.num_programs(0)
+    grid = GRID if GRID else tl.num_programs(0)
     offsets = tl.arange(0, B)
     for start in range(pid * B, N, grid * B):
         idx = start + offsets
         keep = (pid * B + offsets < N) if FIXED else (idx < N)
         x = tl.load(X + idx, keep, 0)
         tl.store(Y + idx, x * 2 + 1, keep)
+
+
+@triton.jit(do_not_specialize=['N'])
+def fixed_step_state(X, Y, N, B: tl.constexpr, GRID: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, B)
+    acc = tl.full((B, ), 0., tl.float32)
+    for start in range(pid * B, N, GRID * B):
+        idx = start + cols
+        # A masked load alone cannot suppress this iteration's increment.
+        acc = acc + tl.load(X + idx, idx < N, 0.) + 1.
+    dest = pid * B + cols
+    tl.store(Y + dest, acc, dest < N)
 
 
 @triton.jit(do_not_specialize=['N'])
@@ -658,12 +671,13 @@ class TestVV:
         plans = kernel.block_batching['layout']['accesses']
         assert len(plans) == 2 and all(p['rewritten'] and p['action'] == 'MemoryView' for p in plans)
 
+    @pytest.mark.parametrize('constant_step', [False, True])
     @pytest.mark.parametrize('grid,factor,n', [(2, 2, 65), (2, 2, 96), (2, 2, 97), (2, 2, 128), (7, 3, 480)])
-    def test_cyclic_fixed_columns_preserve_whole_active_tiles(self, grid, factor, n):
+    def test_cyclic_fixed_columns_preserve_whole_active_tiles(self, grid, factor, n, constant_step):
         x = torch.arange(512, dtype=torch.float32)
         out = torch.full_like(x, -11., device='npu')
-        kernel = cyclic_pointwise[(grid, )](x.npu(), out, n, 32, True, block_batching_factor=factor,
-                                            block_batching_axis=0)
+        kernel = cyclic_pointwise[(grid, )](x.npu(), out, n, 32, True, grid if constant_step else 0,
+                                            block_batching_factor=factor, block_batching_axis=0)
         # All original first tiles are full. N bounds the start of each
         # subsequent iteration, independently of the fixed column mask.
         end = triton.cdiv(n, 32) * 32
@@ -672,6 +686,23 @@ class TestVV:
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
         assert_applied(kernel, factor)
         assert all(a['rewritten'] for a in kernel.block_batching['layout']['accesses'])
+
+    @pytest.mark.parametrize('n', [65, 96, 97, 128, 129])
+    def test_fixed_step_program_lanes_freeze_inactive_state(self, n):
+        x = torch.arange(1, 257, dtype=torch.float32)
+        out = torch.full_like(x, -11., device='npu')
+        kernel = fixed_step_state[(2, )](x.npu(), out, n, 32, 2, block_batching_factor=2, block_batching_axis=0)
+        expected = torch.full_like(x, -11.)
+        expected[:64] = 0
+        for start in range(0, n, 32):
+            dest = start % 64
+            count = min(n - start, 32)
+            expected[dest:dest + count] += x[start:start + count]
+            expected[dest:dest + 32] += 1.
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        assert_applied(kernel, 2)
+        assert kernel.last_launch['batch_grid'] == (1, 1, 1)
+        assert kernel.block_batching['computation']['schedule'] == 'program_lanes'
 
     def test_cyclic_loop_masks_short_group_and_final_element(self):
         # Only the first program enters the last iteration. The last group has two inactive lanes.

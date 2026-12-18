@@ -14,7 +14,7 @@ import math
 import os
 import threading
 
-IMPLEMENTATION_VERSION = 60
+IMPLEMENTATION_VERSION = 61
 
 
 # Requests and the execution state owned by each compiled candidate.

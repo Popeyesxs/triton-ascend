@@ -36,7 +36,7 @@ public:
       Operation *function,
       llvm::function_ref<void(Operation *, const WalkStage &)> visit = nullptr);
   ArrayRef<Value> combinerCaptures(Operation *op);
-  // Scalar prefix of lanes entering the current cyclic iteration, before
+  // Scalar prefix of lanes entering the current program-loop iteration, before
   // the grid mask. Shared by semantic lanes and projected memory views.
   Value iterationLanes;
   ArrayRef<Operation *> sourceAccesses() const { return sources; }

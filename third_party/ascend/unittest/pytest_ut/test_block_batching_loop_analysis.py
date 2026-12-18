@@ -80,5 +80,6 @@ def test_retile_all_program_queries_on_selected_axis(tmp_path, cyclic):
     assert report['vv_lowering'] == 'vector_lanes_v1'
     assert module.verify()
     assert str(module).count('tt.get_program_id') == 1
-    # Either upper-IV for the cyclic tail or lower(1)-lower(0) for blocked spacing.
-    assert str(module).count('arith.subi') == 1
+    # Both need upper-IV. The constant step also needs lower(1)-lower(0).
+    assert str(module).count('arith.subi') == (1 if cyclic else 2)
+    assert 'arith.ceildivsi' in str(module)

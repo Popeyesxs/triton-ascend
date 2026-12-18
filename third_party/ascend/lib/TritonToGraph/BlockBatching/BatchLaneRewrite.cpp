@@ -350,16 +350,29 @@ private:
     if (!rowInt || rowInt.getWidth() < 32)
       return reject("LOOP_RETILING_FAILED");
     auto rowVec = RankedTensorType::get({lanes}, rowType);
-    if (plan.logicalAxis()->distribution == BatchLogicalAxis::Cyclic) {
-      // The cyclic lower bound and grid stride share this proven spacing.
+    bool cyclic = plan.logicalAxis()->distribution == BatchLogicalAxis::Cyclic;
+    if (cyclic)
       rows = constant(rowType, plan.logicalAxis()->chunk);
-      // Inside this loop 0 <= iv < upper. Lane u runs iff u*R < upper-iv.
-      // Clamp before projecting to a tile, independently of the source mask.
+    // A constant step can also be grid * rows. With a shared upper bound,
+    // lane u enters this iteration iff u * rows < upper - iv. Keep per-program
+    // segment ends local to their own lanes.
+    if (cyclic || !workspace.isVarying(loop.getUpperBound())) {
       Value remaining = rewriter.create<arith::SubIOp>(
           loc, created.getUpperBound(), created.getInductionVar());
-      Value count = rewriter.create<arith::CeilDivSIOp>(loc, remaining, rows);
-      count =
-          rewriter.create<arith::MinSIOp>(loc, count, constant(rowType, lanes));
+      Value divisor = rows;
+      if (!cyclic)
+        divisor =
+            rewriter.create<arith::MaxSIOp>(loc, rows, constant(rowType, 1));
+      Value count =
+          rewriter.create<arith::CeilDivSIOp>(loc, remaining, divisor);
+      Value width = constant(rowType, lanes);
+      count = rewriter.create<arith::MinSIOp>(loc, count, width);
+      if (!cyclic) {
+        // A zero spacing gives every program the same lower bound.
+        Value sameStart = rewriter.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::eq, rows, constant(rowType, 0));
+        count = rewriter.create<arith::SelectOp>(loc, sameStart, width, count);
+      }
       workspace.iterationLanes = count;
       if (rowInt.getWidth() != 32)
         count = rewriter.create<arith::TruncIOp>(loc, i32, count);
