@@ -672,11 +672,7 @@ LogicalResult BatchMemoryRewriter::buildMask(const BatchLayoutPlan &plan,
   Value logicalBase = base;
   if (plan.origin)
     logicalBase = r.create<arith::AddIOp>(loc, base, constant(plan.origin));
-  // The mask must track the same iteration offsets as the address.
-  // Require zero element origin. Unit stride keeps the coefficient,
-  // while a stride match gives one row per step. Both coefficients
-  // come from toBatchExpr and carry no range provenance.
-  Value shifted;
+  // Keep the existing address-unit restrictions on view eligibility.
   bool unit = isConstant(plan.elementStride, 1);
   for (const auto &term : plan.restTerms) {
     if (term.kind != K::Induction)
@@ -687,15 +683,15 @@ LogicalResult BatchMemoryRewriter::buildMask(const BatchLayoutPlan &plan,
       result.reason = "LOOP_MASK_UNIT_MISMATCH";
       return success();
     }
-    Value shift = wide(inductionVars.lookup(term.id));
+  }
+  // Only the original predicate can authorize a shift of the mask.
+  Value shifted;
+  for (auto [id, coefficient] : plan.maskInductions) {
+    Value shift = wide(inductionVars.lookup(id));
     if (!shift)
-      return function.emitError("unmapped planned loop induction");
-    if (unit && !isConstant(term.coefficient, 1)) {
-      Value scale = upper(term.coefficient);
-      if (!scale)
-        return function.emitError("invalid planned loop coefficient");
-      shift = r.create<arith::MulIOp>(loc, shift, scale);
-    }
+      return function.emitError("unmapped mask loop induction");
+    if (coefficient != 1)
+      shift = r.create<arith::MulIOp>(loc, shift, constant(coefficient));
     shifted =
         r.create<arith::AddIOp>(loc, shifted ? shifted : logicalBase, shift);
   }
@@ -706,7 +702,7 @@ LogicalResult BatchMemoryRewriter::buildMask(const BatchLayoutPlan &plan,
       r.create<arith::MulIOp>(loc, grid, constant(plan.tileExtent));
   if (plan.origin)
     endpoint = r.create<arith::AddIOp>(loc, endpoint, constant(plan.origin));
-  // Only the accessed row moves with the loop. The grid still bounds
+  // Only the predicate coordinate moves with the loop. The grid bounds
   // unshifted lanes, so taking a single minimum would drop valid reads.
   Value limitValue = upper(plan.upper);
   if (!limitValue)

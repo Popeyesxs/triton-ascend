@@ -74,6 +74,16 @@ def row_reduction(X, Y, N: tl.constexpr, B: tl.constexpr, SCAN: tl.constexpr):
     tl.store(Y + row * N + col, y, col < N)
 
 
+@triton.jit(do_not_specialize=['N', 'ROWS'])
+def masked_rows(X, Y, N, ROWS, B: tl.constexpr, PITCH: tl.constexpr, MASK_STEP: tl.constexpr):
+    col = tl.program_id(0) * B + tl.arange(0, B)
+    for row in range(ROWS):
+        index = row * PITCH + col
+        keep = row * MASK_STEP + col < N
+        v = tl.load(X + index, keep, 0.)
+        tl.store(Y + index, v + 1., keep)
+
+
 @triton.jit(do_not_specialize=['N'])
 def cyclic_pointwise(X, Y, N, B: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
@@ -631,6 +641,21 @@ class TestVV:
         torch.testing.assert_close(y[:129].cpu(), expected, rtol=2.e-5, atol=2.e-5)
         assert (y[129] == -12345).all()
         assert_applied(kernel, 2)
+
+    @pytest.mark.parametrize('mask_step', [0, 128, 256])
+    def test_mask_coordinate_is_independent_of_row_pitch(self, mask_step):
+        src = torch.arange(512, dtype=torch.float32).reshape(2, 256)
+        out = torch.full_like(src, -11., device='npu')
+        kernel = masked_rows[(8, )](src.npu(), out, 201 + mask_step, 2, 32, 256, mask_step, block_batching_factor=2,
+                                    block_batching_axis=0)
+        torch.npu.synchronize()
+        expected = torch.full_like(src, -11.)
+        expected[0, :201 + mask_step] = src[0, :201 + mask_step] + 1.
+        expected[1, :201] = src[1, :201] + 1.
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        assert_applied(kernel, 2)
+        plans = kernel.block_batching['layout']['accesses']
+        assert len(plans) == 2 and all(p['rewritten'] and p['action'] == 'MemoryView' for p in plans)
 
     def test_cyclic_loop_masks_short_group_and_final_element(self):
         # Only the first program enters the last iteration. The last group has two inactive lanes.

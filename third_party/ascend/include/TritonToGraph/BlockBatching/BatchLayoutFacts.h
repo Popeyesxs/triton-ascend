@@ -4,6 +4,7 @@
 #include "TritonToGraph/BlockBatching/BatchExpr.h"
 #include "llvm/ADT/SmallVector.h"
 #include <string>
+#include <utility>
 namespace mlir::triton::cfg {
 using llvm::SmallVector;
 inline constexpr unsigned kBatchLayoutPlannerVersion = 2;
@@ -26,6 +27,8 @@ struct BatchLayoutPlan {
   bool symbolic = false;
   bool linearMemoryView = false;
   SmallVector<BatchLayoutTerm> restTerms;
+  // Loop ID and signed coefficient in the source mask's logical coordinate.
+  SmallVector<std::pair<int64_t, int64_t>, 0> maskInductions;
   SmallVector<BatchExprRef> residualMasks;
   std::string reason = "DIRECTION_UNPROVEN", maskClass = "unknown";
   std::string location;

@@ -110,10 +110,10 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
       continue;
     if (std::get<0>(key) == K::Coordinate && value > 0)
       axes.push_back(std::get<1>(key));
-    // The iteration offset translates every lane equally. Accept it without
-    // binding it to a program direction.
+    // The mask may advance independently of the pointer (e.g. a fixed
+    // column bound shared by successive rows).
     else if (std::get<0>(key) == K::Induction)
-      continue;
+      plan.maskInductions.emplace_back(std::get<1>(key), value);
     else if (key != Key{K::Program, plan.gridAxis, 0})
       return false;
   }
