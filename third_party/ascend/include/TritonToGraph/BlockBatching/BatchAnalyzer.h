@@ -33,7 +33,7 @@ class BatchAnalyzer {
   int rootOnly(Value, unsigned &);
   Pointer pointer(Value, const Axes &, bool normalizedBool = false);
   Pointer addressInteger(Value, const Axes &);
-  E mask(Value, const Axes &);
+  E mask(Value, const Axes &, unsigned depth = 0);
 
 public:
   std::string reason;

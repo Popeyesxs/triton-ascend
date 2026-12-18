@@ -11,6 +11,42 @@ pytestmark = pytest.mark.backend('native')
 # Rectangular masks and shared origins
 
 
+@pytest.mark.parametrize('kind,depth,accepted', [
+    ('shared', 0, True), ('shared', 8, True), ('shared', 10, False), ('shared', 12, False),
+    ('diamond', 16, False), ('chain', 255, True), ('chain', 256, False), ('compare', 10, False),
+])
+def test_mask_budget_counts_expanded_uses(tmp_path, kind, depth, accepted):
+    if kind == 'compare':
+        # Integer budget exhaustion must not turn into an unknown predicate.
+        lines = [f'%v{i + 1} = arith.addi %v{i}, %v{i} : tensor<4xi32>' for i in range(depth)]
+        lines.append(f'%mask = arith.cmpi slt, %v{depth}, %nv : tensor<4xi32>')
+        mask = '\n    '.join(lines).replace('%v0', '%idx')
+    else:
+        lines = ['%m0 = arith.constant dense<true> : tensor<4xi1>']
+        if kind == 'diamond':
+            lines = ['%m0 = arith.cmpi slt, %idx, %nv : tensor<4xi32>',
+                     '%m1 = arith.cmpi slt, %range, %nv : tensor<4xi32>']
+        for i in range(len(lines) - 1, depth):
+            rhs = {'shared': i, 'diamond': i - 1, 'chain': 0}[kind]
+            lines.append(f'%m{i + 1} = arith.andi %m{i}, %m{rhs} : tensor<4xi1>')
+        mask = '\n    '.join(lines).replace(f'%m{depth} =', '%mask =')
+    source = pointwise(0).replace('%mask = arith.cmpi slt, %idx, %nv : tensor<4xi32>', mask)
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert module.verify()
+    if accepted:
+        assert report['compile_status'] == 'REWRITTEN', report
+        guard = RuntimeGuard(json.loads(report['guard_json']), 2)
+        assert guard([1 << 34, 1 << 46, 8], (2, 1, 1))[0]
+    else:
+        assert report['compile_status'] == 'REJECTED', report
+        assert report['reason'] == 'ANALYSIS_BUDGET_EXCEEDED'
+        if kind == 'chain':
+            assert report['operation'] == 'arith.constant'
+        assert not report['guard_json'] and str(module) == before
+
+
 def with_lower_bound(text, value='%idx', bound='0'):
     extra = f'''%lower = arith.constant dense<{bound}> : tensor<4xi32>
     %nonnegative = arith.cmpi sge, {value}, %lower : tensor<4xi32>

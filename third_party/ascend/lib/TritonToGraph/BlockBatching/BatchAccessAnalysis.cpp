@@ -414,9 +414,15 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value value,
   base.checks.push_back(base.offset);
   return base;
 }
-E BatchAnalyzer::mask(Value value, const Axes &axes) {
-  if (!value)
+E BatchAnalyzer::mask(Value value, const Axes &axes, unsigned depth) {
+  // The guard encodes a tree. Charge each use of a shared subtree against
+  // the access budget, and bound recursion even for a skinny conjunction.
+  if (!value || !spend(value))
     return nullptr;
+  if (depth >= 256) {
+    fail(value, "ANALYSIS_BUDGET_EXCEEDED");
+    return nullptr;
+  }
   Operation *op = value.getDefiningOp();
   if (!op)
     return K::leaf(K::Unknown);
@@ -424,12 +430,15 @@ E BatchAnalyzer::mask(Value value, const Axes &axes) {
   if (isa<arith::ConstantOp>(op) && matchPattern(op, m_ConstantInt(&n)))
     return K::leaf(n.isZero() ? K::False : K::True);
   if (auto mapped = sourceAxes(op, axes))
-    return mask(op->getOperand(0), *mapped);
+    return mask(op->getOperand(0), *mapped, depth + 1);
   if (auto splat = dyn_cast<triton::SplatOp>(op))
-    return mask(splat.getSrc(), {});
-  if (isa<arith::AndIOp>(op))
-    return K::node(K::And, 1, mask(op->getOperand(0), axes),
-                   mask(op->getOperand(1), axes));
+    return mask(splat.getSrc(), {}, depth + 1);
+  if (auto both = dyn_cast<arith::AndIOp>(op)) {
+    E lhs = mask(both.getLhs(), axes, depth + 1);
+    E rhs = mask(both.getRhs(), axes, depth + 1);
+    return lhs && rhs ? K::node(K::And, 1, std::move(lhs), std::move(rhs))
+                      : nullptr;
+  }
   auto cmp = dyn_cast<arith::CmpIOp>(op);
   if (!cmp)
     return K::leaf(K::Unknown);
@@ -455,16 +464,17 @@ E BatchAnalyzer::mask(Value value, const Axes &axes) {
   default:
     return K::leaf(K::Unknown);
   }
-  // A data-dependent mask may be ignored for a conservative full-box proof.
-  auto previousReason = reason;
-  Operation *previousOperation = operation;
+  // A data-dependent mask may use a full-box proof. An exhausted analysis
+  // must decline at the original failing operation.
   E lhs = integer(cmp.getLhs(), axes);
   scalarBounds = true;
   E rhs = integer(cmp.getRhs(), axes);
   scalarBounds = false;
+  if (reason == "ANALYSIS_BUDGET_EXCEEDED")
+    return nullptr;
   if (!reason.empty()) {
-    reason = previousReason;
-    operation = previousOperation;
+    reason.clear();
+    operation = nullptr;
     return K::leaf(K::Unknown);
   }
   if (nonnegative) {
