@@ -42,6 +42,30 @@ def test_opaque_reads_must_all_reach_the_terminal_store(tmp_path, operands):
         assert str(module) == before
 
 
+@pytest.mark.parametrize('stride,accepted', [(4, True), (2, False)])
+def test_pointer_roundtrip_shared_offsets(tmp_path, stride, accepted):
+    # The alignment proof must still hold on both paths through a shared offset.
+    address = f"""%addr = tt.ptr_to_int %x : !tt.ptr<f32> -> i64
+    %s = arith.constant {stride} : i64
+    %gap = arith.constant 8 : i64
+    %left = arith.addi %s, %gap : i64
+    %right = arith.subi %s, %gap : i64
+    %delta = arith.addi %left, %right : i64
+    %adjusted = arith.addi %addr, %delta : i64
+    %ptr = tt.int_to_ptr %adjusted : i64 -> !tt.ptr<f32>
+    %xp = tt.splat %ptr"""
+    module = parse(tmp_path, pointwise(0).replace('%xp = tt.splat %x', address))
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert module.verify()
+    if accepted:
+        assert report['compile_status'] == 'REWRITTEN', report
+        assert 'tt.int_to_ptr' not in str(module)
+    else:
+        assert report['reason'] == 'POINTER_ROUNDTRIP_NOT_LOWERABLE', report
+        assert str(module) == before
+
+
 # Rectangular masks and shared origins
 
 
