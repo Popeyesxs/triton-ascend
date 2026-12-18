@@ -35,6 +35,37 @@ def test_step_proof_visits_shared_factors_once(tmp_path, seed):
         assert str(module) == before
 
 
+def test_rebuild_resultless_loop_and_one_sided_if(tmp_path):
+    # Both source regions have implicit yields. Only the loop's zero-trip
+    # guard needs a second branch.
+    body = """    scf.for %i = %b to %n step %b : i32 {
+      %first = arith.cmpi eq, %i, %b : i32
+      scf.if %first {
+        tt.store %ya, %result, %mask : tensor<4x!tt.ptr<f32>>
+      }
+    }"""
+    module = parse(tmp_path, pointwise(0).replace('    tt.store %ya, %result, %mask : tensor<4x!tt.ptr<f32>>', body))
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert module.verify()
+    parent, region = {}, {}
+
+    def collect(op):
+        name = op.get_name()
+        if name == 'scf.if':
+            name = 'branch' if op.get_region(1).empty() else 'gate'
+        if name in ('gate', 'scf.for', 'branch', 'tt.store'):
+            assert name not in parent
+            parent[name] = op.get_block().get_parent().id()
+            if op.get_num_regions():
+                region[name] = op.get_region(0).id()
+
+    module.walk(collect)
+    assert parent['scf.for'] == region['gate']
+    assert parent['branch'] == region['scf.for']
+    assert parent['tt.store'] == region['branch']
+
+
 @pytest.mark.parametrize('capped,reason,operation', [
     (True, 'UNSUPPORTED_ADDRESS_EXPRESSION', 'arith.minsi'),
     (False, 'ANALYSIS_BUDGET_EXCEEDED', 'arith.constant'),

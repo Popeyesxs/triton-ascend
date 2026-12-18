@@ -7,6 +7,7 @@
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
+#include "TritonToGraph/Transforms/SCFRebuild.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -182,15 +183,6 @@ private:
                : original;
   }
 
-  LogicalResult emitBody(Block &source, Block *target, TypeRange yieldTypes) {
-    for (Operation &op : source) {
-      rewriter.setInsertionPointToEnd(target);
-      if (failed(emitOp(&op, yieldTypes)))
-        return failure();
-    }
-    return success();
-  }
-
   LogicalResult emitOp(Operation *op, TypeRange yieldTypes) {
     current = op;
     loc = op->getLoc();
@@ -237,35 +229,25 @@ private:
           return workspace.isVarying(v) ? Type(liftedType(v.getType()))
                                         : v.getType();
         });
-    Operation *replacement = nullptr;
+    auto emit = [&](Operation *child) { return emitOp(child, resultTypes); };
+    FailureOr<ResultRange> replacement;
     if (auto branch = dyn_cast<scf::IfOp>(op)) {
       Value condition = workspace.lookupGenerated(branch.getCondition());
       if (!condition)
         return bindingError();
-      auto created = rewriter.create<scf::IfOp>(
-          loc, resultTypes, condition, !branch.getElseRegion().empty());
-      created->setAttrs(op->getAttrs());
-      for (auto [from, to] :
-           llvm::zip(op->getRegions(), created->getRegions())) {
-        if (from.empty())
-          continue;
-        // Remove implicit yields inserted by SCF builders before emitting
-        // the source body.
-        to.front().clear();
-        if (failed(emitBody(from.front(), &to.front(), resultTypes)))
-          return failure();
-      }
-      replacement = created;
-    } else if (failed(emitLoop(cast<scf::ForOp>(op), resultTypes, replacement)))
+      replacement =
+          graph::rebuildIf(rewriter, branch, condition, resultTypes, emit);
+    } else
+      replacement = emitLoop(cast<scf::ForOp>(op), resultTypes, emit);
+    if (failed(replacement))
       return failure();
-    for (auto [old, result] :
-         llvm::zip(op->getResults(), replacement->getResults()))
+    for (auto [old, result] : llvm::zip_equal(op->getResults(), *replacement))
       workspace.bindGenerated(old, result, workspace.isVarying(old));
     return success();
   }
 
-  LogicalResult emitLoop(scf::ForOp loop, ArrayRef<Type> resultTypes,
-                         Operation *&replacement) {
+  FailureOr<ResultRange> emitLoop(scf::ForOp loop, ArrayRef<Type> resultTypes,
+                                  graph::EmitSCFOp emit) {
     // scf.for needs scalar bounds even when the body uses per-lane program IDs.
     Value rows;
     std::array bounds{workspace.lookupGenerated(loop.getLowerBound()),
@@ -289,52 +271,30 @@ private:
         return reject(retiled.diagnostic().reason);
       bounds = std::move(retiled).takeValue();
     }
-    auto [lower, upper, stride] = bounds;
     SmallVector<Value> init;
     for (auto [value, type] : llvm::zip(loop.getInitArgs(), resultTypes))
       init.push_back(lift(value, type));
     if (llvm::is_contained(init, Value{}))
       return bindingError();
-    // A backend loop-invariant-yield fold can replace a tensor result
-    // even on a zero-trip loop. Express the original zero-trip result
-    // explicitly, while leaving the positive iteration sequence intact.
-    scf::IfOp gate;
-    if (!cv || cvLoopNeedsZeroTripGuard(loop)) {
-      Value nonempty = rewriter.create<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::slt, lower, upper);
-      gate = rewriter.create<scf::IfOp>(loc, resultTypes, nonempty, true);
-      for (Region &region : gate->getRegions())
-        region.front().clear();
-      rewriter.setInsertionPointToEnd(&gate.getThenRegion().front());
-    }
-    auto created = rewriter.create<scf::ForOp>(loc, lower, upper, stride, init);
-    created->setAttrs(loop->getAttrs());
-
-    created.getBody()->clear();
     llvm::SaveAndRestore<Value> restoreLive(live);
-    if (failed(bindInduction(loop, created, rows)))
-      return failure();
-    for (auto [from, to, initial, yielded] :
-         llvm::zip(loop.getRegionIterArgs(), created.getRegionIterArgs(), init,
-                   loop.getYieldedValues())) {
-      Value mapped = to;
-      if (matrix)
-        if (Value affine = matrix->pointerRecurrence(from, initial, yielded,
-                                                     created, rewriter))
-          mapped = affine;
-      workspace.bindGenerated(from, mapped, workspace.isVarying(from));
-    }
-    if (failed(emitBody(*loop.getBody(), created.getBody(), resultTypes)))
-      return failure();
-    replacement = created;
-    if (gate) {
-      rewriter.setInsertionPointToEnd(&gate.getThenRegion().front());
-      rewriter.create<scf::YieldOp>(loop.getLoc(), created.getResults());
-      rewriter.setInsertionPointToEnd(&gate.getElseRegion().front());
-      rewriter.create<scf::YieldOp>(loop.getLoc(), init);
-      replacement = gate;
-    }
-    return success();
+    auto bind = [&](scf::ForOp created) -> LogicalResult {
+      if (failed(bindInduction(loop, created, rows)))
+        return failure();
+      for (auto [from, to, initial, yielded] :
+           llvm::zip(loop.getRegionIterArgs(), created.getRegionIterArgs(),
+                     init, loop.getYieldedValues())) {
+        Value mapped = to;
+        if (matrix)
+          if (Value affine = matrix->pointerRecurrence(from, initial, yielded,
+                                                       created, rewriter))
+            mapped = affine;
+        workspace.bindGenerated(from, mapped, workspace.isVarying(from));
+      }
+      return success();
+    };
+    // Prevent invariant-yield folding from changing empty-loop results.
+    return graph::rebuildFor(rewriter, loop, bounds, init,
+                             !cv || cvLoopNeedsZeroTripGuard(loop), bind, emit);
   }
 
   LogicalResult bindInduction(scf::ForOp loop, scf::ForOp created, Value rows) {
@@ -343,8 +303,6 @@ private:
                               false);
       return success();
     }
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(created.getBody());
     // The induction variable may be i64 after
     // tl.program_id(0).cast(tl.int64), while tt.make_range produces i32
     // lane IDs. Match their widths before forming iv + u*R, or the

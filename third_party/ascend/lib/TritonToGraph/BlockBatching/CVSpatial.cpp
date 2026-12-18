@@ -4,6 +4,7 @@
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
+#include "TritonToGraph/Transforms/SCFRebuild.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
@@ -289,38 +290,16 @@ class SpatialBuilder {
                                   : widenUniform(old, d);
   }
 
-  LogicalResult rewriteRegion(Block &source, Block &target) {
-    OpBuilder::InsertionGuard guard(rw);
-    rw.setInsertionPointToEnd(&target);
-    for (Operation &op : source)
-      if (failed(rewrite(&op)))
-        return failure();
-    return success();
-  }
-
   LogicalResult rewriteControl(Operation *op) {
-    OpBuilder::InsertionGuard guard(rw);
-    SmallVector<Type> types;
-    for (Value result : op->getResults())
-      types.push_back(dim(result) < 0
-                          ? result.getType()
-                          : Type(wider(result.getType(), dim(result))));
-    Operation *replacement;
+    auto emit = [&](Operation *child) { return rewrite(child); };
+    FailureOr<ResultRange> replacement;
     if (auto branch = dyn_cast<scf::IfOp>(op)) {
-      auto created = rw.create<scf::IfOp>(op->getLoc(), types,
-                                          mapped.lookup(branch.getCondition()),
-                                          !branch.getElseRegion().empty());
-      created->setAttrs(op->getAttrs());
-      for (auto [from, to] :
-           llvm::zip(op->getRegions(), created->getRegions())) {
-        if (from.empty())
-          continue;
-        while (!to.front().empty())
-          rw.eraseOp(&to.front().back());
-        if (failed(rewriteRegion(from.front(), to.front())))
-          return failure();
-      }
-      replacement = created;
+      auto types = llvm::map_to_vector(branch.getResults(), [&](Value result) {
+        return dim(result) < 0 ? result.getType()
+                               : Type(wider(result.getType(), dim(result)));
+      });
+      replacement = graph::rebuildIf(
+          rw, branch, mapped.lookup(branch.getCondition()), types, emit);
     } else {
       auto loop = cast<scf::ForOp>(op);
       SmallVector<Value> init;
@@ -331,46 +310,21 @@ class SpatialBuilder {
           return reject("CV_SPATIAL_UNIFORM_INIT_NOT_PROVEN");
         init.push_back(next);
       }
-      Value lower = mapped.lookup(loop.getLowerBound());
-      Value upper = mapped.lookup(loop.getUpperBound());
-      Value step = mapped.lookup(loop.getStep());
-      // Wrapping an accumulator recurrence forces the consumer to move its
-      // f32 result across a new if boundary (L0C -> UB). Only invariant or
-      // unclassified yields need the explicit zero-trip workaround.
-      scf::IfOp gate;
-      if (cvLoopNeedsZeroTripGuard(loop)) {
-        Value nonempty = rw.create<arith::CmpIOp>(
-            op->getLoc(), arith::CmpIPredicate::slt, lower, upper);
-        gate = rw.create<scf::IfOp>(op->getLoc(), types, nonempty, true);
-        for (Region &region : gate->getRegions())
-          while (!region.front().empty())
-            rw.eraseOp(&region.front().back());
-        rw.setInsertionPointToEnd(&gate.getThenRegion().front());
-      }
-      auto created =
-          rw.create<scf::ForOp>(op->getLoc(), lower, upper, step, init);
-      created->setAttrs(op->getAttrs());
-      while (!created.getBody()->empty())
-        rw.eraseOp(&created.getBody()->back());
-      mapped.map(loop.getInductionVar(), created.getInductionVar());
-      for (auto [from, to] :
-           llvm::zip(loop.getRegionIterArgs(), created.getRegionIterArgs()))
-        mapped.map(from, to);
-      if (failed(rewriteRegion(*loop.getBody(), *created.getBody())))
-        return failure();
-      if (gate) {
-        rw.setInsertionPointToEnd(&gate.getThenRegion().front());
-        rw.create<scf::YieldOp>(op->getLoc(), created.getResults());
-        rw.setInsertionPointToEnd(&gate.getElseRegion().front());
-        rw.create<scf::YieldOp>(op->getLoc(), init);
-        replacement = gate;
-      } else {
-        replacement = created;
-      }
+      std::array bounds{mapped.lookup(loop.getLowerBound()),
+                        mapped.lookup(loop.getUpperBound()),
+                        mapped.lookup(loop.getStep())};
+      auto bind = [&](scf::ForOp created) {
+        mapped.map(loop.getBody()->getArguments(),
+                   created.getBody()->getArguments());
+        return success();
+      };
+      // Keep f32 accumulators in L0C unless a zero-trip gate is needed.
+      replacement = graph::rebuildFor(
+          rw, loop, bounds, init, cvLoopNeedsZeroTripGuard(loop), bind, emit);
     }
-    for (auto [from, to] :
-         llvm::zip(op->getResults(), replacement->getResults()))
-      mapped.map(from, to);
+    if (failed(replacement))
+      return failure();
+    mapped.map(op->getResults(), *replacement);
     return success();
   }
 
