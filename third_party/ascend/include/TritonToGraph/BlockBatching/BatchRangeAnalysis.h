@@ -21,6 +21,17 @@ std::optional<int64_t> batchLoopConstantTripCount(const BatchLoopFact &loop);
 // unsafe arithmetic must never reach the SCF unroller, even in a dead
 // candidate.
 enum class BatchLoopArithmetic { StaticSafe, NeedsRuntimeGuard, Unsafe };
+// A snapshot of the known scalar bounds from either source facts or live IR.
+// The checked count is present only for a proven static grouping.
+struct BatchLoopConstants {
+  unsigned bits;
+  std::optional<int64_t> lower, upper, step;
+
+  static BatchLoopConstants get(const BatchLoopFact &loop);
+  std::optional<int64_t> tripCount() const;
+  std::pair<BatchLoopArithmetic, std::optional<int64_t>>
+  checkGrouping(int64_t factor) const;
+};
 BatchLoopArithmetic batchLoopIterationArithmetic(const BatchLoopFact &loop,
                                                  int64_t factor);
 // Largest d dividing every possible trip count. 1 when nothing is proven;

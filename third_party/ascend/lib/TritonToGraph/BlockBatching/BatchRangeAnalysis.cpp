@@ -193,70 +193,64 @@ bool batchLoopBoundsAreLaneUniform(const BatchLoopFact &loop,
          BatchExpr::isLaneUniform(loop.step, mergeAxis);
 }
 
-// Compute in a widened domain even for callers with two signed i64 endpoints.
-static std::optional<int64_t> tripCount(int64_t lower, int64_t upper,
-                                        int64_t step) {
-  if (upper <= lower)
-    return 0;
-  const llvm::APInt lo(128, lower, true), hi(128, upper, true);
-  const llvm::APInt stride(128, step, true);
-  const llvm::APInt trips = (hi - lo + stride - 1).udiv(stride);
-  if (!trips.isSignedIntN(64))
+BatchLoopConstants BatchLoopConstants::get(const BatchLoopFact &loop) {
+  return {loop.bits, K::constant(loop.lower), K::constant(loop.upper),
+          K::constant(loop.step)};
+}
+
+std::optional<int64_t> BatchLoopConstants::tripCount() const {
+  if (!lower || !upper || !step || *step <= 0)
     return std::nullopt;
-  return trips.getSExtValue();
+  if (*upper <= *lower)
+    return 0;
+  // The difference of two signed i64 endpoints may need 65 bits.
+  const llvm::APInt lo(128, *lower, true), hi(128, *upper, true);
+  const llvm::APInt stride(128, *step, true);
+  return (hi - lo + stride - 1).udiv(stride).trySExtValue();
 }
 
 std::optional<int64_t> batchLoopConstantTripCount(const BatchLoopFact &loop) {
-  auto step = batchLoopConstantStep(loop);
-  if (!step || *step <= 0)
-    return std::nullopt;
-  auto lower = BatchExpr::constant(loop.lower);
-  auto upper = BatchExpr::constant(loop.upper);
-  return lower && upper ? tripCount(*lower, *upper, *step) : std::nullopt;
+  return BatchLoopConstants::get(loop).tripCount();
 }
 
 BatchLoopArithmetic batchLoopIterationArithmetic(const BatchLoopFact &loop,
                                                  int64_t factor) {
+  return BatchLoopConstants::get(loop).checkGrouping(factor).first;
+}
+
+std::pair<BatchLoopArithmetic, std::optional<int64_t>>
+BatchLoopConstants::checkGrouping(int64_t factor) const {
   using Result = BatchLoopArithmetic;
-  if (factor <= 0 || !loop.bits || loop.bits > 64)
-    return Result::Unsafe;
-  auto wide = [](int64_t value) { return llvm::APInt(128, value, true); };
-  auto fits = [&](const llvm::APInt &value) {
-    return value.isSignedIntN(loop.bits);
-  };
-  auto lower = BatchExpr::constant(loop.lower);
-  auto upper = BatchExpr::constant(loop.upper);
-  auto step = BatchExpr::constant(loop.step);
+  if (factor <= 0 || !bits || bits > 64)
+    return {Result::Unsafe, {}};
+  auto wide = [](int64_t v) { return llvm::APInt(128, v, true); };
+  auto fits = [&](const llvm::APInt &v) { return v.isSignedIntN(bits); };
+
+  // Even with dynamic bounds, a guard cannot repair a known overflow.
   if (!fits(wide(factor)) || (lower && !fits(wide(*lower))) ||
       (upper && !fits(wide(*upper))) ||
-      (step &&
-       (*step <= 0 || !fits(wide(*step)) || !fits(wide(*step) * wide(factor)))))
-    return Result::Unsafe;
+      (lower && upper && *upper > *lower && !fits(wide(*upper) - wide(*lower))))
+    return {Result::Unsafe, {}};
+  if (!step)
+    return {Result::NeedsRuntimeGuard, {}};
+  const auto stride = wide(*step), group = stride * wide(factor);
+  if (*step <= 0 || !fits(stride) || !fits(group) ||
+      (upper && !fits(wide(*upper) + group)))
+    return {Result::Unsafe, {}};
+  if (!lower || !upper)
+    return {Result::NeedsRuntimeGuard, {}};
 
-  // These checks also apply when another bound is dynamic. The guard cannot
-  // repair a statically overflowing step, difference or endpoint.
-  if (lower && upper && *upper > *lower && !fits(wide(*upper) - wide(*lower)))
-    return Result::Unsafe;
-  if (upper && step && !fits(wide(*upper) + wide(*step) * wide(factor)))
-    return Result::Unsafe;
-  if (!lower || !upper || !step)
-    return Result::NeedsRuntimeGuard;
-
-  auto trips = tripCount(*lower, *upper, *step);
+  auto trips = tripCount();
   if (!trips)
-    return Result::Unsafe;
-  if (*trips == 0)
-    return Result::StaticSafe;
-  const llvm::APInt stride = wide(*step);
-  const llvm::APInt span = wide(*upper) - wide(*lower);
-  // SCF may use a dynamic ceil-div if constants are not materialized as
-  // ConstantOps. Its static path also forms groupedTrips * step in int64_t
-  // before adding lower. Check the intermediates, not only the final bound.
-  const llvm::APInt groupedTrips = wide(*trips - *trips % factor);
-  const llvm::APInt offset = groupedTrips * stride;
-  if (!fits(span + stride - 1) || !fits(offset) || !fits(wide(*lower) + offset))
-    return Result::Unsafe;
-  return Result::StaticSafe;
+    return {Result::Unsafe, {}};
+  // SCF forms the ceil-div numerator and grouped offset before adding lower.
+  if (*trips) {
+    const auto offset = wide(*trips - *trips % factor) * stride;
+    if (!fits(wide(*upper) - wide(*lower) + stride - 1) || !fits(offset) ||
+        !fits(wide(*lower) + offset))
+      return {Result::Unsafe, {}};
+  }
+  return {Result::StaticSafe, trips};
 }
 
 int64_t batchLoopTripCountDivisor(const BatchLoopFact &loop) {

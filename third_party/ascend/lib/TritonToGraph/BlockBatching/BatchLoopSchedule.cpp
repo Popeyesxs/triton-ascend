@@ -68,14 +68,9 @@ BatchSchedule selectBatchLoopLowering(const BatchLoopFact *loop,
                                       int64_t factor) {
   if (!loop || !axis || loop->id != axis->loopID || !loop->carriesValues)
     return BatchSchedule::ProgramLanes;
-  // nullopt trip counts include both dynamic inputs and unrepresentable
-  // static counts. Only the former may defer to a runtime guard.
-  if (batchLoopIterationArithmetic(*loop, factor) ==
-      BatchLoopArithmetic::Unsafe)
-    return BatchSchedule::ProgramLanes;
-  // No complete iteration group exists. Retain the original program-lane
-  // route when the existing trip-count analysis can prove this statically.
-  if (auto trips = batchLoopConstantTripCount(*loop); trips && *trips < factor)
+  auto [arithmetic, trips] =
+      BatchLoopConstants::get(*loop).checkGrouping(factor);
+  if (arithmetic == BatchLoopArithmetic::Unsafe || (trips && *trips < factor))
     return BatchSchedule::ProgramLanes;
   if ((axis->distribution == BatchLogicalAxis::Cyclic) ||
       (axis->distribution == BatchLogicalAxis::Blocked &&

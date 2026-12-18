@@ -73,7 +73,36 @@ static void checkLoopDistributions() {
   check(BatchLogicalAxis::Blocked, 1, BatchSchedule::SequentialIterations);
 }
 
+static void checkLoopArithmetic() {
+  using Result = BatchLoopArithmetic;
+  auto c = [](int64_t n) { return K::leaf(K::Constant, n, 64); };
+  BatchLoopFact loop{0, 64, c(2), c(10), c(3)};
+  auto check = [&](Result expected, std::optional<int64_t> trips) {
+    auto [status, count] = BatchLoopConstants::get(loop).checkGrouping(3);
+    assert(status == expected && count == trips);
+    assert(batchLoopIterationArithmetic(loop, 3) == status);
+  };
+  check(Result::StaticSafe, 3);
+  loop.upper = c(2);
+  check(Result::StaticSafe, 0);
+  loop.upper = K::leaf(K::Argument, 0, 64);
+  check(Result::NeedsRuntimeGuard, {});
+  loop.step = c(INT64_MAX / 3 + 1);
+  check(Result::Unsafe, {});
+  loop = {0, 32, c(INT32_MIN), c(0), K::leaf(K::Argument, 0, 32)};
+  check(Result::Unsafe, {});
+  loop = {0, 64, c(INT64_MIN), c(INT64_MAX), c(1)};
+  check(Result::Unsafe, {});
+  assert(!batchLoopConstantTripCount(loop));
+  loop.step = c(3);
+  check(Result::Unsafe, {});
+  // A representable trip count alone does not prove grouped arithmetic safe.
+  assert(batchLoopConstantTripCount(loop) ==
+         static_cast<int64_t>(UINT64_MAX / 3));
+}
+
 int main() {
+  checkLoopArithmetic();
   checkCoefficients();
   checkLoopDistributions();
   auto value = [](int64_t n) { return K::leaf(K::Constant, n, 64); };
