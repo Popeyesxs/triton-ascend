@@ -79,7 +79,7 @@ layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
         (logical && logical->loopID == id &&
          logical->distribution == BatchLogicalAxis::Cyclic))
       return iv;
-    return K::node(K::Sub, loop.bits, iv, loop.lower);
+    return K::node(K::Sub, 64, iv, loop.lower);
   };
   for (const auto &term : plan.restTerms) {
     E value;

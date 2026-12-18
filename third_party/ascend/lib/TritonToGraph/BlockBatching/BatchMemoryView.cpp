@@ -105,7 +105,7 @@ Value BatchMemoryRewriter::expression(BatchExprRef e) {
     return r.create<arith::RemSIOp>(loc, pid, divisor);
   }
   case K::Induction:
-    return wide(inductionVars.lookup(e->value));
+    return inductionVars.lookup(e->value);
   case K::Coordinate: {
     auto axis = mappedAxis(e->value);
     return axis ? range(*axis) : Value{};
@@ -504,14 +504,22 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
       result.reason = "LOOP_MASK_UNIT_MISMATCH";
       return success();
     }
-  // Logical-axis normalization already accounted for the lower bound.
+  if (llvm::any_of(enclosing, [](scf::ForOp loop) {
+        return loop.getInductionVar().getType().isIndex();
+      })) {
+    result.action = BatchLayoutPlan::Keep;
+    result.reason = "INDEX_LAYOUT_NOT_PROVEN";
+    return success();
+  }
+  // Both endpoints can fit i32 even when their difference does not.
   for (auto [id, loop] : llvm::zip_equal(fact.loopIDs, enclosing)) {
     if (inductionVars.contains(id))
       continue; // One defining subtraction dominates every use in this loop.
     OpBuilder::InsertionGuard guard(r);
     r.setInsertionPointToStart(loop.getBody());
-    inductionVars[id] = r.create<arith::SubIOp>(
-        loop.getLoc(), loop.getInductionVar(), loop.getLowerBound());
+    Value iv = wide(loop.getInductionVar());
+    Value lower = wide(loop.getLowerBound());
+    inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
   }
   Value q = wide(group);
   if (!q)
@@ -548,7 +556,7 @@ LogicalResult BatchMemoryRewriter::buildMask(const BatchLayoutPlan &plan,
   // Only the original predicate can authorize a shift of the mask.
   Value shifted;
   for (auto [id, coefficient] : plan.maskInductions) {
-    Value shift = wide(inductionVars.lookup(id));
+    Value shift = inductionVars.lookup(id);
     if (!shift)
       return function.emitError("unmapped mask loop induction");
     if (coefficient != 1)

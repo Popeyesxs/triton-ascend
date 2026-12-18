@@ -2,6 +2,7 @@
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
 #include "TritonToGraph/BlockBatching/BatchExpr.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include <optional>
 #include <string>
@@ -35,7 +36,12 @@ struct BatchLayoutPlan {
   std::string location;
   BatchExprRef coordinate, upper;
   bool controlFlowIndependent = false;
-  bool needsLayoutGuard() const { return symbolic || !maskInductions.empty(); }
+  bool needsLayoutGuard() const {
+    return symbolic || !maskInductions.empty() ||
+           llvm::any_of(restTerms, [](const BatchLayoutTerm &term) {
+             return term.kind == BatchExpr::Induction;
+           });
+  }
 };
 // The accepted plan owns its proof. An attempt records only its outcome.
 struct BatchLayoutResult {

@@ -366,6 +366,40 @@ def test_row_vector_capture_blocks_pointwise_region(tmp_path, requested, selecte
     assert not json.loads(report['guard_json']).get('layout_checks')
 
 
+def test_view_widens_iv_before_subtracting_negative_origin(tmp_path):
+    from triton.backends.ascend.block_batching_guard import check_guard
+    # The last iteration uses row 2**31. Narrow subtraction would give -2**31.
+    loop = """%col = arith.extsi %idx : tensor<4xi32> to tensor<4xi64>
+    %lo = arith.constant -2147483648 : i32
+    %hi = arith.constant 1 : i32
+    %step = arith.constant 1073741824 : i32
+    %bias = arith.constant 2147483648 : i64
+    scf.for %i = %lo to %hi step %step : i32 {
+      %iv = arith.extsi %i : i32 to i64
+      %row = arith.addi %iv, %bias : i64
+      %rows = tt.splat %row : i64 -> tensor<4xi64>
+      %offset = arith.addi %rows, %col : tensor<4xi64>
+      %xp ="""
+    source = pointwise(0).replace('%xp =', loop).replace('p, %idx :', 'p, %offset :')
+    source = source.replace('x!tt.ptr<f32>>, tensor<4xi32>',
+                            'x!tt.ptr<f32>>, tensor<4xi64>').replace('    tt.return', '    }\n    tt.return')
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0)
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert module.verify()
+    widths = []
+
+    def collect(op):
+        if op.get_name() == 'arith.subi':
+            widths.append(str(op.get_result(0).get_type()))
+
+    module.walk(collect)
+    assert widths == ['i64']
+    guard = json.loads(report['guard_json'])
+    assert len(guard['layout_checks']) == 2
+    assert check_guard(guard, [1 << 36, 1 << 45, 8], (2, 1, 1), 2) == (True, 'PROVEN_AT_RUNTIME')
+
+
 def test_semantic_loop_keeps_source_mask_proof(tmp_path):
     from block_batching_test_utils import recurrent_ir
     source = recurrent_ir()
