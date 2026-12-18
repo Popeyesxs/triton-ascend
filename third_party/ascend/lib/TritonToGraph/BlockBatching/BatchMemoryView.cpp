@@ -115,13 +115,16 @@ Value BatchMemoryRewriter::expression(BatchExprRef e) {
     break;
   }
   Value a = expression(e->lhs), b = expression(e->rhs);
+  return binary(e->kind, a, b);
+}
+Value BatchMemoryRewriter::binary(K::Kind kind, Value a, Value b) {
   if (!a || !b)
     return {};
   if (a.getType() != b.getType()) {
     a = splat(a);
     b = splat(b);
   }
-  switch (e->kind) {
+  switch (kind) {
   case K::Add:
     return r.create<arith::AddIOp>(loc, a, b);
   case K::Sub:
@@ -452,7 +455,6 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
   const auto &fact = batch.facts().access(plan.accessID);
   int axis = batch.axis();
   int64_t factor = batch.factor();
-  bool inColumnRegion = plan.action == BatchLayoutPlan::PointwiseRegion;
   r.setInsertionPoint(op);
   int64_t count;
   if (plan.localAxes.empty() || plan.shape != fact.shape || factor <= 1 ||
@@ -510,109 +512,142 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
     Value lower = wide(loop.getLowerBound());
     inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
   }
-  Value q = wide(group);
-  if (!q)
-    return function.emitError("invalid batch group type");
-  Value base = r.create<arith::MulIOp>(loc, q, constant(count));
-  Value offset = range(fusedTarget), mask;
-  if (failed(buildMask(plan, base, fusedTarget, axis, mask)))
-    return failure();
+  return emitView(op, batch, plan, result, group, fusedTarget, expectedShape);
+}
+
+LogicalResult BatchMemoryRewriter::emitView(Operation *op,
+                                            const BatchPlan &batch,
+                                            const BatchLayoutPlan &plan,
+                                            BatchLayoutResult &result,
+                                            Value group, unsigned fusedTarget,
+                                            ArrayRef<int64_t> expectedShape) {
+  const auto &fact = batch.facts().access(plan.accessID);
+  int axis = batch.axis();
+  bool inColumnRegion = plan.action == BatchLayoutPlan::PointwiseRegion;
+  int64_t count = targetShape[fusedTarget];
+  // Compute the projected addresses and their proof together. Only the
+  // runtime guard uses bytes. Keep the scalar pointer base separate from
+  // the tensor offset so structured lowering can recover the strides.
+  using E = BatchExprRef;
+  struct Term {
+    Value value;
+    E proof;
+  };
+  bool guarded = plan.needsLayoutGuard();
+  auto literal = [&](int64_t n) {
+    return Term{constant(n), guarded ? K::leaf(K::Constant, n, 64) : nullptr};
+  };
+  auto term = [&](E e) { return Term{expression(e), e}; };
+  auto combine = [&](K::Kind kind, Term a, Term b) {
+    return Term{binary(kind, a.value, b.value),
+                guarded ? K::node(kind, 64, a.proof, b.proof) : nullptr};
+  };
+  auto add = [&](Term a, Term b) { return combine(K::Add, a, b); };
+  auto mul = [&](Term a, Term b) { return combine(K::Mul, a, b); };
+  auto iv = [&](unsigned id) {
+    const auto &loop = *batch.facts().findLoop(id);
+    E e = K::leaf(K::Induction, id, loop.bits);
+    // The cyclic runtime domain already absorbs pid*R into the IV.
+    const auto &logical = batch.logicalAxis();
+    if (!K::isLiteral(loop.lower, 0) &&
+        !(logical && logical->loopID == id &&
+          logical->distribution == BatchLogicalAxis::Cyclic))
+      e = K::node(K::Sub, 64, e, loop.lower);
+    return Term{inductionVars.lookup(id), e};
+  };
+  auto coordinate = [&](unsigned d) {
+    return Term{range(d), guarded
+                              ? K::leaf(K::Coordinate, d, 32, targetShape[d])
+                              : nullptr};
+  };
+  auto origin = [&](Term v) {
+    return plan.origin ? add(v, literal(plan.origin)) : v;
+  };
+  Term pid{wide(group), K::leaf(K::Program, axis, 32)};
+  Term base = mul(pid, literal(count));
+  Term local = coordinate(fusedTarget);
+  Term logical = origin(base), shifted = logical;
+  for (auto [id, coefficient] : plan.maskInductions)
+    shifted = add(
+        shifted, coefficient == 1 ? iv(id) : mul(iv(id), literal(coefficient)));
+  Term grid = term(K::leaf(K::Grid, axis, 32));
+  Term endpoint = origin(mul(grid, literal(plan.tileExtent)));
+  Term upper = term(plan.upper);
+  if (!shifted.value || !endpoint.value || !upper.value)
+    return function.emitError("invalid planned mask coordinate");
+  // The source predicate moves independently of the grid and the address.
+  bool moves = !plan.maskInductions.empty();
+  Term limit = moves ? upper : combine(K::MinSI, upper, endpoint);
+  Value mask = axisMask(shifted.value, limit.value, fusedTarget);
+  if (moves)
+    mask = binary(K::And, mask,
+                  axisMask(logical.value, endpoint.value, fusedTarget));
+  for (auto residual : plan.residualMasks)
+    mask = binary(K::And, mask, predicate(residual));
   if (iterationLanes &&
       llvm::is_contained(fact.loopIDs, batch.logicalAxis()->loopID)) {
-    Value extent = r.create<arith::MulIOp>(loc, wide(iterationLanes),
-                                           constant(plan.tileExtent));
-    mask = r.create<arith::AndIOp>(loc, mask,
-                                   axisMask(constant(0), extent, fusedTarget));
+    Value extent =
+        binary(K::Mul, wide(iterationLanes), constant(plan.tileExtent));
+    mask = binary(K::And, mask, axisMask(constant(0), extent, fusedTarget));
   }
-  auto pointer =
-      buildPointer(op, plan, function.getArgument(fact.root), base, offset);
+
+  Term offset = local;
+  if (!K::isLiteral(plan.elementStride, 1)) {
+    Term stride = term(plan.elementStride);
+    base = mul(base, stride);
+    offset = mul(offset, stride);
+  }
+  if (!K::isLiteral(plan.elementOrigin, 0))
+    base = add(base, term(plan.elementOrigin));
+  for (const auto &t : plan.restTerms) {
+    bool tensor = t.kind == K::Coordinate;
+    Term value;
+    if (tensor) {
+      auto axis = mappedAxis(t.id);
+      if (!axis)
+        return function.emitError("invalid projected axis");
+      value = coordinate(*axis);
+    } else
+      value = t.kind == K::Induction
+                  ? iv(t.id)
+                  : term(K::leaf(t.kind, t.id, 32, t.divisor));
+    if (!K::isLiteral(t.coefficient, 1))
+      value = mul(value, term(t.coefficient));
+    Term &part = tensor ? offset : base;
+    part = add(part, value);
+  }
+  if (!base.value || !offset.value || !mask)
+    return function.emitError("invalid projected memory access");
+  auto pointer = buildPointer(op, function.getArgument(fact.root), base.value,
+                              offset.value);
   if (failed(pointer) ||
       failed(replaceAccess(op, *pointer, mask, expectedShape, inColumnRegion)))
     return failure();
-  if (plan.needsLayoutGuard())
-    result.projection.emplace(BatchLayoutResult::Projection{
-        std::move(targetShape), std::move(coordinateMap), fusedTarget});
+  if (guarded) {
+    auto &proof = result.projection.emplace();
+    proof.shape = std::move(targetShape);
+    auto sum = [](Term x, Term y) {
+      return K::node(K::Add, 64, x.proof, y.proof);
+    };
+    auto bytes = [&](E x) {
+      return K::node(K::Mul, 64, x, K::leaf(K::Constant, fact.bytes, 64));
+    };
+    proof.byteBase = bytes(base.proof);
+    proof.byteOffset = bytes(sum(base, offset));
+    proof.checks = {
+        logical.proof,  sum(logical, local),
+        endpoint.proof, K::node(K::MinSI, 64, upper.proof, endpoint.proof),
+        base.proof,     offset.proof,
+        proof.byteBase, proof.byteOffset};
+    if (moves)
+      proof.checks.push_back(sum(shifted, local));
+  }
   result.rewritten = true;
   return success();
 }
 
-LogicalResult BatchMemoryRewriter::buildMask(const BatchLayoutPlan &plan,
-                                             Value base, unsigned fusedTarget,
-                                             int axis, Value &mask) {
-  Value logicalBase = base;
-  if (plan.origin)
-    logicalBase = r.create<arith::AddIOp>(loc, base, constant(plan.origin));
-  // Only the original predicate can authorize a shift of the mask.
-  Value shifted;
-  for (auto [id, coefficient] : plan.maskInductions) {
-    Value shift = inductionVars.lookup(id);
-    if (!shift)
-      return function.emitError("unmapped mask loop induction");
-    if (coefficient != 1)
-      shift = r.create<arith::MulIOp>(loc, shift, constant(coefficient));
-    shifted =
-        r.create<arith::AddIOp>(loc, shifted ? shifted : logicalBase, shift);
-  }
-  Value grid = wide(function.getArgument(originalArgs + axis));
-  if (!grid)
-    return function.emitError("invalid planned grid extent");
-  Value endpoint =
-      r.create<arith::MulIOp>(loc, grid, constant(plan.tileExtent));
-  if (plan.origin)
-    endpoint = r.create<arith::AddIOp>(loc, endpoint, constant(plan.origin));
-  // Only the predicate coordinate moves with the loop. The grid bounds
-  // unshifted lanes, so taking a single minimum would drop valid reads.
-  Value limitValue = expression(plan.upper);
-  if (!limitValue)
-    return function.emitError("invalid planned layout upper bound");
-  if (shifted) {
-    mask =
-        r.create<arith::AndIOp>(loc, axisMask(shifted, limitValue, fusedTarget),
-                                axisMask(logicalBase, endpoint, fusedTarget));
-  } else {
-    Value limit = r.create<arith::MinSIOp>(loc, limitValue, endpoint);
-    mask = axisMask(logicalBase, limit, fusedTarget);
-  }
-  for (auto residual : plan.residualMasks) {
-    Value test = predicate(residual);
-    if (!test)
-      return function.emitError("invalid planned residual predicate");
-    mask = r.create<arith::AndIOp>(loc, mask, test);
-  }
-  return success();
-}
-
-FailureOr<Value> BatchMemoryRewriter::buildPointer(Operation *op,
-                                                   const BatchLayoutPlan &plan,
-                                                   Value root, Value base,
-                                                   Value offset) {
-  if (!K::isLiteral(plan.elementStride, 1)) {
-    Value stride = expression(plan.elementStride);
-    if (!stride)
-      return function.emitError("invalid planned element stride"), failure();
-    base = r.create<arith::MulIOp>(loc, base, stride);
-    offset = r.create<arith::MulIOp>(loc, offset, splat(stride));
-  }
-  if (!K::isLiteral(plan.elementOrigin, 0)) {
-    Value origin = expression(plan.elementOrigin);
-    if (!origin)
-      return function.emitError("invalid planned element origin"), failure();
-    base = r.create<arith::AddIOp>(loc, base, origin);
-  }
-  for (const auto &term : plan.restTerms) {
-    Value value = expression(K::leaf(term.kind, term.id, 32, term.divisor));
-    Value scale = expression(term.coefficient);
-    if (!value || !scale)
-      return function.emitError("invalid planned layout address term"),
-             failure();
-    bool tensor = isa<RankedTensorType>(value.getType());
-    if (tensor)
-      scale = splat(scale);
-    if (!K::isLiteral(term.coefficient, 1))
-      value = r.create<arith::MulIOp>(loc, value, scale);
-    Value &part = tensor ? offset : base;
-    part = r.create<arith::AddIOp>(loc, part, value);
-  }
+FailureOr<Value> BatchMemoryRewriter::buildPointer(Operation *op, Value root,
+                                                   Value base, Value offset) {
   auto load = dyn_cast<triton::LoadOp>(op);
   Value oldPointer = load ? load.getPtr() : cast<triton::StoreOp>(op).getPtr();
   auto tensorPointer = dyn_cast<RankedTensorType>(oldPointer.getType());

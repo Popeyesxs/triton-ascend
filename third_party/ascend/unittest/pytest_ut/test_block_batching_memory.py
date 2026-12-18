@@ -432,7 +432,10 @@ def test_view_widens_iv_before_subtracting_negative_origin(tmp_path):
     module.walk(collect)
     assert widths == ['i64']
     guard = json.loads(report['guard_json'])
-    assert len(guard['layout_checks']) == 2
+    load, store = guard['layout_checks']
+    assert load['root'] != store['root'] and load['checks'] == store['checks']
+    assert load['pointer_checks'] == load['checks'][-2:]
+    assert load['checks'][4][-1] == ['subi', 64, ['iv', 0, 32], ['const', -2147483648, 32]]
     assert check_guard(guard, [1 << 36, 1 << 45, 8], (2, 1, 1), 2) == (True, 'PROVEN_AT_RUNTIME')
 
 

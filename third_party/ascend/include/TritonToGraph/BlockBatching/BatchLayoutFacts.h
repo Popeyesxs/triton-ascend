@@ -49,10 +49,11 @@ struct BatchLayoutResult {
   BatchLayoutPlan::Action action;
   std::string reason;
   bool rewritten = false;
-  // The materialized projection is the only input unavailable in the plan.
+  // Only owned arithmetic survives the candidate. No SSA handles escape.
   struct Projection {
-    SmallVector<int64_t> shape, coordinateMap;
-    unsigned fused;
+    SmallVector<int64_t> shape;
+    SmallVector<BatchExprRef, 0> checks;
+    BatchExprRef byteBase, byteOffset;
   };
   std::optional<Projection> projection;
 };

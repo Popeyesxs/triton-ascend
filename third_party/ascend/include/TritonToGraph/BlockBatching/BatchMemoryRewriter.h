@@ -51,10 +51,13 @@ private:
   LogicalResult rewriteMemoryView(Operation *op, const BatchPlan &batch,
                                   const BatchLayoutPlan &plan,
                                   BatchLayoutResult &result, Value group);
-  LogicalResult buildMask(const BatchLayoutPlan &plan, Value base,
-                          unsigned fused, int axis, Value &mask);
-  FailureOr<Value> buildPointer(Operation *op, const BatchLayoutPlan &plan,
-                                Value root, Value base, Value offset);
+  LogicalResult emitView(Operation *op, const BatchPlan &batch,
+                         const BatchLayoutPlan &plan, BatchLayoutResult &result,
+                         Value group, unsigned fusedTarget,
+                         ArrayRef<int64_t> expectedShape);
+  FailureOr<Value> buildPointer(Operation *op, Value root, Value base,
+                                Value offset);
+  Value binary(BatchExpr::Kind kind, Value a, Value b);
   LogicalResult replaceAccess(Operation *op, Value pointer, Value mask,
                               ArrayRef<int64_t> expectedShape,
                               bool inColumnRegion);

@@ -45,84 +45,18 @@ namespace {
 llvm::json::Value
 layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
                    const BatchLayoutResult::Projection &projection) {
-  using K = BatchExpr;
-  const auto &[targetShape, coordinateMap, fusedTarget] = projection;
-  const auto &facts = batch.facts();
-  const auto &fact = facts.access(plan.accessID);
-  int axis = batch.axis();
-  int64_t factor = batch.factor();
-  using E = BatchExprRef;
-  auto constant = [](int64_t n) { return K::leaf(K::Constant, n, 64); };
-  auto add = [](E a, E b) { return K::node(K::Add, 64, a, b); };
-  auto mul = [](E a, E b) { return K::node(K::Mul, 64, a, b); };
-  E base =
-      mul(K::leaf(K::Program, axis, 32), constant(factor * plan.tileExtent));
-  E range = K::leaf(K::Coordinate, fusedTarget, 32, targetShape[fusedTarget]);
-  E logicalBase = plan.origin ? add(base, constant(plan.origin)) : base;
-  E endpoint = mul(K::leaf(K::Grid, axis, 32), constant(plan.tileExtent));
-  if (plan.origin)
-    endpoint = add(endpoint, constant(plan.origin));
-  E offsetBase = base, offset = range;
-  if (!K::isLiteral(plan.elementStride, 1)) {
-    offsetBase = mul(offsetBase, plan.elementStride);
-    offset = mul(offset, plan.elementStride);
-  }
-  if (!K::isLiteral(plan.elementOrigin, 0))
-    offsetBase = add(offsetBase, plan.elementOrigin);
-  auto induction = [&](unsigned id) {
-    const auto &loop = *facts.findLoop(id);
-    E iv = K::leaf(K::Induction, id, loop.bits);
-    // The runtime domain already includes zero-based offsets for a cyclic
-    // pid*R lower bound. Uniform origins need the actual emitted subtraction.
-    const auto &logical = batch.logicalAxis();
-    if (K::isLiteral(loop.lower, 0) ||
-        (logical && logical->loopID == id &&
-         logical->distribution == BatchLogicalAxis::Cyclic))
-      return iv;
-    return K::node(K::Sub, 64, iv, loop.lower);
-  };
-  for (const auto &term : plan.restTerms) {
-    E value;
-    bool tensor = term.kind == K::Coordinate;
-    if (tensor) {
-      int64_t id = coordinateMap[term.id];
-      value = K::leaf(K::Coordinate, id, 32, targetShape[id]);
-    } else if (term.kind == K::Induction)
-      value = induction(term.id);
-    else
-      value = K::leaf(term.kind, term.id, 32, term.divisor);
-    if (!K::isLiteral(term.coefficient, 1))
-      value = mul(value, term.coefficient);
-    if (tensor)
-      offset = add(offset, value);
-    else
-      offsetBase = add(offsetBase, value);
-  }
-  E byteBase = mul(offsetBase, constant(fact.bytes));
-  E byteOffset = mul(add(offsetBase, offset), constant(fact.bytes));
+  const auto &fact = batch.facts().access(plan.accessID);
   llvm::json::Array shape, checks, loops;
-  for (int64_t n : targetShape)
+  for (int64_t n : projection.shape)
     shape.push_back(n);
-  // Bridge addresses contain iteration offsets, so runtime evaluation needs
-  // the loop domains. Reuse the original access guards' serialization and
-  // ByteDomain interpretation. Loop-free accesses keep an empty domain list
-  // and their existing behavior.
   for (unsigned id : fact.loopIDs)
-    loops.push_back(batchLoopJSON(*facts.findLoop(id)));
-  for (E expression : {logicalBase, add(logicalBase, range), endpoint,
-                       K::node(K::MinSI, 64, plan.upper, endpoint), offsetBase,
-                       offset, byteBase, byteOffset})
-    checks.push_back(batchExprJSON(expression));
-  if (!plan.maskInductions.empty()) {
-    E shifted = logicalBase;
-    for (auto [id, coefficient] : plan.maskInductions)
-      shifted = add(shifted, mul(induction(id), constant(coefficient)));
-    checks.push_back(batchExprJSON(add(shifted, range)));
-  }
+    loops.push_back(batchLoopJSON(*batch.facts().findLoop(id)));
+  for (const auto &check : projection.checks)
+    checks.push_back(batchExprJSON(check));
   return llvm::json::Object{
       {"version", 1},
-      {"axis", axis},
-      {"factor", factor},
+      {"axis", batch.axis()},
+      {"factor", batch.factor()},
       {"access_id", plan.accessID},
       {"root", fact.root},
       {"bytes", fact.bytes},
@@ -131,7 +65,8 @@ layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
       {"positive", llvm::json::Array{batchExprJSON(plan.elementStride)}},
       {"checks", std::move(checks)},
       {"pointer_checks",
-       llvm::json::Array{batchExprJSON(byteBase), batchExprJSON(byteOffset)}}};
+       llvm::json::Array{batchExprJSON(projection.byteBase),
+                         batchExprJSON(projection.byteOffset)}}};
 }
 
 llvm::json::Value batchProofJSON(const BatchFacts &facts,
