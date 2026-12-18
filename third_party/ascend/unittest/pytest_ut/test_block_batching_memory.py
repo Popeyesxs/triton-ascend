@@ -9,6 +9,17 @@ from triton.backends.ascend.block_batching_guard import RuntimeGuard
 pytestmark = pytest.mark.backend('native')
 
 
+@pytest.mark.parametrize('attr', ['isVolatile = true', 'padding = 1 : i32', 'operandSegmentSizes = array<i32: 1, 1, 1>'])
+def test_store_rejects_load_only_attributes(tmp_path, attr):
+    source = pointwise(0).replace('%ya, %result, %mask :', f'%ya, %result, %mask {{{attr}}} :')
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert report['compile_status'] == 'REJECTED' and report['operation'] == 'tt.store'
+    assert report['reason'] == 'UNSUPPORTED_OPERATION_ATTRIBUTE'
+    assert module.verify() and str(module) == before
+
+
 @pytest.mark.parametrize('operands', ['%v, %second', '%v, %v', '%second, %second'])
 def test_opaque_reads_must_all_reach_the_terminal_store(tmp_path, operands):
     source = pointwise(0).replace(

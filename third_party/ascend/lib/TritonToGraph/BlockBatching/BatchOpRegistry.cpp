@@ -5,6 +5,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <iterator>
 
@@ -136,6 +137,11 @@ LogicalResult verifyBatchAttributes(Operation *op,
     if (attr.getName() == kBatchSafeInputAttr && isa<arith::SelectOp>(op) &&
         isa<UnitAttr>(attr.getValue()))
       continue;
+    // A name declared by load may be an unrelated extra attribute on store.
+    if (descriptor.attributes == BatchAttributePolicy::Memory &&
+        attr.getName() != "was_bool_to_int8" &&
+        !llvm::is_contained(op->getName().getAttributeNames(), attr.getName()))
+      return failure();
     if (!allowsAttribute(descriptor.attributes, attr.getName().strref()))
       return failure();
     // Non-default fast-math/overflow promises need their own proof of the new
