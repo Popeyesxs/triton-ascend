@@ -64,8 +64,12 @@ public:
         return rejection ? BatchResult<Value>::decline(std::move(*rejection))
                          : BatchResult<Value>::error({});
     }
-    if (failed(verifyEffects()))
-      return BatchResult<Value>::error({});
+    for (auto [fact, op] :
+         llvm::zip_equal(plan.facts().accesses(), workspace.semanticAccesses))
+      if (!op || !matchesBatchMemoryPolicy(op, fact)) {
+        function.emitError("missing or invalid planned memory effect");
+        return BatchResult<Value>::error({});
+      }
     workspace.invalidateSource();
     for (Operation *op : llvm::reverse(originals))
       rewriter.eraseOp(op);
@@ -590,24 +594,6 @@ private:
     if (failed(result))
       return bindingError("missing active mask for an inactive lane");
     replacement = *result;
-    return success();
-  }
-
-  // Verify one generated operation per source effect before erasing sources.
-  LogicalResult verifyEffects() {
-    auto module = function->getParentOfType<ModuleOp>();
-    for (auto [source, generated] : llvm::zip_equal(
-             workspace.sourceAccesses(), workspace.semanticAccesses)) {
-      if (!generated || generated->getName() != source->getName())
-        return module.emitError("missing or invalid planned memory effect");
-      if (auto load = dyn_cast<triton::LoadOp>(generated)) {
-        auto old = cast<triton::LoadOp>(source);
-        if (load.getCache() != old.getCache() ||
-            load.getEvict() != old.getEvict() ||
-            load.getIsVolatile() != old.getIsVolatile())
-          return module.emitError("planned load policy changed");
-      }
-    }
     return success();
   }
 };

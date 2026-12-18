@@ -4,19 +4,17 @@
 #include "mlir/IR/Verifier.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 namespace mlir::triton::cfg {
-namespace {
-constexpr llvm::StringLiteral effectID = "__vv_effect_id";
-bool matchesSourcePolicy(Operation *op, const BatchFacts::Access &source) {
+static constexpr llvm::StringLiteral effectID = "__vv_effect_id";
+bool matchesBatchMemoryPolicy(Operation *op, const BatchFacts::Access &source) {
   if (auto load = dyn_cast<triton::LoadOp>(op))
     return !source.write && load.getIsVolatile() == source.isVolatile &&
            static_cast<int64_t>(load.getCache()) == source.cache &&
            static_cast<int64_t>(load.getEvict()) == source.evict;
-  auto store = cast<triton::StoreOp>(op);
-  return source.write && !source.isVolatile &&
+  auto store = dyn_cast<triton::StoreOp>(op);
+  return store && source.write && !source.isVolatile &&
          static_cast<int64_t>(store.getCache()) == source.cache &&
          static_cast<int64_t>(store.getEvict()) == source.evict;
 }
-} // namespace
 LogicalResult markBatchEffects(ArrayRef<Operation *> effects) {
   for (auto [id, op] : llvm::enumerate(effects)) {
     if (!op)
@@ -24,10 +22,6 @@ LogicalResult markBatchEffects(ArrayRef<Operation *> effects) {
     op->setAttr(effectID, Builder(op->getContext()).getI64IntegerAttr(id));
   }
   return success();
-}
-void copyBatchEffectIdentity(Operation *source, Operation *target) {
-  if (auto identity = source->getAttr(effectID))
-    target->setAttr(effectID, identity);
 }
 
 BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
@@ -96,7 +90,7 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
       auto id = op->getAttrOfType<IntegerAttr>(effectID);
       if (!id || id.getInt() < 0 ||
           static_cast<size_t>(id.getInt()) >= mappings.size() ||
-          !matchesSourcePolicy(op, facts.access(id.getInt())))
+          !matchesBatchMemoryPolicy(op, facts.access(id.getInt())))
         return WalkResult::interrupt();
       op->removeAttr(effectID);
       mappings[id.getInt()].generatedIDs.push_back(targetID++);

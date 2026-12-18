@@ -3,9 +3,9 @@
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchMemoryRewriter.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
-#include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
 #include "TritonToGraph/BlockBatching/ElementwiseModels.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
@@ -657,23 +657,21 @@ LogicalResult BatchMemoryRewriter::replaceAccess(Operation *op, Value pointer,
   if (!value)
     return function.emitError(load ? "missing pointwise load fallback mapping"
                                    : "missing pointwise store value mapping");
+  // The semantic load already has mask and other. Keep its operand segments,
+  // policy, bool marker and effect identity intact when changing the shape.
   if (load) {
-    auto replacement = r.create<triton::LoadOp>(
-        loc, pointer, mask, value, load.getBoundaryCheck(), load.getPadding(),
-        load.getCache(), load.getEvict(), load.getIsVolatile());
-    copyBatchEffectIdentity(op, replacement);
-    if (auto marker = load->getAttr("was_bool_to_int8"))
-      replacement->setAttr("was_bool_to_int8", marker);
+    if (!load.getMask())
+      return function.emitError("missing semantic load mask");
+    Value result =
+        cloneBatchLeaf(r, op, {pointer, mask, value}, type.clone(targetShape))
+            ->getResult(0);
     if (inColumnRegion)
-      bindings.map(data, replacement.getResult());
+      bindings.map(data, result);
     else
-      r.replaceOpWithNewOp<triton::ReshapeOp>(op, type, replacement);
+      r.replaceOpWithNewOp<triton::ReshapeOp>(op, type, result);
   } else {
-    auto replacement = r.create<triton::StoreOp>(
-        loc, pointer, value, mask, store.getBoundaryCheck(), store.getCache(),
-        store.getEvict());
-    copyBatchEffectIdentity(op, replacement);
-    r.eraseOp(op);
+    r.modifyOpInPlace(store,
+                      [&] { store->setOperands({pointer, value, mask}); });
   }
   return success();
 }

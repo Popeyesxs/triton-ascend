@@ -6,7 +6,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 namespace mlir::triton::cfg {
 LogicalResult markBatchEffects(ArrayRef<Operation *> effects);
-void copyBatchEffectIdentity(Operation *source, Operation *target);
+bool matchesBatchMemoryPolicy(Operation *op, const BatchFacts::Access &source);
 class BatchRewriteFinalizer {
   friend class BatchRewrite;
   static BatchResult<BatchAppliedRewrite>
