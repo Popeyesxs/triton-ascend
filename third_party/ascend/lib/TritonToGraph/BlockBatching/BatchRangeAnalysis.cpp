@@ -19,162 +19,112 @@ using Interval = std::pair<int64_t, int64_t>;
 // rejects anything larger, and the runtime guard checks it again per launch.
 constexpr int64_t kGridMax = 2147483647;
 
-// Reinterpret the low `sourceBits` of a sign-stored value as unsigned. Done in
-// unsigned arithmetic throughout: 1 << 63 and INT64_MIN + x are both undefined.
-std::optional<int64_t> zeroExtend(int64_t value, unsigned sourceBits) {
-  if (value >= 0)
-    return value;
-  if (!sourceBits || sourceBits >= 64)
-    return std::nullopt;
-  // sourceBits is 1..63 here, so the mask is at most 2^63 - 1 == INT64_MAX and
-  // the result always fits.
-  return static_cast<int64_t>(static_cast<uint64_t>(value) &
-                              ((uint64_t(1) << sourceBits) - 1));
-}
+// A singleton range need not be a constant (e.g. a size-one coordinate).
+// Only constant folding may wrap a truncation or mask an exact negative value.
+enum class Query { Constant, Range };
 
-// Does [lo, hi] survive a truncation to `bits` unchanged?
-bool fitsInBits(const Interval &span, unsigned bits) {
-  if (!bits || bits >= 64)
-    return bits >= 64;
-  const int64_t limit = int64_t(1) << (bits - 1);
-  return span.first >= -limit && span.second <= limit - 1;
+std::optional<Interval> evaluate(const BatchExprRef &e, Query query) {
+  if (!e)
+    return std::nullopt;
+  const bool fold = query == Query::Constant;
+  switch (e->kind) {
+  case K::Constant:
+    return Interval(e->value, e->value);
+  case K::Program:
+  case K::Grid:
+    if (fold)
+      return std::nullopt;
+    // num_programs >= 1 proves a grid-scaled positive step.
+    return Interval(e->kind == K::Grid ? 1 : 0, kGridMax);
+  case K::Coordinate:
+    if (fold || e->extent <= 0)
+      return std::nullopt;
+    return Interval(0, e->extent - 1);
+  case K::ExtSI:
+    return evaluate(e->lhs, query);
+  case K::ExtUI: {
+    auto sub = evaluate(e->lhs, query);
+    if (!sub || sub->first >= 0)
+      return sub;
+    const unsigned bits = static_cast<unsigned>(e->extent);
+    if (!bits || bits >= 64)
+      return std::nullopt;
+    const int64_t mask = llvm::maxUIntN(bits);
+    if (!fold)
+      return Interval(0, mask);
+    const int64_t value = sub->first & mask;
+    return Interval(value, value);
+  }
+  case K::Trunc: {
+    auto sub = evaluate(e->lhs, query);
+    if (!sub || e->bits >= 64)
+      return sub;
+    if (fold) {
+      if (!e->bits)
+        return sub;
+      const int64_t value = llvm::SignExtend64(sub->first, e->bits);
+      return Interval(value, value);
+    }
+    if (!e->bits || !llvm::isIntN(e->bits, sub->first) ||
+        !llvm::isIntN(e->bits, sub->second))
+      return std::nullopt;
+    return sub;
+  }
+  case K::Add:
+  case K::Sub:
+  case K::Mul:
+  case K::MinSI:
+  case K::MaxSI: {
+    auto lhs = evaluate(e->lhs, query);
+    if (!lhs)
+      return std::nullopt;
+    auto rhs = evaluate(e->rhs, query);
+    if (!rhs)
+      return std::nullopt;
+    const auto [a, b] = *lhs;
+    const auto [c, d] = *rhs;
+    int64_t lo, hi;
+    switch (e->kind) {
+    case K::Add:
+      if (llvm::AddOverflow(a, c, lo) || llvm::AddOverflow(b, d, hi))
+        return std::nullopt;
+      return Interval(lo, hi);
+    case K::Sub:
+      if (llvm::SubOverflow(a, d, lo) || llvm::SubOverflow(b, c, hi))
+        return std::nullopt;
+      return Interval(lo, hi);
+    case K::Mul: {
+      // A negative factor swaps the ends, so all four corners matter.
+      int64_t ac, ad, bc, bd;
+      if (llvm::MulOverflow(a, c, ac))
+        return std::nullopt;
+      if (fold)
+        return Interval(ac, ac);
+      if (llvm::MulOverflow(a, d, ad) || llvm::MulOverflow(b, c, bc) ||
+          llvm::MulOverflow(b, d, bd))
+        return std::nullopt;
+      return std::minmax({ac, ad, bc, bd});
+    }
+    case K::MinSI:
+      return Interval(std::min(a, c), std::min(b, d));
+    default:
+      return Interval(std::max(a, c), std::max(b, d));
+    }
+  }
+  default:
+    return std::nullopt;
+  }
 }
 
 } // namespace
 
 std::optional<int64_t> BatchExpr::constant(const BatchExprRef &e) {
-  if (!e)
-    return std::nullopt;
-  switch (e->kind) {
-  case K::Constant:
-    return e->value;
-  case K::Add:
-  case K::Sub:
-  case K::Mul:
-  case K::MinSI:
-  case K::MaxSI: {
-    auto lhs = constant(e->lhs);
-    auto rhs = constant(e->rhs);
-    if (!lhs || !rhs)
-      return std::nullopt;
-    int64_t result;
-    switch (e->kind) {
-    case K::Add:
-      return llvm::AddOverflow(*lhs, *rhs, result) ? std::nullopt
-                                                   : std::optional(result);
-    case K::Sub:
-      return llvm::SubOverflow(*lhs, *rhs, result) ? std::nullopt
-                                                   : std::optional(result);
-    case K::Mul:
-      return llvm::MulOverflow(*lhs, *rhs, result) ? std::nullopt
-                                                   : std::optional(result);
-    case K::MinSI:
-      return std::min(*lhs, *rhs);
-    default:
-      return std::max(*lhs, *rhs);
-    }
-  }
-  case K::ExtSI:
-    // The value is already stored sign-extended, so widening is a no-op.
-    return constant(e->lhs);
-  case K::ExtUI:
-    if (auto sub = constant(e->lhs))
-      return zeroExtend(*sub, static_cast<unsigned>(e->extent));
-    return std::nullopt;
-  case K::Trunc:
-    if (auto sub = constant(e->lhs)) {
-      if (!e->bits || e->bits >= 64)
-        return sub;
-      return llvm::SignExtend64(static_cast<uint64_t>(*sub), e->bits);
-    }
-    return std::nullopt;
-  default:
-    // Argument, Program, Grid, Induction, Coordinate, Unknown.
-    return std::nullopt;
-  }
+  auto result = evaluate(e, Query::Constant);
+  return result ? std::optional(result->first) : std::nullopt;
 }
 
 std::optional<Interval> BatchExpr::rangeOf(const BatchExprRef &e) {
-  if (!e)
-    return std::nullopt;
-  switch (e->kind) {
-  case K::Constant:
-    return Interval(e->value, e->value);
-  case K::Program:
-    return Interval(0, kGridMax);
-  case K::Grid:
-    // num_programs >= 1. This is what proves a program-axis loop's step
-    // positive: the step is num_programs * c, never constant but always > 0.
-    return Interval(1, kGridMax);
-  case K::Coordinate:
-    if (e->extent <= 0)
-      return std::nullopt;
-    return Interval(0, e->extent - 1);
-  case K::Add:
-  case K::Sub:
-  case K::Mul:
-  case K::MinSI:
-  case K::MaxSI: {
-    auto lhs = rangeOf(e->lhs);
-    auto rhs = rangeOf(e->rhs);
-    if (!lhs || !rhs)
-      return std::nullopt;
-    int64_t lo, hi;
-    switch (e->kind) {
-    case K::Add:
-      if (llvm::AddOverflow(lhs->first, rhs->first, lo) ||
-          llvm::AddOverflow(lhs->second, rhs->second, hi))
-        return std::nullopt;
-      return Interval(lo, hi);
-    case K::Sub:
-      if (llvm::SubOverflow(lhs->first, rhs->second, lo) ||
-          llvm::SubOverflow(lhs->second, rhs->first, hi))
-        return std::nullopt;
-      return Interval(lo, hi);
-    case K::Mul: {
-      // A negative factor swaps the ends, so all four corners matter.
-      int64_t corners[4];
-      const int64_t ends[2][2] = {{lhs->first, lhs->second},
-                                  {rhs->first, rhs->second}};
-      for (int i = 0; i < 2; ++i)
-        for (int j = 0; j < 2; ++j)
-          if (llvm::MulOverflow(ends[0][i], ends[1][j], corners[i * 2 + j]))
-            return std::nullopt;
-      return Interval(*std::min_element(corners, corners + 4),
-                      *std::max_element(corners, corners + 4));
-    }
-    case K::MinSI:
-      return Interval(std::min(lhs->first, rhs->first),
-                      std::min(lhs->second, rhs->second));
-    default:
-      return Interval(std::max(lhs->first, rhs->first),
-                      std::max(lhs->second, rhs->second));
-    }
-  }
-  case K::ExtSI:
-    return rangeOf(e->lhs);
-  case K::ExtUI: {
-    auto sub = rangeOf(e->lhs);
-    if (!sub)
-      return std::nullopt;
-    if (sub->first >= 0)
-      return sub;
-    // Possibly negative: all we can say is the source width's unsigned span.
-    const unsigned sourceBits = static_cast<unsigned>(e->extent);
-    if (!sourceBits || sourceBits >= 64)
-      return std::nullopt;
-    return Interval(0, static_cast<int64_t>((uint64_t(1) << sourceBits) - 1));
-  }
-  case K::Trunc: {
-    auto sub = rangeOf(e->lhs);
-    if (!sub || !fitsInBits(*sub, e->bits))
-      return std::nullopt;
-    return sub;
-  }
-  default:
-    // Argument, Induction, Unknown.
-    return std::nullopt;
-  }
+  return evaluate(e, Query::Range);
 }
 
 int64_t BatchExpr::largestKnownDivisor(const BatchExprRef &e) {
