@@ -19,9 +19,11 @@ Value castBatchAddressI64(OpBuilder &builder, Location loc, Value value);
 // Only a module owned by block batching may provide lowering evidence.
 struct BatchMemoryObservation {
   unsigned indirectLoads = 0, indirectStores = 0, copies = 0, transposes = 0;
-  bool dynamicContiguousCopy = false;
+  bool dynamicContiguousCopy = false, owned = false;
 };
-BatchMemoryObservation observeBatchMemory(ModuleOp module);
+// Clear private markers on the final lowering walk only.
+BatchMemoryObservation observeBatchMemory(ModuleOp module,
+                                          bool clearOwner = false);
 bool hasBatchDynamicContiguousCopy(ModuleOp module);
 struct BatchPointerPlan {
   Value base;

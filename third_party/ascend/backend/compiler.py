@@ -628,13 +628,12 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         _export_program_grid_metadata(mod, metadata)
         if "block_batching" in metadata:
             report = metadata["block_batching"]
-            dynamic, counts = ascend.passes.ttir.block_batching_memory_observation(mod)
+            observation = ascend.passes.ttir.block_batching_memory_observation(mod, clear_owner=True)
+            if observation is None:
+                raise BatchCompileError("MAPPING_OWNER_LOST", stage="ttadapter")
+            dynamic, counts = observation
             report["memory_lowering"] = dict(dynamic_contiguous_copy=dynamic, libcall_inlining=False)
             report["layout"]["lowering_observation"] = dict(scope="module", stage="ttadapter", **counts)
-            # Ownership has served every TA mapping/lowering gate. Preserve it
-            # in the immutable manifest, not as an unknown HACC LLVM attribute.
-            if not ascend.passes.ttir.clear_block_batching_owner(mod):
-                raise BatchCompileError("MAPPING_OWNER_LOST", stage="ttadapter")
 
         _export_profile_metadata(mod, metadata)
         linalg_text = _serialize_module(mod, opt)

@@ -7,23 +7,18 @@
 #include "llvm/Support/MathExtras.h"
 
 namespace mlir::triton::cfg {
-BatchMemoryObservation observeBatchMemory(ModuleOp module) {
+BatchMemoryObservation observeBatchMemory(ModuleOp module, bool clearOwner) {
   BatchMemoryObservation result;
   auto owner = module->getAttrOfType<StringAttr>("hacc.block_mapping_owner");
   if (!owner || owner.getValue() != "block_batching")
     return result;
+  result.owned = true;
 
-  auto isHelper = [](StringRef name, StringRef base) {
-    return name.consume_front(base) &&
-           (name.empty() ||
-            (name.consume_front("_") && !name.empty() &&
-             name.find_first_not_of("0123456789") == StringRef::npos));
-  };
   // A dynamic outer prefix with complete, densely packed inner dimensions
   // lowers to a variable-length 1D transfer. A padded row, strided element
   // or dynamic inner dimension does not establish this property.
-  auto isDynamicContiguous = [](Type type) {
-    auto memref = dyn_cast<MemRefType>(type);
+  auto isDynamicContiguous = [](Value value) {
+    auto memref = dyn_cast<MemRefType>(value.getType());
     if (!memref || memref.getRank() == 0 || !memref.isDynamicDim(0))
       return false;
     SmallVector<int64_t> strides;
@@ -42,21 +37,26 @@ BatchMemoryObservation observeBatchMemory(ModuleOp module) {
 
   module.walk([&](Operation *op) {
     if (auto call = dyn_cast<func::CallOp>(op)) {
-      result.indirectLoads +=
-          isHelper(call.getCallee(), "triton_indirect_load");
-      result.indirectStores +=
-          isHelper(call.getCallee(), "triton_indirect_store");
+      StringRef name = call.getCallee();
+      auto [base, suffix] = name.rsplit('_');
+      if (!suffix.empty() &&
+          suffix.find_first_not_of("0123456789") == StringRef::npos)
+        name = base;
+      result.indirectLoads += name == "triton_indirect_load";
+      result.indirectStores += name == "triton_indirect_store";
     } else if (auto copy = dyn_cast<memref::CopyOp>(op)) {
       ++result.copies;
-      result.dynamicContiguousCopy |=
-          isDynamicContiguous(copy.getSource().getType()) &&
-          isDynamicContiguous(copy.getTarget().getType());
+      result.dynamicContiguousCopy |= isDynamicContiguous(copy.getSource()) &&
+                                      isDynamicContiguous(copy.getTarget());
     } else if (auto store =
                    dyn_cast<bufferization::MaterializeInDestinationOp>(op))
-      result.dynamicContiguousCopy |=
-          isDynamicContiguous(store.getDest().getType());
+      result.dynamicContiguousCopy |= isDynamicContiguous(store.getDest());
     else if (isa<linalg::TransposeOp>(op))
       ++result.transposes;
+    if (clearOwner) {
+      op->removeAttr("hacc.block_mapping_owner");
+      op->removeAttr("hacc.batch_effect_order_verified");
+    }
   });
   return result;
 }

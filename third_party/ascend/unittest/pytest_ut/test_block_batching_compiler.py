@@ -696,6 +696,25 @@ def test_structured_row_inlining_requires_source_and_backend_evidence(change):
 # Lowered-memory evidence
 
 
+def test_memory_observation_only_clears_owner_on_request(tmp_path):
+    module, report = rewrite(tmp_path, pointwise(0))
+    assert report['compile_status'] == 'REWRITTEN'
+    ttir = ascend.passes.ttir
+    before = str(module)
+    observed = ttir.block_batching_memory_observation(module)
+    dynamic, counts = observed
+    assert dynamic is False
+    assert counts == dict(indirect_load_ops=0, indirect_store_ops=0, memref_copy_ops=0, linalg_transpose_ops=0)
+    assert not ttir.block_batching_has_dynamic_contiguous_copy(module)
+    assert str(module) == before
+    assert ttir.block_batching_memory_observation(module, clear_owner=True) == observed
+    assert 'hacc.block_mapping_owner' not in str(module)
+    assert 'hacc.batch_effect_order_verified' not in str(module)
+    assert ttir.block_batching_memory_observation(module, clear_owner=True) is None
+    assert ttir.block_batching_memory_observation(module) == observed
+    assert not ttir.clear_block_batching_owner(module)
+
+
 def lowered_report(operation, loads=0, stores=0):
     return dict(
         owner='block_batching', cv_mode='disabled', lane_width=2,

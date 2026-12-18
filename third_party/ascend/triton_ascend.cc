@@ -109,28 +109,24 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     }
     return result;
   });
-  m.def("block_batching_memory_observation", [](ModuleOp module) {
-    auto result = mlir::triton::cfg::observeBatchMemory(module);
+  auto observeMemory = [](ModuleOp module, bool clearOwner) -> py::object {
+    auto result = mlir::triton::cfg::observeBatchMemory(module, clearOwner);
+    if (clearOwner && !result.owned)
+      return py::none();
     py::dict counts;
     counts["indirect_load_ops"] = result.indirectLoads;
     counts["indirect_store_ops"] = result.indirectStores;
     counts["memref_copy_ops"] = result.copies;
     counts["linalg_transpose_ops"] = result.transposes;
     return py::make_tuple(result.dynamicContiguousCopy, counts);
-  });
+  };
+  m.def("block_batching_memory_observation", observeMemory, py::arg("module"),
+        py::kw_only(), py::arg("clear_owner") = false);
   m.def("block_batching_has_dynamic_contiguous_copy",
         &mlir::triton::cfg::hasBatchDynamicContiguousCopy);
   m.def("lower_block_batching_scans", &mlir::triton::cfg::lowerBatchLaneScans);
-  m.def("clear_block_batching_owner", [](mlir::ModuleOp module) {
-    auto owner =
-        module->getAttrOfType<mlir::StringAttr>("hacc.block_mapping_owner");
-    if (!owner || owner.getValue() != "block_batching")
-      return false;
-    module.walk([](mlir::Operation *op) {
-      op->removeAttr("hacc.block_mapping_owner");
-      op->removeAttr("hacc.batch_effect_order_verified");
-    });
-    return true;
+  m.def("clear_block_batching_owner", [](ModuleOp module) {
+    return mlir::triton::cfg::observeBatchMemory(module, true).owned;
   });
   m.def(
       "rewrite_block_batching",
