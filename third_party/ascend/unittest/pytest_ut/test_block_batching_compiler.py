@@ -14,6 +14,37 @@ from triton.backends.ascend import block_batching_report as lowering_reports
 
 pytestmark = pytest.mark.backend('native')
 
+
+@pytest.mark.parametrize('factor,axis,cv,reason', [
+    (True, 0, False, 'must be integers'),
+    (2, False, False, 'must be integers'),
+    (2, 1 << 32, False, 'invalid block batching factor or axis'),
+    (0, -1, False, 'invalid block batching factor or axis'),
+    (2, 0, 1, 'cv must be bool'),
+])
+def test_native_batch_request_validation(tmp_path, factor, axis, cv, reason):
+    module = parse(tmp_path, pointwise(0))
+    before = str(module)
+    ttir = ascend.passes.ttir
+    for call in (ttir.analyze_block_batching, ttir.rewrite_block_batching):
+        with pytest.raises(ValueError, match=reason):
+            call(module, factor, axis, cv=cv)
+        assert str(module) == before
+
+
+@pytest.mark.parametrize('options,reason', [
+    (dict(cv_batch_matmul=1), 'must be bool or None'),
+    (dict(cv_batch_matmul=None), 'requires CV opt-in'),
+    (dict(layout_policy='unknown'), 'invalid block batching layout policy'),
+])
+def test_native_rewrite_request_validation(tmp_path, options, reason):
+    module = parse(tmp_path, pointwise(0))
+    before = str(module)
+    with pytest.raises(ValueError, match=reason):
+        ascend.passes.ttir.rewrite_block_batching(module, 2, 0, **options)
+    assert str(module) == before
+
+
 # Normalized computation domains
 
 

@@ -70,6 +70,57 @@
 namespace py = pybind11;
 using namespace mlir;
 
+namespace {
+using mlir::triton::cfg::BatchRequest;
+
+BatchRequest parseBatchRequest(py::handle factor, py::handle axis,
+                               py::handle cv, py::handle batch,
+                               StringRef policy) {
+  if (!PyBool_Check(cv.ptr()))
+    throw py::value_error("block batching cv must be bool");
+  std::optional<bool> matmul;
+  if (!batch.is_none()) {
+    if (!PyBool_Check(batch.ptr()))
+      throw py::value_error(
+          "block batching cv batch matmul must be bool or None");
+    matmul = batch.cast<bool>();
+  }
+  bool enableCV = cv.cast<bool>();
+  if (matmul.value_or(true) && !enableCV)
+    throw py::value_error("batch matmul requires CV opt-in");
+  if (!PyLong_CheckExact(factor.ptr()) || !PyLong_CheckExact(axis.ptr()))
+    throw py::value_error(
+        "block batching factor and axis must be integers (not bool)");
+  auto width = factor.cast<int64_t>();
+  auto dimension = axis.cast<int64_t>();
+  if (!BatchRequest::validDimensions(width, dimension))
+    throw py::value_error("invalid block batching factor or axis");
+  if (policy != "auto" && policy != "semantic_only")
+    throw py::value_error("invalid block batching layout policy");
+  return {width, static_cast<int32_t>(dimension), policy == "semantic_only",
+          enableCV, matmul};
+}
+
+py::dict batchReport(const mlir::triton::cfg::BatchAnalysisReport &result,
+                     const BatchRequest &request) {
+  py::dict report;
+  report["report_version"] = 1;
+  report["compile_status"] = result.status;
+  report["reason"] = result.reason;
+  report["location"] = result.location;
+  report["operation"] = result.operation;
+  report["context"] = result.context;
+  report["implementation_version"] =
+      mlir::triton::cfg::kBatchImplementationVersion;
+  report["requested_factor"] = request.factor;
+  report["requested_axis"] = request.axis;
+  report["layout_json"] = result.layoutJSON;
+  report["computation_json"] = result.computationJSON;
+  report["operations"] = result.operations;
+  return report;
+}
+} // namespace
+
 void init_triton_ascend_passes_ttir(py::module &&m) {
 #ifdef TRITON_ASCEND_ENABLE_PROTON
   m.def("add_assign_ascend_proton_scope_ids", [](mlir::PassManager &pm) {
@@ -130,59 +181,22 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
   });
   m.def(
       "rewrite_block_batching",
-      [](mlir::ModuleOp module, py::object factorObject, py::object axisObject,
-         std::string layoutPolicy, py::object cvObject,
-         py::object batchObject) {
-        if (!PyBool_Check(cvObject.ptr()))
-          throw py::value_error("block batching cv must be bool");
-        bool cv = cvObject.cast<bool>();
-        if (!batchObject.is_none() && !PyBool_Check(batchObject.ptr()))
-          throw py::value_error(
-              "block batching cv batch matmul must be bool or None");
-        std::optional<bool> cvBatchMatmul;
-        if (!batchObject.is_none())
-          cvBatchMatmul = batchObject.cast<bool>();
-        if (cvBatchMatmul.value_or(true) && !cv)
-          throw py::value_error("batch matmul requires CV opt-in");
-        if (!PyLong_CheckExact(factorObject.ptr()) ||
-            !PyLong_CheckExact(axisObject.ptr()))
-          throw py::value_error(
-              "block batching factor and axis must be integers (not bool)");
-        int64_t factor = factorObject.cast<int64_t>();
-        int64_t axisValue = axisObject.cast<int64_t>();
-        if (factor <= 0 || axisValue < -1 || axisValue > 2)
-          throw py::value_error("invalid block batching factor or axis");
-        int32_t axis = static_cast<int32_t>(axisValue);
-        if (layoutPolicy != "auto" && layoutPolicy != "semantic_only")
-          throw py::value_error("invalid block batching layout policy");
-        auto result = mlir::triton::cfg::rewriteBlockBatching(
-            module,
-            {factor, axis, layoutPolicy == "semantic_only", cv, cvBatchMatmul});
-        if (mlir::failed(result))
+      [](ModuleOp module, py::object factor, py::object axis,
+         std::string policy, py::object cv, py::object batch) {
+        auto request = parseBatchRequest(factor, axis, cv, batch, policy);
+        auto result = mlir::triton::cfg::rewriteBlockBatching(module, request);
+        if (failed(result))
           throw std::runtime_error(
               "block batching rewrite failed verification");
-        py::dict report;
-        report["report_version"] = 1;
-        report["compile_status"] = result->status;
-        report["reason"] = result->reason;
-        report["location"] = result->location;
-        report["operation"] = result->operation;
-        report["context"] = result->context;
-        report["implementation_version"] =
-            mlir::triton::cfg::kBatchImplementationVersion;
-        report["requested_factor"] = factor;
-        report["requested_axis"] = axis;
+        auto report = batchReport(*result, request);
         report["selected_axis"] = result->selectedAxis;
         report["lane_width"] = result->laneWidth;
         report["guard_json"] = result->guardJSON;
-        report["layout_json"] = result->layoutJSON;
-        report["computation_json"] = result->computationJSON;
-        report["operations"] = result->operations;
         report["cv_mode"] = result->cvMode;
         report["cv_lowering"] = result->cvLowering;
         report["vv_lowering"] = result->vvLowering;
         report["structured_masks"] = result->structuredMasks;
-        report["tail_policy"] = cv ? "full_groups_only" : "masked";
+        report["tail_policy"] = request.cv ? "full_groups_only" : "masked";
         return report;
       },
       py::arg("module"), py::arg("factor"), py::arg("axis"),
@@ -190,39 +204,15 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
       py::arg("cv_batch_matmul") = false);
   m.def(
       "analyze_block_batching",
-      [](mlir::ModuleOp module, py::object factor, py::object axis,
-         py::object cv) {
-        if (!PyBool_Check(cv.ptr()))
-          throw py::value_error("block batching cv must be bool");
-        if (!PyLong_CheckExact(factor.ptr()) || !PyLong_CheckExact(axis.ptr()))
-          throw py::value_error(
-              "block batching factor and axis must be integers (not bool)");
-        const auto factorValue = factor.cast<int64_t>();
-        const auto axisValue = axis.cast<int64_t>();
-        if (factorValue <= 0 || axisValue < -1 || axisValue > 2)
-          throw py::value_error("invalid block batching factor or axis");
-        mlir::triton::cfg::BatchRequest request{factorValue,
-                                                static_cast<int32_t>(axisValue),
-                                                true, cv.cast<bool>()};
+      [](ModuleOp module, py::object factor, py::object axis, py::object cv) {
+        auto request = parseBatchRequest(factor, axis, cv, py::bool_(false),
+                                         "semantic_only");
         auto report = mlir::triton::cfg::analyzeBlockBatching(module, request);
-        if (mlir::failed(report))
+        if (failed(report))
           throw py::value_error("invalid block batching request");
-        py::dict result;
-        result["report_version"] = 1;
-        result["compile_status"] = report->status;
-        result["requested_factor"] = factorValue;
-        result["requested_axis"] = axisValue;
+        auto result = batchReport(*report, request);
         result["applied_factor"] = 1;
         result["owner"] = "none";
-        result["reason"] = report->reason;
-        result["location"] = report->location;
-        result["operation"] = report->operation;
-        result["context"] = report->context;
-        result["layout_json"] = report->layoutJSON;
-        result["computation_json"] = report->computationJSON;
-        result["implementation_version"] =
-            mlir::triton::cfg::kBatchImplementationVersion;
-        result["operations"] = report->operations;
         return result;
       },
       py::arg("module"), py::arg("factor"), py::arg("axis"),

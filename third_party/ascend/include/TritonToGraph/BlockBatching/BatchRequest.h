@@ -27,7 +27,10 @@ struct BatchRequest {
   // An unspecified policy prefers batch MMA for proved full, straight-line
   // tiles. Explicit opt-in also permits the existing rectangular-mask path.
   std::optional<bool> cvBatchMatmul = false;
-  bool isValid() const { return factor > 0 && axis >= -1 && axis <= 2; }
+  static bool validDimensions(int64_t factor, int64_t axis) {
+    return factor > 0 && axis >= -1 && axis <= 2;
+  }
+  bool isValid() const { return validDimensions(factor, axis); }
 };
 
 // No MLIR Value survives this read-only analysis. It may be serialized into
