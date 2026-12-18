@@ -22,6 +22,26 @@ pytestmark = pytest.mark.backend('native')
 # Guard arithmetic and dispatch
 
 
+@pytest.mark.parametrize('bits', [32, 64])
+def test_absorbed_loop_checks_original_increment(bits):
+    pid = ['pid', 0, 32]
+    if bits == 64:
+        pid = ['extsi', bits, pid, 32]
+    loop = dict(id=0, bits=bits, lower=['muli', bits, pid, ['const', 4, bits]], upper=['arg', 0, bits],
+                step=['const', 8, bits])
+
+    def domain(upper, grid=2):
+        return guard_module.ByteDomain([upper], (grid, 1, 1), dict(shape=[], loops=[loop]))
+
+    limit = 1 << (bits - 1)
+    assert domain(0).loop_counts == (0, )
+    assert domain(limit - 8).loop_counts == ((limit - 8) // 4, )
+    with pytest.raises(guard_module.GuardFailure, match='INDEX_OVERFLOW'):
+        domain(limit - 7)
+    with pytest.raises(guard_module.GuardFailure, match='NON_UNIFORM_LOOP_DOMAIN'):
+        domain(17, 3)
+
+
 @pytest.mark.parametrize('rank', [0, 1, 4, 8, 19])
 def test_affine_arithmetic_preserves_values_and_dimensions(rank):
     cls = guard_module.Affine

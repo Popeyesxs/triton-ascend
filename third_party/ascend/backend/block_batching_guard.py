@@ -295,8 +295,10 @@ class ByteDomain:
             # independence. The byte interval, write injection and alias
             # checks below must all succeed on the larger box.
             count = max(0, (upper - lower.offset + stride - 1) // stride)
-            # Keep the original induction increment representable as well.
-            checked(lower.offset, lower.offset + count * stride, bits)
+            # Absorbing a grid axis changes the spacing of the union of IVs.
+            # Each original program still increments its last IV by step.
+            if count:
+                checked(lower.offset, lower.offset + (count - 1) * stride + step, bits)
             position = 3 + len(self.shape) + len(counts)
             self.loop_axes[identity] = (position, lower.offset, stride, bits)
             if absorbed is not None:
