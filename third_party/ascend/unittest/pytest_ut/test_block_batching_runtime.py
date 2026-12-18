@@ -306,6 +306,10 @@ def test_compiled_grid_matches_request_and_guard(kind, requested):
     assert reports.validated_candidate_report(candidate, request, batching.IMPLEMENTATION_VERSION)['selected_axis'] == 2
     with pytest.raises(worker_module.BatchCompileError, match='CANDIDATE_LAYOUT_MISMATCH'):
         reports.validated_candidate_report(candidate, batching.BatchRequest(2, 0), batching.IMPLEMENTATION_VERSION)
+    stale = dict(candidate.metadata.block_batching, implementation_version=batching.IMPLEMENTATION_VERSION - 1)
+    invalid = SimpleNamespace(metadata=candidate.metadata._replace(block_batching=stale), kernel=b'code')
+    with pytest.raises(worker_module.BatchCompileError, match='CANDIDATE_LAYOUT_MISMATCH'):
+        reports.validated_candidate_report(invalid, request, batching.IMPLEMENTATION_VERSION)
     for corrupt in ({'coalesce_axis': 0}, {'coalesce_grid_ceil_div': True}, {'coalesce_factor': True},
                     {'auto_blockify_enabled': None}):
         changed = dict(metadata, **corrupt)

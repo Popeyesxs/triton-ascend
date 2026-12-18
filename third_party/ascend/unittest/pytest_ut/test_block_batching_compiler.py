@@ -233,6 +233,19 @@ def test_actual_aggregation_mapping_for_both_schedules(tmp_path, policy, expecte
     assert module.verify()
 
 
+def test_cyclic_uniform_yield_preserves_inactive_lanes(tmp_path):
+    from block_batching_test_utils import recurrent_ir
+    text = recurrent_ir().replace('%next = arith.addf %acc, %v : tensor<4xf32>',
+                                  '%next = arith.constant dense<1.0> : tensor<4xf32>')
+    module = parse(tmp_path, text)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert module.verify()
+    loop = str(module).split('scf.for ', 1)[1].split('scf.yield ', 1)[0]
+    assert 'arith.ceildivsi' in loop
+    assert any('arith.select' in line and 'tensor<2x4xf32>' in line for line in loop.splitlines())
+
+
 @pytest.mark.parametrize('field,value', [('axis', 0), ('shape', [4]), ('batch_prefix', False), ('id', 99)])
 def test_generated_mapping_tampering_is_rejected(tmp_path, field, value):
     _, report = rewrite(tmp_path, reduction_ir('sum'))
