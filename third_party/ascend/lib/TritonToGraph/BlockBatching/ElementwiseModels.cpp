@@ -2,19 +2,16 @@
 #include "TritonToGraph/BlockBatching/ElementwiseModels.h"
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton::cfg {
 namespace {
 bool hasSafeConstantPowExponent(triton::ExternElementwiseOp call) {
-  auto constant = call.getOperand(1).getDefiningOp<arith::ConstantOp>();
-  if (!constant)
-    return false;
-  auto value = dyn_cast<DenseFPElementsAttr>(constant.getValue());
-  if (!value || !value.isSplat())
+  DenseFPElementsAttr value;
+  if (!matchPattern(call.getOperand(1), m_Constant(&value)) || !value.isSplat())
     return false;
   double exponent = value.getSplatValue<APFloat>().convertToDouble();
   // SIMT pow casts abs(exponent) to signed i32. Both endpoints are
@@ -79,7 +76,7 @@ FailureOr<Operation *> rewriteBatchElementwise(
     auto select =
         rewriter.create<arith::SelectOp>(loc, activeMask, operand, safe);
     select->setAttr(kBatchSafeInputAttr, rewriter.getUnitAttr());
-    operands[index] = select;
+    operand = select;
   }
   if (isa<arith::CeilDivUIOp>(op)) {
     // q + (r != 0) is exact throughout the original unsigned domain. It

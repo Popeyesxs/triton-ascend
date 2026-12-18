@@ -427,49 +427,48 @@ Operation *MatrixLanes::division(Operation *op, int64_t divisor, Value folded,
 
 // Avoid per-lane insert_slice before batch MMA. Load the whole contiguous
 // batch, then transpose its final axes, preserving the original addresses.
-StringRef MatrixLanes::transposeLoad(triton::LoadOp load, Value ptr,
-                                     RankedTensorType type,
-                                     IRRewriter &rewriter,
-                                     function_ref<Value(Value, Type)> lift,
-                                     Operation *&replacement) const {
+FailureOr<StringRef> MatrixLanes::transposeLoad(triton::LoadOp load, Value ptr,
+                                                RankedTensorType type,
+                                                IRRewriter &rewriter,
+                                                function_ref<Value(Value)> lift,
+                                                Operation *&replacement) const {
   if (type.getRank() != 3)
-    return {};
+    return StringRef{};
   const auto &ids = workspace.sourceIDsByOp();
   auto id = ids.find(load);
   if (id == ids.end())
-    return "CV_BATCH_LOAD_ACCESS_MISSING";
+    return StringRef("CV_BATCH_LOAD_ACCESS_MISSING");
   const auto &fact = workspace.facts->access(id->second);
   unsigned budget = 4096;
   auto stride = coordinateStride(fact.byteOffset, 0, budget);
   if (!stride || *stride != static_cast<int64_t>(fact.bytes))
-    return {};
+    return StringRef{};
   Location loc = load.getLoc();
   if (load.getIsVolatile())
-    return "CV_BATCH_VOLATILE_TRANSPOSE_NOT_VALIDATED";
+    return StringRef("CV_BATCH_VOLATILE_TRANSPOSE_NOT_VALIDATED");
   SmallVector<int32_t> order{0, 2, 1};
   budget = 4096;
   Value reordered = permuteAddress(ptr, order, rewriter, budget);
   if (!reordered)
-    return "CV_BATCH_LOAD_LAYOUT_NOT_PROVEN";
-  Value mask, other;
-  if (load.getMask()) {
-    auto maskType = type.clone(rewriter.getI1Type());
-    mask =
-        permuteAddress(lift(load.getMask(), maskType), order, rewriter, budget);
-    if (load.getOther())
-      other =
-          permuteAddress(lift(load.getOther(), type), order, rewriter, budget);
-    if (!mask || (load.getOther() && !other))
-      return "CV_BATCH_MASK_LAYOUT_NOT_PROVEN";
+    return StringRef("CV_BATCH_LOAD_LAYOUT_NOT_PROVEN");
+  SmallVector<Value, 3> inputs{reordered};
+  for (Value operand : load.getOperands().drop_front()) {
+    Value mapped = lift(operand);
+    if (!mapped)
+      return failure();
+    if (!inputs.emplace_back(permuteAddress(mapped, order, rewriter, budget)))
+      return StringRef("CV_BATCH_MASK_LAYOUT_NOT_PROVEN");
   }
+  triton::LoadOp::Adaptor args(inputs, load);
   auto loaded = rewriter.create<triton::LoadOp>(
-      loc, reordered, mask, other, load.getBoundaryCheck(), load.getPadding(),
-      load.getCache(), load.getEvict(), false);
+      loc, args.getPtr(), args.getMask(), args.getOther(),
+      load.getBoundaryCheck(), load.getPadding(), load.getCache(),
+      load.getEvict(), false);
   replacement = rewriter.create<triton::TransOp>(
       loc, type, loaded, rewriter.getDenseI32ArrayAttr(order));
 
   workspace.semanticAccesses[id->second] = loaded;
-  return {};
+  return StringRef{};
 }
 
 BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {

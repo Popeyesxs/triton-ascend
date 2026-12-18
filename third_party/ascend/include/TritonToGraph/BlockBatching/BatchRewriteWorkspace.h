@@ -20,7 +20,7 @@ private:
   struct ValueState {
     BatchVariation source = BatchVariation::Unknown;
     GeneratedBinding generated;
-    bool aggregationPresent = false, aggregationUnknown = false;
+    bool aggregationUnknown = false;
     llvm::SmallBitVector aggregationRows;
   };
   llvm::DenseMap<Value, ValueState> values;
@@ -82,7 +82,6 @@ public:
     if (rows.none() && !unknown)
       return false;
     auto &state = values[v];
-    state.aggregationPresent = true;
     auto old = state.aggregationRows;
     bool changed = unknown && !state.aggregationUnknown;
     state.aggregationUnknown |= unknown;
@@ -96,7 +95,8 @@ public:
   std::optional<std::pair<llvm::SmallBitVector, bool>>
   aggregation(Value v) const {
     auto i = values.find(v);
-    if (i == values.end() || !i->second.aggregationPresent)
+    if (i == values.end() ||
+        (!i->second.aggregationUnknown && i->second.aggregationRows.none()))
       return std::nullopt;
     return std::make_pair(i->second.aggregationRows,
                           i->second.aggregationUnknown);
@@ -110,10 +110,12 @@ public:
   }
   Value lookupGenerated(Value v) const { return generatedBinding(v).value; }
   // An omitted entry would leave the original SSA value in the clone.
-  std::optional<IRMapping> cloneOperands(ValueRange inputs) const {
+  std::optional<IRMapping>
+  cloneOperands(ValueRange inputs,
+                llvm::function_ref<Value(Value)> remap = nullptr) const {
     IRMapping mapped;
     for (Value input : inputs) {
-      Value value = lookupGenerated(input);
+      Value value = remap ? remap(input) : lookupGenerated(input);
       if (!value)
         return std::nullopt;
       mapped.map(input, value);

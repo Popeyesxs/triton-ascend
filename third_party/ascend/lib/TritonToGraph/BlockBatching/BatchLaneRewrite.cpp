@@ -13,6 +13,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
+#include <tuple>
 
 namespace mlir::triton::cfg {
 namespace {
@@ -38,9 +39,7 @@ class LaneEmitter {
   std::optional<BatchDiagnostic> rejection;
   // Reuse only within the current insertion block. A value materialized in
   // one if arm must never be reused in its sibling or after the join.
-  llvm::DenseMap<Block *, llvm::DenseMap<std::pair<Value, Type>, Value>>
-      liftedValues;
-  llvm::DenseMap<Block *, llvm::DenseMap<Type, Value>> liveMasks;
+  llvm::DenseMap<std::tuple<Block *, Value, Type>, Value> liftedValues;
 
 public:
   LaneEmitter(triton::FuncOp function, BatchRewriteWorkspace &workspace,
@@ -132,16 +131,21 @@ private:
     return RankedTensorType::get(shape, getElementTypeOrSelf(t));
   }
 
-  Value broadcast(Value value, RankedTensorType target, bool varying) {
-    auto tensor = dyn_cast<RankedTensorType>(value.getType());
-    if (!tensor)
-      return rewriter.create<triton::SplatOp>(loc, target, value);
-    for (int rank = tensor.getRank(); rank < target.getRank(); ++rank)
-      value =
-          rewriter.create<triton::ExpandDimsOp>(loc, value, varying ? rank : 0);
-    if (value.getType() != target)
-      value = rewriter.create<triton::BroadcastOp>(loc, target, value);
-    return value;
+  Value broadcast(Value source, Value value, RankedTensorType target,
+                  bool varying) {
+    auto &result = liftedValues[{rewriter.getInsertionBlock(), source, target}];
+    if (result)
+      return result;
+    if (auto tensor = dyn_cast<RankedTensorType>(value.getType())) {
+      for (int rank = tensor.getRank(); rank < target.getRank(); ++rank)
+        value = rewriter.create<triton::ExpandDimsOp>(loc, value,
+                                                      varying ? rank : 0);
+      result = value;
+      if (value.getType() != target)
+        result = rewriter.create<triton::BroadcastOp>(loc, target, value);
+    } else
+      result = rewriter.create<triton::SplatOp>(loc, target, value);
+    return result;
   }
 
   Value lift(Value old, Type target) {
@@ -149,10 +153,7 @@ private:
     auto type = dyn_cast<RankedTensorType>(target);
     if (!binding.value || !type || binding.value.getType() == target)
       return binding.value;
-    auto &result = liftedValues[rewriter.getInsertionBlock()][{old, target}];
-    if (!result)
-      result = broadcast(binding.value, type, binding.varying);
-    return result;
+    return broadcast(old, binding.value, type, binding.varying);
   }
 
   Value liftLike(Value operand, RankedTensorType type) {
@@ -164,19 +165,17 @@ private:
     if (cv)
       return rewriter.create<arith::ConstantOp>(
           loc, maskType, DenseElementsAttr::get(maskType, true));
-    auto &mask = liveMasks[rewriter.getInsertionBlock()][maskType];
-    if (!mask)
-      mask = broadcast(live, maskType, true);
-    return mask;
+    return broadcast(live, live, maskType, true);
   }
 
   Value memoryMask(Value source, RankedTensorType type) {
     Value mask = cv ? Value{} : liveFor(type);
     if (!source)
       return mask;
-    Value original = lift(source, type.clone(rewriter.getI1Type()));
-    return mask ? rewriter.create<arith::AndIOp>(loc, mask, original)
-                : original;
+    Value original = liftLike(source, type);
+    return mask && original
+               ? rewriter.create<arith::AndIOp>(loc, mask, original)
+               : original;
   }
 
   LogicalResult emitBody(Block &source, Block *target, TypeRange yieldTypes) {
@@ -206,23 +205,23 @@ private:
     }
     if (!isa<scf::YieldOp, scf::IfOp, scf::ForOp>(op))
       return emitLeaf(op);
-    for (Value operand : op->getOperands())
-      if (!workspace.lookupGenerated(operand))
-        return bindingError();
-
     if (auto yield = dyn_cast<scf::YieldOp>(op)) {
       if (yield.getNumOperands() != yieldTypes.size())
         return reject("REGION_YIELD_TYPE_MISMATCH");
       SmallVector<Value> yielded;
       for (auto [old, type] : llvm::zip(yield.getOperands(), yieldTypes)) {
         Value value = lift(old, type);
+        if (!value)
+          return bindingError();
         if (value.getType() != type)
           return reject("REGION_YIELD_TYPE_MISMATCH");
         if (workspace.iterationLanes && yield->getParentOp() == programLoopOp) {
-          auto arg = programLoopOp.getRegionIterArg(yielded.size());
+          Value previous = workspace.lookupGenerated(
+              programLoopOp.getRegionIterArg(yielded.size()));
+          if (!previous)
+            return bindingError();
           value = rewriter.create<arith::SelectOp>(
-              loc, liveFor(cast<RankedTensorType>(type)), value,
-              workspace.lookupGenerated(arg));
+              loc, liveFor(cast<RankedTensorType>(type)), value, previous);
         }
         yielded.push_back(value);
       }
@@ -236,15 +235,19 @@ private:
         });
     Operation *replacement = nullptr;
     if (auto branch = dyn_cast<scf::IfOp>(op)) {
+      Value condition = workspace.lookupGenerated(branch.getCondition());
+      if (!condition)
+        return bindingError();
       auto created = rewriter.create<scf::IfOp>(
-          loc, resultTypes, workspace.lookupGenerated(branch.getCondition()),
-          !branch.getElseRegion().empty());
+          loc, resultTypes, condition, !branch.getElseRegion().empty());
       created->setAttrs(op->getAttrs());
       for (auto [from, to] :
            llvm::zip(op->getRegions(), created->getRegions())) {
         if (from.empty())
           continue;
-        clearBlock(to.front());
+        // Remove implicit yields inserted by SCF builders before emitting
+        // the source body.
+        to.front().clear();
         if (failed(emitBody(from.front(), &to.front(), resultTypes)))
           return failure();
       }
@@ -257,17 +260,15 @@ private:
     return success();
   }
 
-  // Remove implicit yields inserted by SCF builders before emitting the source
-  // body.
-  void clearBlock(Block &block) {
-    while (!block.empty())
-      rewriter.eraseOp(&block.back());
-  }
-
   LogicalResult emitLoop(scf::ForOp loop, ArrayRef<Type> resultTypes,
                          Operation *&replacement) {
     // scf.for needs scalar bounds even when the body uses per-lane program IDs.
-    Value lower, upper, stride, rows;
+    Value rows;
+    std::array bounds{workspace.lookupGenerated(loop.getLowerBound()),
+                      workspace.lookupGenerated(loop.getUpperBound()),
+                      workspace.lookupGenerated(loop.getStep())};
+    if (llvm::is_contained(bounds, Value{}))
+      return bindingError();
     if (loop == programLoopOp) {
       bool missing = false;
       auto retiled = retileBatchLoopBounds(
@@ -282,18 +283,14 @@ private:
         return bindingError();
       if (!retiled.hasValue())
         return reject(retiled.diagnostic().reason);
-      auto bounds = std::move(retiled).takeValue();
-      lower = bounds[0];
-      upper = bounds[1];
-      stride = bounds[2];
-    } else {
-      lower = workspace.lookupGenerated(loop.getLowerBound());
-      upper = workspace.lookupGenerated(loop.getUpperBound());
-      stride = workspace.lookupGenerated(loop.getStep());
+      bounds = std::move(retiled).takeValue();
     }
+    auto [lower, upper, stride] = bounds;
     SmallVector<Value> init;
     for (auto [value, type] : llvm::zip(loop.getInitArgs(), resultTypes))
       init.push_back(lift(value, type));
+    if (llvm::is_contained(init, Value{}))
+      return bindingError();
     // A backend loop-invariant-yield fold can replace a tensor result
     // even on a zero-trip loop. Express the original zero-trip result
     // explicitly, while leaving the positive iteration sequence intact.
@@ -303,13 +300,13 @@ private:
           loc, arith::CmpIPredicate::slt, lower, upper);
       gate = rewriter.create<scf::IfOp>(loc, resultTypes, nonempty, true);
       for (Region &region : gate->getRegions())
-        clearBlock(region.front());
+        region.front().clear();
       rewriter.setInsertionPointToEnd(&gate.getThenRegion().front());
     }
     auto created = rewriter.create<scf::ForOp>(loc, lower, upper, stride, init);
     created->setAttrs(loop->getAttrs());
 
-    clearBlock(*created.getBody());
+    created.getBody()->clear();
     llvm::SaveAndRestore<Value> restoreLive(live);
     if (failed(bindInduction(loop, created, rows)))
       return failure();
@@ -397,26 +394,20 @@ private:
     const auto *descriptor =
         var ? lookupBatchOp(op->getName().getStringRef()) : nullptr;
     std::optional<IRMapping> inputs;
-    if (!var) {
-      inputs = workspace.cloneOperands(op->getOperands());
+    if (!var ||
+        (descriptor && descriptor->model == BatchModel::Shape &&
+         !isa<triton::SplatOp>(op)) ||
+        isa<triton::ReduceOp, triton::ScanOp, triton::DotOp>(op)) {
+      // Preserve each operand's domain, including MxK, KxN and MxN for dot.
+      inputs = workspace.cloneOperands(op->getOperands(), [&](Value v) {
+        return var ? lift(v, liftedType(v.getType()))
+                   : workspace.lookupGenerated(v);
+      });
       if (!inputs)
         return bindingError();
-    } else if ((descriptor && descriptor->model == BatchModel::Shape &&
-                !isa<triton::SplatOp>(op)) ||
-               isa<triton::ReduceOp, triton::ScanOp, triton::DotOp>(op)) {
-      // Preserve each operand's domain, including MxK, KxN and MxN for dot.
-      inputs.emplace();
-      for (Value operand : op->getOperands()) {
-        Value value = lift(operand, liftedType(operand.getType()));
-        if (!value)
-          return bindingError();
-        inputs->map(operand, value);
-      }
-    } else if (isa<triton::LoadOp, triton::StoreOp, triton::IntToPtrOp>(op)) {
-      for (Value operand : op->getOperands())
-        if (!workspace.lookupGenerated(operand))
-          return bindingError();
-    }
+    } else if (isa<triton::IntToPtrOp>(op) &&
+               !workspace.lookupGenerated(op->getOperand(0)))
+      return bindingError();
     // Only validated reduce/scan leaves have regions. Their captures
     // stay scalar even when the explicit tensor operands are lifted.
     if (inputs && op->getNumRegions())
@@ -466,9 +457,12 @@ private:
       auto type = liftedType(store.getValue().getType());
       Value ptr = liftLike(store.getPtr(), type);
       Value mask = memoryMask(store.getMask(), type);
+      Value value = lift(store.getValue(), type);
+      if (!ptr || !value || (store.getMask() && !mask))
+        return bindingError();
       replacement = rewriter.create<triton::StoreOp>(
-          loc, ptr, lift(store.getValue(), type), mask,
-          store.getBoundaryCheck(), store.getCache(), store.getEvict());
+          loc, ptr, value, mask, store.getBoundaryCheck(), store.getCache(),
+          store.getEvict());
 
     } else if (!descriptor)
       return reject("UNSUPPORTED_BATCH_OP");
@@ -506,9 +500,7 @@ private:
     Type resultType =
         var ? Type(liftedType(intToPtr.getType())) : intToPtr.getType();
     auto tensor = dyn_cast<RankedTensorType>(resultType);
-    auto integerType = tensor
-                           ? Type(RankedTensorType::get(tensor.getShape(), i64))
-                           : Type(i64);
+    Type integerType = tensor ? Type(tensor.clone(i64)) : Type(i64);
     Value base = lift(pointerPlan->base, resultType);
     if (!base)
       return bindingError();
@@ -538,12 +530,16 @@ private:
   LogicalResult emitLoad(triton::LoadOp load, Operation *&replacement) {
     auto type = liftedType(load.getType());
     Value ptr = liftLike(load.getPtr(), type);
+    if (!ptr)
+      return bindingError();
     if (matrix) {
       auto reason = matrix->transposeLoad(
-          load, ptr, type, rewriter,
-          [&](Value v, Type t) { return lift(v, t); }, replacement);
-      if (!reason.empty())
-        return reject(reason);
+          load, ptr, type, rewriter, [&](Value v) { return liftLike(v, type); },
+          replacement);
+      if (failed(reason))
+        return bindingError();
+      if (!reason->empty())
+        return reject(*reason);
       if (replacement)
         return success();
     }
@@ -551,6 +547,8 @@ private:
     Value other = load.getOther() ? lift(load.getOther(), type)
                                   : rewriter.create<arith::ConstantOp>(
                                         loc, rewriter.getZeroAttr(type));
+    if (!other || (load.getMask() && !mask))
+      return bindingError();
     replacement = rewriter.create<triton::LoadOp>(
         loc, ptr, mask, mask ? other : Value{}, load.getBoundaryCheck(),
         load.getPadding(), load.getCache(), load.getEvict(),
