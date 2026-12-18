@@ -8,6 +8,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/DataLayout.h"
@@ -154,9 +155,8 @@ std::optional<Axes> BatchAnalyzer::sourceAxes(Operation *op, const Axes &axes) {
       if (extent == 1)
         mapped[axis] = constant(0);
   } else if (auto trans = dyn_cast<triton::TransOp>(op)) {
-    mapped.assign(source.getRank(), constant(0));
-    for (auto [axis, original] : llvm::enumerate(trans.getOrder()))
-      mapped[original] = axes[axis];
+    return triton::applyPermutation(
+        axes, triton::inversePermutation(trans.getOrder()));
   } else if (source.getShape() != result.getShape()) {
     if (source.getNumElements() == 1)
       return Axes(source.getRank(), constant(0));

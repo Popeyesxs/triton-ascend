@@ -7,7 +7,6 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
-#include "llvm/Support/raw_ostream.h"
 #include <tuple>
 #include <utility>
 namespace mlir::triton::cfg {
@@ -33,15 +32,6 @@ E toBatchExpr(const Coefficient &c) {
   return result;
 }
 
-void conjuncts(E mask, SmallVectorImpl<E> &out) {
-  if (!mask)
-    return;
-  if (mask->kind == K::And) {
-    conjuncts(mask->lhs, out);
-    conjuncts(mask->rhs, out);
-  } else
-    out.push_back(mask);
-}
 // Block-pointer boundary checks include x >= 0, represented by -1 < x.
 // Program ids and local coordinates are nonnegative. Remove this predicate
 // from layout matching only when exact affine algebra proves it redundant.
@@ -61,20 +51,25 @@ bool redundantNonnegativeBound(E predicate) {
            return term.second.constant >= 0;
          });
 }
-void coordinateIDs(E e, SmallVectorImpl<int64_t> &ids) {
-  if (!e)
+void conjuncts(E mask, SmallVectorImpl<E> &out) {
+  if (!mask)
     return;
-  if (e->kind == K::Coordinate && !llvm::is_contained(ids, e->value))
-    ids.push_back(e->value);
-  coordinateIDs(e->lhs, ids);
-  coordinateIDs(e->rhs, ids);
+  if (mask->kind == K::And) {
+    conjuncts(mask->lhs, out);
+    conjuncts(mask->rhs, out);
+  } else if (!redundantNonnegativeBound(mask))
+    out.push_back(mask);
 }
 bool rangeGroup(E e, ArrayRef<int64_t> axes) {
   if (!e)
     return true;
   if (e->rangeOrigin) {
     SmallVector<int64_t> ids;
-    coordinateIDs(e, ids);
+    e->allOf(K::bit(K::Coordinate), [&](int64_t id) {
+      if (!llvm::is_contained(ids, id))
+        ids.push_back(id);
+      return true;
+    });
     llvm::sort(ids);
     return ArrayRef<int64_t>(ids) == axes;
   }
@@ -85,10 +80,9 @@ bool rangeGroup(E e, ArrayRef<int64_t> axes) {
 // A bound on a coordinate, before byte scaling, associates that coordinate's
 // local projections with the selected program direction. It excludes all
 // other program directions, even if their strides happen to be equal.
-// Avoid naming this bind: std::shared_ptr arguments would bring std::bind
-// into the overload set through ADL.
 bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
-                          BatchLayoutPlan &plan) {
+                          BatchLayoutPlan &plan,
+                          SmallVectorImpl<int64_t> &weights) {
   if (predicate->kind != K::SLT || K::contains(predicate->rhs, K::Coordinate) ||
       K::contains(predicate->rhs, K::Program))
     return false;
@@ -116,6 +110,7 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
     return false;
   int64_t extent = 1;
   for (int64_t axis : llvm::reverse(axes)) {
+    weights.push_back(extent);
     if (axis < 0 || axis >= static_cast<int64_t>(fact.shape.size()) ||
         form->terms[{K::Coordinate, axis, 0}].constant != extent ||
         fact.shape[axis] <= 0 ||
@@ -124,7 +119,7 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
   }
   if (form->terms[{K::Program, plan.gridAxis, 0}].constant != extent)
     return false;
-  plan.localAxes = axes;
+  plan.localAxes = std::move(axes);
   plan.tileExtent = extent;
   plan.origin = form->offset.constant;
   plan.coordinate = predicate->lhs;
@@ -133,20 +128,20 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
 }
 // The last local dimension sets the byte stride. Every other local
 // dimension and the grid axis must continue that same mixed-radix chain.
-bool hasStrideChain(BatchAffineForm &address, const BatchLayoutPlan &plan) {
+bool hasStrideChain(BatchAffineForm &address, const BatchLayoutPlan &plan,
+                    ArrayRef<int64_t> weights) {
   const auto &stride = address.terms[{K::Coordinate, plan.localAxes.back(), 0}];
   if (stride.parameters.empty() && stride.constant <= 0)
     return false;
-  int64_t weight = 1;
-  auto matches = [&](Key key) {
+  auto matches = [&](Key key, int64_t weight) {
     auto expected = stride.multiply(Coefficient{weight, {}});
     return expected && address.terms[key] == *expected;
   };
-  for (int64_t local : llvm::reverse(plan.localAxes))
-    if (!matches({K::Coordinate, local, 0}) ||
-        llvm::MulOverflow(weight, plan.shape[local], weight))
+  for (auto [local, weight] :
+       llvm::zip_equal(llvm::reverse(plan.localAxes), weights))
+    if (!matches({K::Coordinate, local, 0}, weight))
       return false;
-  return matches({K::Program, plan.gridAxis, 0});
+  return matches({K::Program, plan.gridAxis, 0}, plan.tileExtent);
 }
 
 // Only after the direction and stride checks can byte coefficients become
@@ -227,18 +222,17 @@ const char *planElementLayout(const BatchFacts::Access &fact,
 }
 
 const char *planAccess(const BatchFacts::Access &fact, const E &offset,
-                       const E &mask, int64_t factor, BatchLayoutPlan &plan) {
+                       const E &mask, ArrayRef<E> predicates, int64_t factor,
+                       BatchLayoutPlan &plan) {
   const int axis = plan.gridAxis;
-  SmallVector<E> predicates;
-  conjuncts(mask, predicates);
-  llvm::erase_if(predicates, redundantNonnegativeBound);
+  SmallVector<int64_t> weights;
   bool unknown = false;
   auto bound = predicates.end();
   for (auto &predicate : predicates) {
     unknown |= predicate->kind == K::Unknown;
     if (K::contains(predicate, K::Program, axis)) {
       if (bound != predicates.end() ||
-          !bindProgramDirection(predicate, fact, plan))
+          !bindProgramDirection(predicate, fact, plan, weights))
         unknown = true;
       else
         bound = &predicate;
@@ -268,43 +262,46 @@ const char *planAccess(const BatchFacts::Access &fact, const E &offset,
       kBatchLoopLeaves | batchLeaf(K::ProgramQuotient) |
           batchLeaf(K::ProgramRemainder),
       BatchAffineForm::Profile::Parameter, axis);
-  if (!address || !hasStrideChain(*address, plan))
+  if (!address || !hasStrideChain(*address, plan, weights))
     return "STRIDE_CHAIN_UNPROVEN";
 
   // Remove only the exact bound consumed by the direction proof. A second
   // constraint on a collapsed coordinate cannot be emitted as a residual.
-  predicates.erase(bound);
-  for (const auto &predicate : predicates)
+  SmallVector<E> residual(predicates);
+  residual.erase(residual.begin() + (bound - predicates.begin()));
+  for (const auto &predicate : residual)
     for (int64_t local : plan.localAxes)
       if (K::contains(predicate, K::Coordinate, local))
         return "MASK_NOT_INTERVAL_OR_RECTANGLE";
-  return planElementLayout(fact, *address, std::move(predicates), factor, plan);
+  return planElementLayout(fact, *address, std::move(residual), factor, plan);
 }
 } // namespace
 
-SmallVector<BatchLayoutPlan, 0>
-planBatchLayouts(const BatchRewriteWorkspace &scope, int axis, int64_t factor) {
+BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts) {
+  inputs.reserve(facts.accesses().size());
+  for (const auto &fact : facts.accesses()) {
+    Input input{fact, fact.byteOffset, fact.mask, {}};
+    for (unsigned id : fact.loopIDs)
+      std::tie(input.offset, input.mask) = normalizeBatchAccessOnLogicalAxis(
+          input.offset, input.mask, *facts.findLoop(id));
+    conjuncts(input.mask, input.predicates);
+    inputs.push_back(std::move(input));
+  }
+}
+
+SmallVector<BatchLayoutPlan, 0> BatchLayoutPlanner::plan(int axis,
+                                                         int64_t factor) const {
   SmallVector<BatchLayoutPlan, 0> plans;
-  plans.reserve(scope.facts->accesses().size());
-  for (auto [id, fact] : llvm::enumerate(scope.facts->accesses())) {
-    E offset = fact.byteOffset, mask = fact.mask;
-    for (unsigned loopID : fact.loopIDs)
-      std::tie(offset, mask) = normalizeBatchAccessOnLogicalAxis(
-          offset, mask, *scope.facts->findLoop(loopID));
+  plans.reserve(inputs.size());
+  for (auto [id, input] : llvm::enumerate(inputs)) {
     auto &plan = plans.emplace_back();
     plan.accessID = id;
     plan.gridAxis = axis;
-    plan.shape = fact.shape;
-    Operation *source = scope.sourceAccesses()[id];
-    plan.controlFlowIndependent = isa<triton::FuncOp>(source->getParentOp()) &&
-                                  !fact.deviceAddress && offset &&
-                                  !K::contains(offset, K::Unknown) &&
-                                  !K::contains(mask, K::Unknown);
-    llvm::raw_string_ostream stream(plan.location);
-    source->getLoc().print(stream);
-    plan.reason = !fact.loopIDs.empty() && !offset
+    plan.shape = input.fact.shape;
+    plan.reason = !input.fact.loopIDs.empty() && !input.offset
                       ? "LOOP_ORIGIN_UNPROVEN"
-                      : planAccess(fact, offset, mask, factor, plan);
+                      : planAccess(input.fact, input.offset, input.mask,
+                                   input.predicates, factor, plan);
   }
   return plans;
 }

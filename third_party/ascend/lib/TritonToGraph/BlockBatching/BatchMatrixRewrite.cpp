@@ -12,6 +12,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MathExtras.h"
@@ -93,9 +94,7 @@ Value permuteAddress(Value value, ArrayRef<int32_t> order, IRRewriter &rewriter,
   Operation *op = value.getDefiningOp();
   if (!op || op->getNumResults() != 1)
     return {};
-  auto shape =
-      llvm::map_to_vector(order, [&](int i) { return type.getDimSize(i); });
-  auto target = type.clone(shape);
+  auto target = type.clone(triton::applyPermutation(type.getShape(), order));
   if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
     auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
     if (!dense || !dense.isSplat())
@@ -104,8 +103,7 @@ Value permuteAddress(Value value, ArrayRef<int32_t> order, IRRewriter &rewriter,
                                               dense.reshape(target));
   }
   if (auto trans = dyn_cast<triton::TransOp>(op)) {
-    auto composed =
-        llvm::map_to_vector(order, [&](int i) { return trans.getOrder()[i]; });
+    auto composed = triton::applyPermutation(trans.getOrder(), order);
     return permuteAddress(trans.getSrc(), composed, rewriter, budget);
   }
   SmallVector<Value> operands;
@@ -270,8 +268,7 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
         break;
       }
       if (auto trans = dyn_cast<triton::TransOp>(op)) {
-        for (auto &axis : axes)
-          axis = trans.getOrder()[axis];
+        axes = triton::applyPermutation(trans.getOrder(), axes);
         value = trans.getSrc();
       } else if (isa<arith::ExtFOp, arith::TruncFOp>(op)) {
         value = op->getOperand(0);

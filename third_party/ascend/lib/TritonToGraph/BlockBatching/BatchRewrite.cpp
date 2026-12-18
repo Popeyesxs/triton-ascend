@@ -21,6 +21,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace mlir::triton::cfg {
 namespace {
@@ -426,7 +427,9 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
       pendingTerminalReads.push_back(id);
     probe &= !fact.deviceAddress && fact.loopIDs.empty();
   }
+  int analyzedAxis = -1;
   if (probe) {
+    BatchLayoutPlanner planner(*workspace.facts);
     // Do not trade a full group for a shorter contiguous column.
     for (int candidate = 0; candidate < 3; ++candidate) {
       if (!pidSources[candidate] ||
@@ -434,9 +437,16 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
            (extents[candidate] <= 1 || (extents[candidate] < request.factor &&
                                         extents[axis] >= request.factor))))
         continue;
-      auto layouts = planBatchLayouts(workspace, candidate, request.factor);
+      auto layouts = planner.plan(candidate, request.factor);
+      // Only the last complete variation belongs to the current workspace.
+      auto analyze = [&] {
+        BatchAnalyzer trial(function, indexBits, workspace);
+        bool valid = succeeded(trial.analyzeVariation(candidate));
+        analyzedAxis = valid ? candidate : -1;
+        return valid;
+      };
       if (BatchMemoryRewriter::probeColumnRegion(function, workspace, layouts,
-                                                 indexBits)) {
+                                                 analyze)) {
         axis = candidate;
         sourceLayouts = std::move(layouts);
         return checkLoops(fuseControlFlow);
@@ -445,7 +455,7 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
         sourceLayouts = std::move(layouts);
     }
   }
-  if (failed(analyzer.analyzeVariation(axis))) {
+  if (analyzedAxis != axis && failed(analyzer.analyzeVariation(axis))) {
     diagnosticOp = analyzer.operation;
     return reject(analyzer.reason);
   }
@@ -553,9 +563,22 @@ bool BatchRewrite::acceptPlan(BatchStrategy strategy,
   bool lanes = strategy == BatchStrategy::VectorLanes ||
                strategy == BatchStrategy::MatrixBatch;
   if (lanes && sourceLayouts.empty())
-    sourceLayouts = planBatchLayouts(workspace, axis, request.factor);
+    sourceLayouts =
+        BatchLayoutPlanner(*workspace.facts).plan(axis, request.factor);
   if (!lanes)
     sourceLayouts.clear();
+  // The source location and control context only matter for the chosen axis.
+  for (auto &layout : sourceLayouts) {
+    auto *source = workspace.sourceAccesses()[layout.accessID];
+    const auto &fact = workspace.facts->access(layout.accessID);
+    layout.controlFlowIndependent =
+        isa<triton::FuncOp>(source->getParentOp()) && !fact.deviceAddress &&
+        fact.byteOffset &&
+        !BatchExpr::contains(fact.byteOffset, BatchExpr::Unknown) &&
+        !BatchExpr::contains(fact.mask, BatchExpr::Unknown);
+    llvm::raw_string_ostream stream(layout.location);
+    source->getLoc().print(stream);
+  }
   auto accepted = BatchPlan::createChecked(
       workspace.facts, axis, request.factor, strategy, loopAxis,
       std::move(sourceLayouts), std::move(pendingEffects),

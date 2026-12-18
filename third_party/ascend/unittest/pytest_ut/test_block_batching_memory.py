@@ -275,6 +275,7 @@ def test_auto_column_preference_preserves_available_full_groups(tmp_path, grid, 
     assert module.verify()
 
 
+@pytest.mark.parametrize('column_first', [False, True])
 @pytest.mark.parametrize('calculation', [
     '%pf = arith.sitofp %column_p : i32 to f32\n'
     '    %pv = tt.splat %pf : f32 -> tensor<2x4xf32>\n'
@@ -282,8 +283,10 @@ def test_auto_column_preference_preserves_available_full_groups(tmp_path, grid, 
     '%cast = arith.fptosi %v : tensor<2x4xf32> to tensor<2x4xi32>\n'
     '    %out = arith.sitofp %cast : tensor<2x4xi32> to tensor<2x4xf32>',
 ])
-def test_auto_column_selection_retains_old_axis_for_unbridged_dataflow(tmp_path, calculation):
+def test_auto_column_selection_retains_old_axis_for_unbridged_dataflow(tmp_path, calculation, column_first):
     source = symbolic_columns_ir().replace('%out = arith.addf %v, %one : tensor<2x4xf32>', calculation)
+    if column_first:
+        source = source.replace('program_id x', 'program_id z').replace('program_id y', 'program_id x')
     module = parse(tmp_path, source)
     report = ascend.passes.ttir.rewrite_block_batching(module, 2, -1)
     assert report['compile_status'] == 'REWRITTEN', report
@@ -401,6 +404,7 @@ def test_row_relative_vector_preserves_explicit_row_axis(tmp_path):
     assert module.verify()
 
 
+@pytest.mark.parametrize('column_first', [False, True])
 @pytest.mark.parametrize('calculation', [
     '%pf = arith.sitofp %p : i32 to f32\n'
     '    %pv = tt.splat %pf : f32 -> tensor<4xf32>\n'

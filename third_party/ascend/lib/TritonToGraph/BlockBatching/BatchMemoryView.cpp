@@ -344,10 +344,10 @@ Value BatchMemoryRewriter::materializeRegion(Value value) {
   return result;
 }
 
-bool BatchMemoryRewriter::probeColumnRegion(triton::FuncOp function,
-                                            BatchRewriteWorkspace &scope,
-                                            ArrayRef<BatchLayoutPlan> plans,
-                                            unsigned indexBits) {
+bool BatchMemoryRewriter::probeColumnRegion(
+    triton::FuncOp function, const BatchRewriteWorkspace &scope,
+    ArrayRef<BatchLayoutPlan> plans,
+    llvm::function_ref<bool()> analyzeVariation) {
   if (plans.empty() || llvm::any_of(plans, [](const BatchLayoutPlan &plan) {
         return plan.action != BatchLayoutPlan::PointwiseRegion ||
                !K::isLiteral(plan.elementStride, 1);
@@ -355,18 +355,13 @@ bool BatchMemoryRewriter::probeColumnRegion(triton::FuncOp function,
     return false;
   int axis = plans.front().gridAxis;
   BatchMemoryRewriter edit(function);
-  // Failed probes discard their diagnostic. Each analyzeVariation starts a
-  // new scope without invalidating aggregation facts or source identities.
   if (!edit.proveClosedRegion(plans, scope.sourceAccesses(), axis) ||
-      failed(BatchAnalyzer(function, indexBits, scope).analyzeVariation(axis)))
+      edit.needsActiveMask || !analyzeVariation())
     return false;
-  // The source contains neither the new varying scalar lanes nor their
-  // inactive-input masks. Keep both on the existing axis-selection path.
-  return !edit.needsActiveMask &&
-         llvm::none_of(edit.checked, [&](const auto &entry) {
-           Value source = entry.second.scalar;
-           return source && scope.isVarying(source);
-         });
+  return llvm::none_of(edit.checked, [&](const auto &entry) {
+    Value source = entry.second.scalar;
+    return source && scope.isVarying(source);
+  });
 }
 
 LogicalResult BatchMemoryRewriter::rewriteViews(

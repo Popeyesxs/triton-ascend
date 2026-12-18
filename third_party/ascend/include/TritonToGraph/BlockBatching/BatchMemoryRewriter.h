@@ -3,8 +3,10 @@
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_MEMORY_REWRITER_H
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchPlan.h"
+#include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include <optional>
@@ -13,9 +15,9 @@ class BatchMemoryRewriter {
 public:
   // A successful source proof leaves the selected axis's variation in scope.
   static bool probeColumnRegion(triton::FuncOp function,
-                                BatchRewriteWorkspace &scope,
+                                const BatchRewriteWorkspace &scope,
                                 ArrayRef<BatchLayoutPlan> plans,
-                                unsigned indexBits);
+                                llvm::function_ref<bool()> analyzeVariation);
 
   // Called only inside the outer rewrite sandbox. A hard failure discards it.
   static LogicalResult rewriteViews(triton::FuncOp function,
