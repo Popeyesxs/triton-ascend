@@ -126,6 +126,17 @@ int main() {
   }
   assert(!K::isLaneUniform(scaled, 0));
   assert(K::isLaneUniform(scaled, 1));
+  for (auto kind : {K::Unknown, K::Coordinate, K::True, K::False,
+                    K::ProgramQuotient, K::ProgramRemainder})
+    assert(!K::isLaneUniform(K::leaf(kind, 1), 0));
+  assert(K::isLaneUniform(K::leaf(K::Induction), 0));
+  // A shared DAG must not expand into 2^64 visits for any one query.
+  auto shared = K::leaf(K::Program, 1, 32);
+  for (unsigned i = 0; i < 64; ++i)
+    shared = K::node(K::MinSI, 32, shared, shared);
+  assert(K::isLaneUniform(shared, 0) && !K::isLaneUniform(shared, 1));
+  assert(K::rangeOf(shared) && !K::constant(shared));
+  assert(K::largestKnownDivisor(shared) == 1);
   assert(!K::constant(K::node(K::Add, 64, value(INT64_MAX), value(1))));
   assert(K::largestKnownDivisor(value(-24)) == 24);
   assert(K::rangeOf(K::leaf(K::Coordinate, 0, 32, 8)) ==

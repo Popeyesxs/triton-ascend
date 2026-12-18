@@ -78,7 +78,7 @@ std::optional<Interval> evaluate(const BatchExprRef &e, Query query) {
     auto lhs = evaluate(e->lhs, query);
     if (!lhs)
       return std::nullopt;
-    auto rhs = evaluate(e->rhs, query);
+    auto rhs = e->lhs == e->rhs ? lhs : evaluate(e->rhs, query);
     if (!rhs)
       return std::nullopt;
     const auto [a, b] = *lhs;
@@ -144,7 +144,7 @@ int64_t BatchExpr::largestKnownDivisor(const BatchExprRef &e) {
   switch (e->kind) {
   case K::Mul: {
     const int64_t lhs = largestKnownDivisor(e->lhs);
-    const int64_t rhs = largestKnownDivisor(e->rhs);
+    const int64_t rhs = e->lhs == e->rhs ? lhs : largestKnownDivisor(e->rhs);
     int64_t product;
     // Overflow means we cannot name the product; fall back to the larger
     // factor, which still divides.
@@ -155,8 +155,10 @@ int64_t BatchExpr::largestKnownDivisor(const BatchExprRef &e) {
   // min and max of two multiples of d are multiples of d. Needed because a
   // blocked loop's upper bound is written min((p + 1) * R, N).
   case K::MinSI:
-  case K::MaxSI:
-    return std::gcd(largestKnownDivisor(e->lhs), largestKnownDivisor(e->rhs));
+  case K::MaxSI: {
+    int64_t lhs = largestKnownDivisor(e->lhs);
+    return e->lhs == e->rhs ? lhs : std::gcd(lhs, largestKnownDivisor(e->rhs));
+  }
   case K::ExtSI:
     return largestKnownDivisor(e->lhs);
   default:
@@ -165,32 +167,14 @@ int64_t BatchExpr::largestKnownDivisor(const BatchExprRef &e) {
 }
 
 bool BatchExpr::isLaneUniform(const BatchExprRef &e, unsigned mergeAxis) {
-  if (!e)
-    return false;
-  switch (e->kind) {
-  case K::Program:
-    // Spec 2.0: lanes differ only in their coordinate along the merged axis.
-    return static_cast<unsigned>(e->value) != mergeAxis;
-  case K::Constant:
-  case K::Argument:
-  case K::Grid:
-    return true;
-  case K::Induction:
-    // After unroll-and-jam the F lanes share one loop, so the induction
-    // variable holds a single value.
-    return true;
-  case K::Coordinate:
-  case K::Unknown:
-    // A coordinate is an in-block element index, not a scalar; asking whether
-    // it is "the same in every lane" is the wrong question, and it has no
-    // business appearing in a scalar loop bound. Answering no rejects, which
-    // is the safe direction.
-    return false;
-  default:
-    break;
-  }
-  return isLaneUniform(e->lhs, mergeAxis) &&
-         (!e->rhs || isLaneUniform(e->rhs, mergeAxis));
+  // The shared loop IV is scalar. Local coordinates, predicate literals
+  // and decomposed program IDs cannot establish a scalar loop bound.
+  constexpr auto excluded =
+      mask<Coordinate, Unknown, ProgramQuotient, ProgramRemainder, True, False>;
+  return e && !(e->kinds & excluded) &&
+         e->allOf(bit(Program), [mergeAxis](int64_t axis) {
+           return static_cast<unsigned>(axis) != mergeAxis;
+         });
 }
 
 std::optional<int64_t> batchLoopConstantStep(const BatchLoopFact &loop) {
