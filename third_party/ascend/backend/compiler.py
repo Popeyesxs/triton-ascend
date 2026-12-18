@@ -632,10 +632,10 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
                                           set_workspace_multibuffer=set_workspace_multibuffer)
         _export_program_grid_metadata(mod, metadata)
         if "block_batching" in metadata:
-            metadata["block_batching"]["memory_lowering"] = {
-                "dynamic_contiguous_copy": ascend.passes.ttir.block_batching_has_dynamic_contiguous_copy(mod),
-                "libcall_inlining": False,
-            }
+            report = metadata["block_batching"]
+            dynamic, counts = ascend.passes.ttir.block_batching_memory_observation(mod)
+            report["memory_lowering"] = dict(dynamic_contiguous_copy=dynamic, libcall_inlining=False)
+            report["layout"]["lowering_observation"] = dict(scope="module", stage="ttadapter", **counts)
             # Ownership has served every TA mapping/lowering gate. Preserve it
             # in the immutable manifest, not as an unknown HACC LLVM attribute.
             if not ascend.passes.ttir.clear_block_batching_owner(mod):
@@ -643,26 +643,12 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
 
         _export_profile_metadata(mod, metadata)
         linalg_text = _serialize_module(mod, opt)
-        if "block_batching" in metadata:
-            # Check the actual lowered GM helpers, not the presence of scan,
-            # reduction or internal SIMT arithmetic in the compute body.
-            metadata["block_batching"]["layout"]["lowering_observation"] = {
-                "scope": "module",
-                "stage": "ttadapter",
-                "indirect_load_ops":
-                len(re.findall(r"\b(?:func\.)?call\s+@triton_indirect_load(?:_\d+)?\b", linalg_text)),
-                "indirect_store_ops":
-                len(re.findall(r"\b(?:func\.)?call\s+@triton_indirect_store(?:_\d+)?\b", linalg_text)),
-                "memref_copy_ops": len(re.findall(r"\bmemref\.copy\b", linalg_text)),
-                "linalg_transpose_ops": len(re.findall(r"\blinalg\.transpose\b", linalg_text)),
-            }
 
         if opt.debug:
             dump_manager = get_dump_manager(metadata["hash"])
             dump_manager.put(linalg_text, "kernel.ttadapter.mlir", binary=False)
 
         if "block_batching" in metadata:
-            report = metadata["block_batching"]
             refusal = batching_vv_memory_lowering_refusal(report)
             if refusal:
                 analysis = {

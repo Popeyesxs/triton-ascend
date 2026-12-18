@@ -109,6 +109,15 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     }
     return result;
   });
+  m.def("block_batching_memory_observation", [](ModuleOp module) {
+    auto result = mlir::triton::cfg::observeBatchMemory(module);
+    py::dict counts;
+    counts["indirect_load_ops"] = result.indirectLoads;
+    counts["indirect_store_ops"] = result.indirectStores;
+    counts["memref_copy_ops"] = result.copies;
+    counts["linalg_transpose_ops"] = result.transposes;
+    return py::make_tuple(result.dynamicContiguousCopy, counts);
+  });
   m.def("block_batching_has_dynamic_contiguous_copy",
         &mlir::triton::cfg::hasBatchDynamicContiguousCopy);
   m.def("lower_block_batching_scans", &mlir::triton::cfg::lowerBatchLaneScans);

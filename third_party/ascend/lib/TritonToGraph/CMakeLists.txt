@@ -20,6 +20,7 @@ add_triton_library(TritonToGraph
   BlockBatching/BatchLoopTransform.cpp
   BlockBatching/BatchLayoutAnalysis.cpp
   BlockBatching/BatchMemoryView.cpp
+  BlockBatching/BatchMemoryObservation.cpp
   BlockBatching/MemoryModels.cpp
   BlockBatching/MemoryPolicyNormalization.cpp
   BlockBatching/ReductionModels.cpp

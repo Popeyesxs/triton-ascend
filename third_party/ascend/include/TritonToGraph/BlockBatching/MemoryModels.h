@@ -14,8 +14,12 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
                                    std::string &reason);
 bool isBatchBoolToByteCast(Operation *op);
 bool isBatchNormalizedBoolLoad(Operation *op);
-// Read-only observation of the lowered candidate. Does not alter its masks,
-// memory layout or eligibility for batching; unowned modules return false.
+// Only a module owned by block batching may provide lowering evidence.
+struct BatchMemoryObservation {
+  unsigned indirectLoads = 0, indirectStores = 0, copies = 0, transposes = 0;
+  bool dynamicContiguousCopy = false;
+};
+BatchMemoryObservation observeBatchMemory(ModuleOp module);
 bool hasBatchDynamicContiguousCopy(ModuleOp module);
 struct BatchPointerPlan {
   Value base;

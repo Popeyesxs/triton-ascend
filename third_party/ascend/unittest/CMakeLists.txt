@@ -47,6 +47,12 @@ add_triton_ut(
 # unguarded in an ordinary build.
 set(_BLOCK_BATCHING_LIB ${CMAKE_CURRENT_SOURCE_DIR}/../lib/TritonToGraph/BlockBatching)
 
+add_triton_ut(
+  NAME TestAscendBatchMemoryModels
+  SRCS BlockBatching/MemoryModelsTest.cpp ${_BLOCK_BATCHING_LIB}/BatchMemoryObservation.cpp
+  LIBS MLIRFuncDialect MLIRBufferizationDialect MLIRLinalgDialect MLIRMemRefDialect MLIRParser
+)
+
 add_executable(TestAscendBatchEffectProjection
   BlockBatching/EffectProjectionTest.cpp
   ${_BLOCK_BATCHING_LIB}/BatchExpr.cpp
