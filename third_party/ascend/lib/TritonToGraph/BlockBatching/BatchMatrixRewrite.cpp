@@ -353,15 +353,6 @@ LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
   rewriter.clone(*originals.back()); // single original void return
   for (Operation *op : llvm::reverse(originals))
     rewriter.eraseOp(op);
-  ProgramGridTransformContract contract;
-  contract.version = 3;
-  contract.transforms.push_back({0, axis, factor, false, false});
-  if (failed(setProgramGridTransformContract(module, contract)))
-    return failure();
-  module->setAttr("hacc.block_mapping_owner",
-                  rewriter.getStringAttr("block_batching"));
-  function->setAttr("hacc.block_mapping_owner",
-                    rewriter.getStringAttr("block_batching"));
   return success();
 }
 
@@ -553,6 +544,11 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
           {"if_count", static_cast<int64_t>(report.operations["scf.if"])}};
   };
   auto finishRankTwo = [&]() -> Result {
+    if (failed(setGridMapping())) {
+      if (plan->strategy() == BatchStrategy::MatrixSpatial)
+        function.emitError("CV_SPATIAL_GRID_CONTRACT_FAILED");
+      return failure();
+    }
     report.selectedAxis = axis;
     report.laneWidth = request.factor;
     return publish(BatchRewriteFinalizer::matrixLanes(
@@ -606,8 +602,6 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
                                 report.cvLowering, reason))) {
       if (reason.empty())
         return failure();
-      if (reason == "CV_SPATIAL_GRID_CONTRACT_FAILED")
-        return function.emitError(reason), failure();
       diagnosticOp = function;
       return reject(reason);
     }

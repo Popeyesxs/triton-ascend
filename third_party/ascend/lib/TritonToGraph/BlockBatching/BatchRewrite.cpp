@@ -643,17 +643,26 @@ BatchRewrite::Result BatchRewrite::rewriteSequential(scf::ForOp scheduledLoop) {
   workspace.invalidateSource();
   if (failed(groupBatchLoopIterations(scheduledLoop, plan->factor())))
     return failure();
-  if (failed(finalizeComputation(true)))
+  if (failed(finalizeComputation(true)) || failed(setGridMapping()))
     return failure();
-  Builder builder(module.getContext());
-  module->setAttr("hacc.block_mapping_owner",
-                  builder.getStringAttr("block_batching"));
-  function->setAttr("hacc.block_mapping_owner",
-                    builder.getStringAttr("block_batching"));
-  // No program-grid transform or hidden extent arguments: program IDs,
-  // original loop strides and terminal recurrence slots keep their ABI.
   return publish(BatchRewriteFinalizer::sequentialIterations(module, plan,
                                                              originalArgCount));
+}
+
+LogicalResult BatchRewrite::setGridMapping() {
+  // Sequential iteration groups keep the original grid and entry ABI.
+  if (!plan->preservesGrid()) {
+    ProgramGridTransformContract contract;
+    contract.version = 3;
+    contract.transforms.push_back(
+        {0, plan->axis(), plan->factor(), false, false});
+    if (failed(setProgramGridTransformContract(module, contract)))
+      return failure();
+  }
+  auto owner = StringAttr::get(module.getContext(), "block_batching");
+  module->setAttr("hacc.block_mapping_owner", owner);
+  function->setAttr("hacc.block_mapping_owner", owner);
+  return success();
 }
 
 BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
@@ -661,18 +670,10 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
   Builder builder(module.getContext());
   if (!request.cv && failed(finalizeComputation(false)))
     return failure();
-  ProgramGridTransformContract contract;
-  contract.version = 3;
-  contract.transforms.push_back(
-      {0, plan->axis(), plan->factor(), false, false});
-  if (failed(setProgramGridTransformContract(module, contract)))
+  if (failed(setGridMapping()))
     return module.emitError(
                "block batching generated an invalid grid contract"),
            failure();
-  module->setAttr("hacc.block_mapping_owner",
-                  builder.getStringAttr("block_batching"));
-  function->setAttr("hacc.block_mapping_owner",
-                    builder.getStringAttr("block_batching"));
   if (failed(verify(module)))
     return module.emitError("block batching generated invalid TTIR"), failure();
   auto closure = module.walk([&](Operation *op) {

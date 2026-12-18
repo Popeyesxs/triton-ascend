@@ -8,7 +8,6 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
-#include "mlir/IR/Verifier.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 
@@ -25,7 +24,6 @@ class SpatialBuilder {
   // value is invariant within a tile; widenUniform checks that separately.
   static constexpr int NoMergeDim = -1;
 
-  ModuleOp module;
   triton::FuncOp function;
   int axis;
   int64_t factor;
@@ -493,8 +491,8 @@ class SpatialBuilder {
 public:
   SpatialBuilder(ModuleOp module, triton::FuncOp function, int axis,
                  int64_t factor, std::string &lowering, std::string &reason)
-      : module(module), function(function), axis(axis), factor(factor),
-        rw(module.getContext()), reason(reason), lowering(lowering) {}
+      : function(function), axis(axis), factor(factor), rw(module.getContext()),
+        reason(reason), lowering(lowering) {}
   LogicalResult run() {
     for (Operation &op : function.getBody().front())
       originals.push_back(&op);
@@ -514,17 +512,7 @@ public:
         return failure();
     for (Operation *op : llvm::reverse(originals))
       rw.eraseOp(op);
-    ProgramGridTransformContract contract;
-    contract.version = 3;
-    contract.transforms.push_back({0, axis, factor, false, false});
-    if (failed(setProgramGridTransformContract(module, contract)))
-      return reject("CV_SPATIAL_GRID_CONTRACT_FAILED");
-    module->setAttr("hacc.block_mapping_owner",
-                    rw.getStringAttr("block_batching"));
-    function->setAttr("hacc.block_mapping_owner",
-                      rw.getStringAttr("block_batching"));
-    // This is an internal verification error, not a modeled eligibility miss.
-    return verify(module);
+    return success();
   }
 };
 } // namespace

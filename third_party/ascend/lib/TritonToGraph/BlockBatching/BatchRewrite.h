@@ -88,6 +88,7 @@ private:
   Result rewriteSequential(scf::ForOp scheduledLoop);
   Result rewriteCV(bool fuseControlFlow);
   Result lowerLanes(const MatrixLanes *matrix = nullptr);
+  LogicalResult setGridMapping();
   Result finalizeLanes(Value group, bool maskedBatch);
   Result publish(BatchResult<BatchAppliedRewrite> applied);
 };

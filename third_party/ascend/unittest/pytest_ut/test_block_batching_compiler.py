@@ -17,6 +17,13 @@ pytestmark = pytest.mark.backend('native')
 # Normalized computation domains
 
 
+def _check_batch_mapping(module, *, preserve=False):
+    text = str(module)
+    assert text.count('hacc.block_mapping_owner = "block_batching"') == 2
+    assert ('hacc.program_grid_transforms' in text) == (not preserve)
+    assert ('__hacc_original_grid_x' in text) == (not preserve)
+
+
 def _shared_accumulator_ir(direction, initializer):
     path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/cv.mlir'
     section = 'n' if direction == 'n' else 'm'
@@ -55,6 +62,7 @@ def test_spatial_widens_shared_accumulator(tmp_path, factor, direction, initiali
     report = dict(ascend.passes.ttir.rewrite_block_batching(module, factor, 0, 'semantic_only', True, None))
     assert report['compile_status'] == 'REWRITTEN', report
     assert report['cv_lowering'] == f'{direction}_concat_matmul'
+    _check_batch_mapping(module)
     assert module.verify()
     dot, = [line for line in str(module).splitlines() if ' = tt.dot ' in line]
     a, b, c = ((f'{4 * factor}x4', '4x4', f'{4 * factor}x4') if direction == 'm' else
@@ -86,6 +94,7 @@ def test_default_batch_mma_keeps_control_flow_on_existing_lowering(tmp_path):
     report = dict(ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None))
     assert report['compile_status'] == 'REWRITTEN', report
     assert report['cv_lowering'] == 'static_uniform_control_lanes_v1'
+    _check_batch_mapping(module)
     assert 'tt.cv_batch_full_mkn' not in str(module)
 
 
@@ -449,6 +458,7 @@ def test_finalized_vv_effect_markers_never_escape_sandbox(tmp_path, semantic_onl
     report = ascend.passes.ttir.rewrite_block_batching(module, factor, 0, "semantic_only" if semantic_only else "auto")
     assert report['compile_status'] == 'REWRITTEN', report
     assert (report['vv_lowering'] == 'sequential_iterations_v1') == (not semantic_only)
+    _check_batch_mapping(module, preserve=not semantic_only)
     assert '__vv_effect_id' not in str(module)
     assert '__vv_aggregation_id' not in str(module)
     assert module.verify()
