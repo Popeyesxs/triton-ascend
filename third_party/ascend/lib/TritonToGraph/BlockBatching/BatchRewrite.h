@@ -90,7 +90,8 @@ private:
   Result lowerLanes(const MatrixLanes *matrix = nullptr);
   LogicalResult setGridMapping();
   Result finalizeLanes(Value group, bool maskedBatch);
-  Result publish(BatchResult<BatchAppliedRewrite> applied);
+  Result publish(BatchSchedule emitted,
+                 SmallVector<BatchLayoutResult, 0> layouts = {});
 };
 } // namespace mlir::triton::cfg
 #endif

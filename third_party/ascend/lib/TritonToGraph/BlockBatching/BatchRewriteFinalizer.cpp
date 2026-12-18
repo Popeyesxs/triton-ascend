@@ -30,29 +30,6 @@ void copyBatchEffectIdentity(Operation *source, Operation *target) {
     target->setAttr(effectID, identity);
 }
 
-BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::programLanes(
-    ModuleOp module, std::shared_ptr<const BatchPlan> plan,
-    unsigned originalArgCount, SmallVector<BatchLayoutResult, 0> layouts) {
-  return createChecked(
-      module, std::move(plan), originalArgCount, std::move(layouts),
-      BatchVerification::EffectCorrespondence, BatchSchedule::ProgramLanes, {});
-}
-BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::sequentialIterations(
-    ModuleOp module, std::shared_ptr<const BatchPlan> plan,
-    unsigned originalArgCount) {
-  return createChecked(module, std::move(plan), originalArgCount, {},
-                       BatchVerification::EffectCorrespondence,
-                       BatchSchedule::SequentialIterations, {});
-}
-BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::matrixLanes(
-    ModuleOp module, std::shared_ptr<const BatchPlan> plan,
-    unsigned originalArgCount, llvm::json::Object extensions,
-    SmallVector<BatchLayoutResult, 0> layouts) {
-  return createChecked(module, std::move(plan), originalArgCount,
-                       std::move(layouts), BatchVerification::StructuredMatrix,
-                       BatchSchedule::ProgramLanes, std::move(extensions));
-}
-
 BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
     ModuleOp module, std::shared_ptr<const BatchPlan> plan,
     unsigned originalArgCount, SmallVector<BatchLayoutResult, 0> layouts,
@@ -63,7 +40,8 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
     return Result::error({reason.str(), "finalize", {}, {}, {}, {}});
   };
   bool matrix = verification == BatchVerification::StructuredMatrix;
-  if (!plan || plan->schedule() != schedule || plan->isMatrix() != matrix)
+  if (!plan || plan->schedule() != schedule || plan->isMatrix() != matrix ||
+      (!matrix && !extensions.empty()))
     return fail("invalid finalized batch strategy");
   if (layouts.size() != plan->layouts().size())
     return fail("incomplete finalized batch layouts");

@@ -24,7 +24,7 @@ private:
     llvm::SmallBitVector aggregationRows;
   };
   llvm::DenseMap<Value, ValueState> values;
-  bool indexed = false;
+  Operation *indexedRoot = nullptr;
   SmallVector<Operation *> sources;
   llvm::DenseMap<Operation *, SmallVector<Value, 0>> captures;
   llvm::DenseMap<Operation *, unsigned> sourceIDs, loopIDs;
@@ -121,7 +121,7 @@ public:
     return mapped;
   }
   void invalidateSource() {
-    indexed = false;
+    indexedRoot = nullptr;
     sources.clear();
     aggregations.clear();
     captures.clear();

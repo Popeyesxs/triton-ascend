@@ -263,6 +263,8 @@ bool BatchRewrite::collect() {
   workspace.indexSource(function, [&](Operation *op, const WalkStage &stage) {
     // Combiners have their own checks. Keep the full aggregation report
     // even for a rejected nested operation.
+    if (!valid)
+      return;
     if (opaque) {
       if (op == opaque && stage.isAfterAllRegions())
         opaque = nullptr;
@@ -270,8 +272,10 @@ bool BatchRewrite::collect() {
     }
     if (stage.isBeforeAllRegions()) {
       if (&op->getBlock()->front() == op &&
-          (depth > 8 || validated.size() > 8192))
+          (depth > 8 || validated.size() > 8192)) {
         valid = false;
+        return;
+      }
       if (!depth)
         originals.push_back(op);
       validated.push_back(op);
@@ -451,7 +455,7 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
 BatchRewrite::Result BatchRewrite::checkLoops(bool fuseControlFlow) {
   // Matrix lanes retain scalar, uniform loop bounds.
   auto varies = [&](Value value) { return workspace.isVarying(value); };
-  if (cvControlFlow)
+  if (cvControlFlow) {
     for (auto loop : loops)
       if (llvm::any_of(
               loop.getOperands().take_front(loop.getNumControlOperands()),
@@ -459,12 +463,14 @@ BatchRewrite::Result BatchRewrite::checkLoops(bool fuseControlFlow) {
         diagnosticOp = loop;
         return reject("CV_VARYING_LOOP_BOUND");
       }
-  auto form = checkBatchLoopForm(function, loops, varies);
-  if (!form.hasValue()) {
-    applyBatchDiagnostic(report, form.diagnostic());
-    return std::move(report);
+  } else {
+    auto form = checkBatchLoopForm(function, loops, varies);
+    if (!form.hasValue()) {
+      applyBatchDiagnostic(report, form.diagnostic());
+      return std::move(report);
+    }
+    programLoopOp = std::move(form).takeValue();
   }
-  programLoopOp = std::move(form).takeValue();
   if (programLoopOp) {
     // Reuse the analysis traversal; IDs also index the serialized loop facts.
     auto id = workspace.loopID(programLoopOp.getOperation());
@@ -645,8 +651,7 @@ BatchRewrite::Result BatchRewrite::rewriteSequential(scf::ForOp scheduledLoop) {
     return failure();
   if (failed(finalizeComputation(true)) || failed(setGridMapping()))
     return failure();
-  return publish(BatchRewriteFinalizer::sequentialIterations(module, plan,
-                                                             originalArgCount));
+  return publish(BatchSchedule::SequentialIterations);
 }
 
 LogicalResult BatchRewrite::setGridMapping() {
@@ -674,7 +679,9 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
     return module.emitError(
                "block batching generated an invalid grid contract"),
            failure();
-  if (failed(verify(module)))
+  // Views inspect the lifted IR before editing it. For semantic-only lanes
+  // the finalizer verifies this same generation after consuming its markers.
+  if (!request.semanticOnly && failed(verify(module)))
     return module.emitError("block batching generated invalid TTIR"), failure();
   auto closure = module.walk([&](Operation *op) {
     auto name = op->getName().getStringRef();
@@ -685,15 +692,13 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
       op->emitError("GENERATED_OP_CLOSURE_INVALID");
       return WalkResult::interrupt();
     }
+    // Install compiler-only markers after checking each dot's attributes.
+    if (maskedBatch && isa<triton::DotOp>(op))
+      op->setAttr("tt.cv_batch_full_mkn", builder.getUnitAttr());
     return WalkResult::advance();
   });
   if (closure.wasInterrupted())
     return failure();
-  // Compiler-only dot markers must follow the strict source attribute check.
-  if (maskedBatch)
-    module.walk([&](triton::DotOp dot) {
-      dot->setAttr("tt.cv_batch_full_mkn", builder.getUnitAttr());
-    });
   if (!request.cv && failed(markBatchEffects(workspace.semanticAccesses)))
     return module.emitError("missing generated VV effect"), failure();
   auto layoutResults = initialBatchLayoutResults(plan->layouts());
@@ -703,17 +708,19 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
     return failure();
   workspace.invalidateGenerated();
 
-  if (request.cv)
-    return publish(BatchRewriteFinalizer::matrixLanes(
-        module, plan, originalArgCount, std::move(matrixExtensions),
-        std::move(layoutResults)));
-  return publish(BatchRewriteFinalizer::programLanes(
-      module, plan, originalArgCount, std::move(layoutResults)));
+  return publish(BatchSchedule::ProgramLanes, std::move(layoutResults));
 }
 
-// Only a verified rewrite can publish an executable runtime guard.
+// Check the emitted schedule and requested domain against the accepted plan
+// before publishing an executable runtime guard.
 BatchRewrite::Result
-BatchRewrite::publish(BatchResult<BatchAppliedRewrite> applied) {
+BatchRewrite::publish(BatchSchedule emitted,
+                      SmallVector<BatchLayoutResult, 0> layouts) {
+  auto applied = BatchRewriteFinalizer::createChecked(
+      module, plan, originalArgCount, std::move(layouts),
+      request.cv ? BatchVerification::StructuredMatrix
+                 : BatchVerification::EffectCorrespondence,
+      emitted, std::move(matrixExtensions));
   if (!applied.hasValue())
     return module.emitError(applied.diagnostic().reason), failure();
   auto verified = std::move(applied).takeValue();

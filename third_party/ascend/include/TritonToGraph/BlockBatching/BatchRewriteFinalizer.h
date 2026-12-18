@@ -8,20 +8,7 @@ namespace mlir::triton::cfg {
 LogicalResult markBatchEffects(ArrayRef<Operation *> effects);
 void copyBatchEffectIdentity(Operation *source, Operation *target);
 class BatchRewriteFinalizer {
-public:
-  static BatchResult<BatchAppliedRewrite>
-  programLanes(ModuleOp module, std::shared_ptr<const BatchPlan> plan,
-               unsigned originalArgCount,
-               SmallVector<BatchLayoutResult, 0> layouts);
-  static BatchResult<BatchAppliedRewrite>
-  sequentialIterations(ModuleOp module, std::shared_ptr<const BatchPlan> plan,
-                       unsigned originalArgCount);
-  static BatchResult<BatchAppliedRewrite>
-  matrixLanes(ModuleOp module, std::shared_ptr<const BatchPlan> plan,
-              unsigned originalArgCount, llvm::json::Object extensions,
-              SmallVector<BatchLayoutResult, 0> layouts = {});
-
-private:
+  friend class BatchRewrite;
   static BatchResult<BatchAppliedRewrite>
   createChecked(ModuleOp module, std::shared_ptr<const BatchPlan> plan,
                 unsigned originalArgCount,

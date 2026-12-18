@@ -1,6 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
-#include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
 #include "TritonToGraph/BlockBatching/CVSpatial.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
@@ -551,8 +550,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
     }
     report.selectedAxis = axis;
     report.laneWidth = request.factor;
-    return publish(BatchRewriteFinalizer::matrixLanes(
-        module, plan, originalArgCount, std::move(matrixExtensions)));
+    return publish(BatchSchedule::ProgramLanes);
   };
   auto staticLanes = [&](StringRef lowering, StringRef key = {},
                          llvm::json::Value value = nullptr) -> Result {

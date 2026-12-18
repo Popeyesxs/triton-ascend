@@ -537,8 +537,10 @@ unsigned getBatchIndexBitWidth(ModuleOp module) {
 void BatchRewriteWorkspace::indexSource(
     Operation *function,
     llvm::function_ref<void(Operation *, const WalkStage &)> visit) {
-  if (indexed)
+  if (indexedRoot) {
+    assert(indexedRoot == function && !visit && "stale batch source index");
     return;
+  }
   function->walk([&](Operation *op, const WalkStage &stage) {
     if (op == function)
       return;
@@ -553,7 +555,7 @@ void BatchRewriteWorkspace::indexSource(
     else if (isa<triton::LoadOp, triton::StoreOp>(op))
       recordAccess(op);
   });
-  indexed = true;
+  indexedRoot = function;
 }
 
 BatchResult<std::shared_ptr<const BatchFacts>>
