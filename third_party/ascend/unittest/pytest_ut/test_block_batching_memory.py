@@ -434,6 +434,8 @@ def test_view_widens_iv_before_subtracting_negative_origin(tmp_path):
 
     module.walk(collect)
     assert widths == ['i64']
+    # Address and mask share one widened local coordinate across both accesses.
+    assert str(module).count('tt.make_range {end = 8 : i32, start = 0 : i32}') == 1
     guard = json.loads(report['guard_json'])
     load, store = guard['layout_checks']
     assert load['root'] != store['root'] and load['checks'] == store['checks']

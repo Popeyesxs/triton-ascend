@@ -35,6 +35,7 @@ private:
   unsigned originalArgs;
   SmallVector<int64_t> targetShape, coordinateMap;
   llvm::DenseMap<int64_t, Value> inductionVars;
+  llvm::DenseMap<std::pair<Block *, int64_t>, Value> ranges;
   Value iterationLanes;
   Block *block;
   SmallVector<int64_t> semanticShape, regionShape;
@@ -67,7 +68,10 @@ private:
   std::optional<unsigned> mappedAxis(int64_t id) const;
   Value splat(Value v);
   Value expandAxis(Value value, unsigned axis);
-  Value range(unsigned axis);
+  Value flatRange(int64_t extent);
+  Value range(unsigned axis) {
+    return expandAxis(flatRange(targetShape[axis]), axis);
+  }
   Value axisMask(Value base, Value limit, unsigned axis);
   Value predicate(BatchExprRef expr);
   Value expression(BatchExprRef e);

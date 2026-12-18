@@ -144,22 +144,26 @@ Value BatchMemoryRewriter::expandAxis(Value value, unsigned axis) {
     value = r.create<triton::BroadcastOp>(loc, target, value);
   return value;
 }
-Value BatchMemoryRewriter::range(unsigned axis) {
-  auto type = RankedTensorType::get({targetShape[axis]}, r.getI32Type());
-  Value value = r.create<triton::MakeRangeOp>(loc, type, 0, targetShape[axis]);
-  value = r.create<arith::ExtSIOp>(
-      loc, RankedTensorType::get({targetShape[axis]}, r.getI64Type()), value);
-  return expandAxis(value, axis);
+Value BatchMemoryRewriter::flatRange(int64_t extent) {
+  // All uses insert before an access. Never reuse across sibling regions
+  // or above a definition if access materialization order changes.
+  Value &value = ranges[{r.getInsertionBlock(), extent}];
+  if (!value ||
+      !value.getDefiningOp()->isBeforeInBlock(&*r.getInsertionPoint())) {
+    auto type = RankedTensorType::get({extent}, r.getI32Type());
+    Value indices = r.create<triton::MakeRangeOp>(loc, type, 0, extent);
+    value = r.create<arith::ExtSIOp>(loc, type.clone(r.getI64Type()), indices);
+  }
+  return value;
 }
 Value BatchMemoryRewriter::axisMask(Value base, Value limit, unsigned axis) {
-  Value mask;
-  {
-    llvm::SaveAndRestore<SmallVector<int64_t>> shape(targetShape,
-                                                     {targetShape[axis]});
-    Value index = r.create<arith::AddIOp>(loc, splat(base), range(0));
-    mask = r.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, index,
-                                   splat(limit));
-  }
+  Value indices = flatRange(targetShape[axis]);
+  auto broadcast = [&](Value v) {
+    return r.create<triton::SplatOp>(loc, indices.getType(), v);
+  };
+  Value index = r.create<arith::AddIOp>(loc, broadcast(base), indices);
+  Value mask = r.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, index,
+                                       broadcast(limit));
   // Complete the one-dimensional comparison before introducing broadcast
   // axes. Adding a scalar after expand/broadcast would assign its offset to
   // those synthetic axes in the existing MaskState representation.
