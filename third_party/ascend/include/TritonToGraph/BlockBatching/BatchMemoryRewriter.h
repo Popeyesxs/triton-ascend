@@ -77,7 +77,7 @@ private:
   static UniformInput uniformInput(Value value);
   bool supports(Value value);
   bool proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
-                         ArrayRef<Operation *> accesses, int axis,
+                         ArrayRef<Operation *> accesses,
                          std::optional<int64_t> laneWidth = std::nullopt);
   Value materializeRegion(Value value);
 };

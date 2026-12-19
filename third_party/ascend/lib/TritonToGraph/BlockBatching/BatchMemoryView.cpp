@@ -193,7 +193,6 @@ bool BatchMemoryRewriter::supports(Value value) {
 
 bool BatchMemoryRewriter::proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
                                             ArrayRef<Operation *> accesses,
-                                            int axis,
                                             std::optional<int64_t> laneWidth) {
   // The source probe sees [M,N]. The lane IR sees [F,M,N] and
   // materializes [M,F*N]. The same rule applies to a rank-one tile.
@@ -294,9 +293,8 @@ bool BatchMemoryRewriter::probeColumnRegion(
                cfg::literal(plan.elementStride) != 1;
       }))
     return false;
-  int axis = plans.front().gridAxis;
   BatchMemoryRewriter edit(function);
-  if (!edit.proveClosedRegion(plans, scope.sourceAccesses(), axis) ||
+  if (!edit.proveClosedRegion(plans, scope.sourceAccesses()) ||
       edit.needsActiveMask || !analyzeVariation())
     return false;
   return llvm::none_of(edit.checked, [&](const auto &entry) {
@@ -327,7 +325,7 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
   edit.iterationLanes = scope.iterationLanes;
   edit.projection = &batch.facts().projection();
   if (columnRegion &&
-      !edit.proveClosedRegion(plans, accesses, batch.axis(), batch.factor())) {
+      !edit.proveClosedRegion(plans, accesses, batch.factor())) {
     for (auto &result : results)
       if (result.action == BatchLayoutPlan::PointwiseRegion) {
         result.action = BatchLayoutPlan::Keep;

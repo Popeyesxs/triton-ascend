@@ -59,8 +59,6 @@ BatchDiagnostic snapshotBatchDiagnostic(Operation *op, llvm::StringRef stage,
                                         llvm::StringRef reason);
 void applyBatchDiagnostic(BatchAnalysisReport &report,
                           const BatchDiagnostic &detail);
-void setBatchDiagnostic(BatchAnalysisReport &report, Operation *op,
-                        llvm::StringRef reason);
 
 // Commit the rewritten result to module on success.
 FailureOr<BatchRewriteReport> rewriteBlockBatching(ModuleOp module,

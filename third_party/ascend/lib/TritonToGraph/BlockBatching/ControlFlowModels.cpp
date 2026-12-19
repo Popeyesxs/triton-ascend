@@ -1,26 +1,25 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
+#include "BatchRewrite.h"
 #include "TritonToGraph/Analysis/SCFValueFlow.h"
-#include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 namespace mlir::triton::cfg {
-LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
+std::optional<BatchDiagnostic> BatchRewrite::analyzeVariation(int candidate) {
   workspace.beginVariationScope();
   unsigned budget = 8192;
-  auto reject = [&](Operation *op, llvm::StringRef why) {
-    if (reason.empty()) {
-      reason = why.str();
-      operation = op;
-    }
+  std::optional<BatchDiagnostic> rejection;
+  auto reject = [&](Operation *op, StringRef why) {
+    if (!rejection)
+      rejection = snapshotBatchDiagnostic(op, "analysis", why);
     return false;
   };
   auto known = [&](Value v, Operation *op) {
     return workspace.known(v) || reject(op, "VALUE_VARIATION_UNKNOWN");
   };
+  auto varies = [&](Value v) { return workspace.isVarying(v); };
   auto record = [&](Value v, bool varies) {
     workspace.recordVariation(v, varies);
   };
@@ -39,9 +38,7 @@ LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
         llvm::append_range(pending, op->getOperands());
         continue;
       }
-      APInt n;
-      if (!isa_and_nonnull<arith::ConstantOp>(op) ||
-          !matchPattern(op, m_ConstantInt(&n)) || !n.isStrictlyPositive())
+      if (literal(v).value_or(0) <= 0)
         return false;
     }
     return true;
@@ -56,7 +53,7 @@ LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
         if (!known(value, &op))
           return false;
       if (auto branch = dyn_cast<scf::IfOp>(op)) {
-        if (workspace.isVarying(branch.getCondition()))
+        if (varies(branch.getCondition()))
           return reject(&op, "VARYING_CONTROL_CONDITION");
         if (!branch.getThenRegion().hasOneBlock() ||
             (!branch.getElseRegion().empty() &&
@@ -69,7 +66,7 @@ LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
           for (auto [result, a, b] :
                llvm::zip(branch.getResults(), branch.thenYield().getOperands(),
                          branch.elseYield().getOperands()))
-            record(result, workspace.isVarying(a) || workspace.isVarying(b));
+            record(result, varies(a) || varies(b));
         }
         continue;
       }
@@ -80,7 +77,6 @@ LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
           return reject(&op, "ANALYSIS_BUDGET_EXCEEDED");
         // A varying bound makes the semantic IV vary. The form and
         // coordinate checks decide whether scalar retiled bounds are legal.
-        auto varies = [&](Value v) { return workspace.isVarying(v); };
         auto controls =
             loop.getOperands().take_front(loop.getNumControlOperands());
         bool varyingTrips = llvm::any_of(controls, varies);
@@ -99,11 +95,10 @@ LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
         for (Value capture : workspace.combinerCaptures(&op)) {
           if (!known(capture, &op))
             return false;
-          if (workspace.isVarying(capture))
+          if (varies(capture))
             return reject(&op, "UNSUPPORTED_REGION_CAPTURE");
         }
-      bool varying = llvm::any_of(
-          op.getOperands(), [&](Value v) { return workspace.isVarying(v); });
+      bool varying = llvm::any_of(op.getOperands(), varies);
       if (isa<triton::LoadOp>(op) && !varying) {
         const auto *access = workspace.sourceFact(&op);
         if (!access || access->write)
@@ -111,7 +106,7 @@ LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
         varying = access->isVolatile || access->deviceAddress;
       }
       if (auto pid = dyn_cast<triton::GetProgramIdOp>(op))
-        varying = static_cast<int>(pid.getAxis()) == axis;
+        varying = pid.getAxisAsInt() == candidate;
       for (Value result : op.getResults())
         record(result, varying);
     }
@@ -119,7 +114,8 @@ LogicalResult BatchAnalyzer::analyzeVariation(int axis) {
   };
   for (Value arg : function.getArguments())
     record(arg, false);
-  return success(block(block, function.getBody().front(), 0));
+  block(block, function.getBody().front(), 0);
+  return rejection;
 }
 
 bool cvLoopNeedsZeroTripGuard(scf::ForOp loop) {

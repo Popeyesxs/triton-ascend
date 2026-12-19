@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
+#include "BatchRewrite.h"
 #include "TritonToGraph/Analysis/SCFValueFlow.h"
-#include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -35,8 +35,7 @@ bool hasBatchIndependentScanDomain(RankedTensorType source, int64_t axis,
   return true;
 }
 
-BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
-  using Result = BatchResult<bool>;
+FailureOr<StringRef> BatchRewrite::analyzeAggregation() {
   // A row reduction produces one independent value per surviving row. Track
   // those coordinates through existing shape/elementwise and SCF operations.
   // Collapsing one of them in another reduction needs a multi-axis tile
@@ -51,52 +50,43 @@ BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
     if (workspace.mergeRows(value, rows, unknown))
       pending.push_back(value);
   };
-  auto inconsistent = [] {
-    return Result::error(
-        {"INVALID_BATCH_AGGREGATION_STATE", "aggregation", {}, {}, {}, {}});
-  };
-  workspace.indexSource(function);
-  for (Operation *op : workspace.aggregations) {
-    auto reduce = dyn_cast<triton::ReduceOp>(op);
-    if (!reduce)
+  // Reuse the source axes and types captured for both accepted and declined
+  // reports.
+  for (auto [a, op] : llvm::zip_equal(*aggregations, workspace.aggregations)) {
+    if (a.scan)
       continue;
-    if (reduce.getNumOperands() == 0)
-      return inconsistent();
-    auto source = shape(reduce.getOperand(0));
-    int64_t axis = reduce.getAxis();
-    if (axis < 0 || static_cast<size_t>(axis) >= source.size())
-      return inconsistent();
-    if (source[axis] == 1)
+    if (!a.valid())
+      return failure();
+    if (a.type.getDimSize(a.axis) == 1)
       continue;
-    for (Value output : reduce.getResults()) {
-      llvm::SmallBitVector rows(shape(output).size());
-      for (auto [dim, extent] : llvm::enumerate(shape(output)))
-        if (extent != 1)
-          rows.set(dim);
+    auto resultShape = shape(op->getResult(0));
+    llvm::SmallBitVector rows(resultShape.size());
+    for (auto [dim, extent] : llvm::enumerate(resultShape))
+      if (extent != 1)
+        rows.set(dim);
+    for (Value output : op->getResults())
       merge(output, rows, false);
-    }
   }
   unsigned budget = 65536;
   while (!pending.empty()) {
     Value value = pending.pop_back_val();
     auto domain = workspace.aggregation(value);
     if (!domain || domain->first.size() != shape(value).size())
-      return inconsistent();
+      return failure();
     const auto &inputRows = domain->first;
     const bool inputUnknown = domain->second;
     for (OpOperand &use : value.getUses()) {
       Operation *op = use.getOwner();
-      auto reject = [&](StringRef why) {
-        reason = why.str();
-        operation = op;
-        return Result::decline({reason, "aggregation", {}, {}, {}, {}});
+      auto decline = [&](StringRef why) {
+        diagnosticOp = op;
+        return why;
       };
       if (!budget--)
-        return reject("VV_AGGREGATION_ANALYSIS_BUDGET_EXCEEDED");
+        return decline("VV_AGGREGATION_ANALYSIS_BUDGET_EXCEEDED");
       if (isa<scf::ForOp, scf::YieldOp>(op)) {
         auto targets = graph::getSCFValueTargets(use);
         if (failed(targets))
-          return inconsistent();
+          return failure();
         for (Value target : *targets)
           merge(target, inputRows, inputUnknown);
         continue;
@@ -104,18 +94,17 @@ BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
       if (auto reduce = dyn_cast<triton::ReduceOp>(op)) {
         unsigned axis = reduce.getAxis();
         if (inputUnknown)
-          return reject("VV_AGGREGATION_DOMAIN_NOT_PROVEN");
+          return decline("VV_AGGREGATION_DOMAIN_NOT_PROVEN");
         if (axis >= inputRows.size())
-          return inconsistent();
+          return failure();
         if (inputRows.test(axis) && shape(value)[axis] != 1)
-          return reject("VV_MULTI_AXIS_REDUCTION_NOT_SUPPORTED");
+          return decline("VV_MULTI_AXIS_REDUCTION_NOT_SUPPORTED");
         llvm::SmallBitVector outputRows(inputRows.size() - 1);
-        bool outputUnknown = false;
         for (unsigned dim = 0, target = 0; dim < inputRows.size(); ++dim)
           if (dim != axis)
             outputRows[target++] = inputRows[dim];
         for (Value result : reduce.getResults())
-          merge(result, outputRows, outputUnknown);
+          merge(result, outputRows, false);
         continue;
       }
       // Memory observations and writes terminate compute-value provenance.
@@ -129,7 +118,7 @@ BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
         if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
           if (outputRows.size() != inputRows.size() + 1 ||
               static_cast<size_t>(expand.getAxis()) > inputRows.size())
-            return inconsistent();
+            return failure();
           for (unsigned dim = 0; dim < inputRows.size(); ++dim)
             outputRows[dim + (dim >= expand.getAxis())] = inputRows[dim];
         } else if (auto trans = dyn_cast<triton::TransOp>(op)) {
@@ -138,7 +127,7 @@ BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
               llvm::any_of(order, [&](int dim) {
                 return static_cast<size_t>(dim) >= inputRows.size();
               }))
-            return inconsistent();
+            return failure();
           for (unsigned dim = 0; dim < target.size(); ++dim)
             outputRows[dim] = inputRows[order[dim]];
         } else if (isa<triton::ReshapeOp>(op)) {
@@ -172,7 +161,7 @@ BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
       }
     }
   }
-  return Result::success(true);
+  return StringRef{};
 }
 
 unsigned lowerBatchLaneScans(ModuleOp module, int64_t factor) {

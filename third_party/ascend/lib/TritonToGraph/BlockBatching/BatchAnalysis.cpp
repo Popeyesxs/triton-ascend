@@ -3,8 +3,8 @@
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
-#include "llvm/Support/raw_ostream.h"
 #include <limits>
 
 namespace mlir::triton::cfg {
@@ -132,37 +132,26 @@ llvm::json::Value BatchRewrite::computationJSON() const {
 
 BatchDiagnostic snapshotBatchDiagnostic(Operation *op, llvm::StringRef stage,
                                         llvm::StringRef reason) {
-  BatchDiagnostic report;
-  report.stage = stage.str();
-  report.reason = reason.str();
-  report.operation = op->getName().getStringRef().str();
-  report.context = "BlockBody";
-  Operation *child = op;
-  for (Operation *parent = op->getParentOp(); parent;
-       child = parent, parent = parent->getParentOp()) {
-    if (isa<triton::ReduceOp>(parent)) {
+  BatchDiagnostic report{reason.str(),
+                         stage.str(),
+                         op->getName().getStringRef().str(),
+                         llvm::formatv("{0}", op->getLoc()).str(),
+                         "BlockBody",
+                         {}};
+  for (auto *region = op->getParentRegion(); region;
+       region = region->getParentRegion()) {
+    auto *parent = region->getParentOp();
+    if (isa<triton::ReduceOp>(parent))
       report.context = "ReduceCombiner";
-      break;
-    }
-    if (isa<triton::ScanOp>(parent)) {
+    else if (isa<triton::ScanOp>(parent))
       report.context = "ScanCombiner";
-      break;
-    }
-    if (isa<scf::ForOp>(parent)) {
+    else if (isa<scf::ForOp>(parent))
       report.context = "ForBody";
-      break;
-    }
-    if (isa<scf::IfOp>(parent)) {
-      report.context = child->getParentRegion() == &parent->getRegion(0)
-                           ? "IfThen"
-                           : "IfElse";
-      break;
-    }
-  }
-  report.location.clear();
-  {
-    llvm::raw_string_ostream stream(report.location);
-    op->getLoc().print(stream);
+    else if (auto branch = dyn_cast<scf::IfOp>(parent))
+      report.context = region == &branch.getThenRegion() ? "IfThen" : "IfElse";
+    else
+      continue;
+    break;
   }
   return report;
 }
@@ -173,11 +162,6 @@ void applyBatchDiagnostic(BatchAnalysisReport &report,
   report.operation = detail.operation;
   report.context = detail.context;
   report.location = detail.location;
-}
-
-void setBatchDiagnostic(BatchAnalysisReport &report, Operation *op,
-                        llvm::StringRef reason) {
-  applyBatchDiagnostic(report, snapshotBatchDiagnostic(op, "analysis", reason));
 }
 
 FailureOr<BatchAnalysisReport> analyzeBlockBatching(ModuleOp module,

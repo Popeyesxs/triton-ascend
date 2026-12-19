@@ -74,6 +74,8 @@ private:
   std::optional<BatchLogicalAxis> logicalAxis;
 
   void describeComputation();
+  FailureOr<StringRef> analyzeAggregation();
+  std::optional<BatchDiagnostic> analyzeVariation(int candidate);
   llvm::json::Value computationJSON() const;
   void markAggregations();
   LogicalResult finalizeComputation(bool sequential);

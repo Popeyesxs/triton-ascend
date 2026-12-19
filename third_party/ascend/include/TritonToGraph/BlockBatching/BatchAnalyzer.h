@@ -62,9 +62,10 @@ class BatchAnalyzer {
     return evaluate(v, axes, depth);
   }
 
-public:
   std::string reason;
   Operation *operation = nullptr;
+
+public:
   BatchAnalyzer(triton::FuncOp function, unsigned indexBits,
                 BatchRewriteWorkspace &workspace)
       : function(function), workspace(workspace),
@@ -72,8 +73,6 @@ public:
         ir(*storage), indexBits(indexBits) {}
   BatchResult<std::shared_ptr<const BatchFacts>>
   collect(bool pointerRecurrences, Operation *fallbackLocation);
-  LogicalResult analyzeVariation(int axis);
-  BatchResult<bool> analyzeAggregation();
 };
 } // namespace mlir::triton::cfg
 #endif

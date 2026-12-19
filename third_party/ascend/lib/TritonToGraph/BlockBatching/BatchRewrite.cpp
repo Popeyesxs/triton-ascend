@@ -21,7 +21,6 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
-#include "llvm/Support/raw_ostream.h"
 
 namespace mlir::triton::cfg {
 namespace {
@@ -169,7 +168,8 @@ int selectAxis(ArrayRef<Operation *> sources, ArrayRef<int64_t> extents,
 } // namespace
 
 BatchRewrite::Result BatchRewrite::reject(StringRef reason) {
-  setBatchDiagnostic(report, diagnosticOp, reason);
+  applyBatchDiagnostic(
+      report, snapshotBatchDiagnostic(diagnosticOp, "analysis", reason));
   return std::move(report);
 }
 
@@ -388,15 +388,12 @@ std::string BatchRewrite::validateOp(Operation &op, unsigned indexBits) {
 
 BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
                                            bool fuseControlFlow) {
-  BatchAnalyzer analyzer(function, indexBits, workspace);
   if (!request.cv) {
-    auto aggregation = analyzer.analyzeAggregation();
-    if (!aggregation.hasValue()) {
-      if (aggregation.status() == decltype(aggregation)::Status::InternalError)
-        return module.emitError(aggregation.diagnostic().reason), failure();
-      diagnosticOp = analyzer.operation;
-      return reject(analyzer.reason);
-    }
+    auto reason = analyzeAggregation();
+    if (failed(reason))
+      return module.emitError("INVALID_BATCH_AGGREGATION_STATE"), failure();
+    if (!reason->empty())
+      return reject(*reason);
   }
   if (request.cv && !report.operations.count("tt.dot"))
     return reject("CV_DOT_REQUIRED");
@@ -410,7 +407,8 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
     return reject("NO_PROGRAM_AXIS");
   if (!pidSources[axis])
     return reject("UNUSED_BATCH_AXIS");
-  auto collected = analyzer.collect(cvControlFlow, diagnosticOp);
+  auto collected = BatchAnalyzer(function, indexBits, workspace)
+                       .collect(cvControlFlow, diagnosticOp);
   if (!collected.hasValue()) {
     const auto &first = collected.diagnostic();
     if (collected.status() == decltype(collected)::Status::InternalError) {
@@ -428,6 +426,12 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
     probe &= !fact.deviceAddress && fact.loopIDs.empty();
   }
   int analyzedAxis = -1;
+  std::optional<BatchDiagnostic> rejected;
+  auto analyze = [&](int candidate) {
+    analyzedAxis = candidate;
+    rejected = analyzeVariation(candidate);
+    return !rejected;
+  };
   if (probe) {
     BatchLayoutPlanner planner(*workspace.facts);
     // Do not trade a full group for a shorter contiguous column.
@@ -438,15 +442,9 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
                                         extents[axis] >= request.factor))))
         continue;
       auto layouts = planner.plan(candidate, request.factor);
-      // Only the last complete variation belongs to the current workspace.
-      auto analyze = [&] {
-        BatchAnalyzer trial(function, indexBits, workspace);
-        bool valid = succeeded(trial.analyzeVariation(candidate));
-        analyzedAxis = valid ? candidate : -1;
-        return valid;
-      };
-      if (BatchMemoryRewriter::probeColumnRegion(function, workspace, layouts,
-                                                 analyze)) {
+      if (BatchMemoryRewriter::probeColumnRegion(
+              function, workspace, layouts,
+              [&] { return analyze(candidate); })) {
         axis = candidate;
         sourceLayouts = std::move(layouts);
         return checkLoops(fuseControlFlow);
@@ -455,11 +453,13 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
         sourceLayouts = std::move(layouts);
     }
   }
-  if (analyzedAxis != axis && failed(analyzer.analyzeVariation(axis))) {
-    diagnosticOp = analyzer.operation;
-    return reject(analyzer.reason);
+  // A failed trial on the selected axis is also a complete decision.
+  if (analyzedAxis != axis)
+    analyze(axis);
+  if (rejected) {
+    applyBatchDiagnostic(report, *rejected);
+    return std::move(report);
   }
-
   return checkLoops(fuseControlFlow);
 }
 
@@ -562,8 +562,7 @@ bool BatchRewrite::acceptPlan(BatchStrategy strategy,
         isa<triton::FuncOp>(source->getParentOp()) && !fact.deviceAddress &&
         fact.byteOffset &&
         !workspace.facts->projection().uses(fact.mask).unknown;
-    llvm::raw_string_ostream stream(layout.location);
-    source->getLoc().print(stream);
+    layout.location = llvm::formatv("{0}", source->getLoc()).str();
   }
   auto accepted = BatchPlan::createChecked(
       workspace.facts, axis, request.factor, strategy, loopAxis,
