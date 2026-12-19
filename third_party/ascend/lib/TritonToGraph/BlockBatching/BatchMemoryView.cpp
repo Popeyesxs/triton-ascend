@@ -23,9 +23,11 @@ Value BatchMemoryRewriter::wide(Value value) {
   return widened && widened != value ? r.reuse(widened.getDefiningOp())
                                      : widened;
 }
-Value BatchMemoryRewriter::lower(Value v, IRMapping &values) {
+Value BatchMemoryRewriter::lower(Value v, bool flat) {
   v = sourceOperand(v);
-  auto &mapping = projection->uses(v).coordinates ? values : lowered.scalars;
+  auto &mapping = !projection->uses(v).coordinates ? lowered.scalars
+                  : flat                           ? lowered.flat
+                                                   : lowered.tensors;
   if (Value known = mapping.lookupOrNull(v))
     return known;
   auto materialize = [&]() -> Value {
@@ -34,7 +36,15 @@ Value BatchMemoryRewriter::lower(Value v, IRMapping &values) {
     auto *op = v.getDefiningOp();
     if (!op) {
       using K = BatchInput;
-      auto [kind, id, divisor] = projection->binding(v);
+      auto [kind, id, extent] = projection->binding(v);
+      if (kind == K::Coordinate) {
+        if (flat)
+          return flatRange(extent);
+        if (id < 0 || size_t(id) >= targetShape.size() ||
+            targetShape[id] != extent)
+          return {};
+        return expandAxis(flatRange(extent), id);
+      }
       if (id < 0 || (kind == K::Argument ? id >= originalArgs : id >= 3))
         return {};
       if (kind == K::Argument || kind == K::Grid) {
@@ -49,18 +59,18 @@ Value BatchMemoryRewriter::lower(Value v, IRMapping &values) {
           loc, static_cast<triton::ProgramIDDim>(id)));
       if (kind == K::Program)
         return pid;
-      if (divisor <= 0)
+      if (extent <= 0)
         return {};
       if (kind == K::Quotient)
-        return r.make<arith::DivSIOp>(loc, pid, constant(divisor));
-      return r.make<arith::RemSIOp>(loc, pid, constant(divisor));
+        return r.make<arith::DivSIOp>(loc, pid, constant(extent));
+      return r.make<arith::RemSIOp>(loc, pid, constant(extent));
     }
-    Value a = lower(op->getOperand(0), values);
+    Value a = lower(op->getOperand(0), flat);
     if (isa<arith::ExtSIOp>(op))
       return a;
     if (!a || op->getNumOperands() != 2)
       return {};
-    Value b = lower(op->getOperand(1), values);
+    Value b = lower(op->getOperand(1), flat);
     if (!b)
       return {};
     if (a.getType() != b.getType()) {
@@ -102,24 +112,6 @@ Value BatchMemoryRewriter::flatRange(int64_t extent) {
   auto type = RankedTensorType::get({extent}, r.getI32Type());
   Value indices = r.make<triton::MakeRangeOp>(loc, type, 0, extent);
   return r.make<arith::ExtSIOp>(loc, type.clone(r.getI64Type()), indices);
-}
-Value BatchMemoryRewriter::predicate(Value expr, const BatchLayoutPlan &plan) {
-  IRMapping operands;
-  unsigned coords = projection->uses(expr).coordinates;
-  bool flat = llvm::isPowerOf2_32(coords);
-  unsigned dim = 0;
-  for (unsigned bits = coords; bits; bits &= bits - 1) {
-    unsigned id = llvm::countr_zero(bits);
-    auto axis = plan.mappedAxis(id);
-    if (!axis)
-      return {};
-    dim = *axis;
-    auto input =
-        projection->input(BatchInput::Coordinate, id, 32, plan.shape[id]);
-    operands.map(input, flat ? flatRange(targetShape[dim]) : range(dim));
-  }
-  Value comparison = lower(expr, operands);
-  return flat && comparison ? expandAxis(comparison, dim) : splat(comparison);
 }
 
 BatchMemoryRewriter::UniformInput
@@ -384,8 +376,6 @@ LogicalResult BatchMemoryRewriter::emitView(const BatchPlan &batch,
   int64_t count = targetShape[fusedTarget];
   auto &ir = *projection;
   using K = BatchInput;
-  auto &values = lowered.tensors;
-  auto &flat = lowered.flat;
   auto add = [&](Value a, Value b) { return ir.combine<arith::AddIOp>(a, b); };
   auto mul = [&](Value a, Value b) { return ir.combine<arith::MulIOp>(a, b); };
   auto origin = [&](Value v) {
@@ -421,15 +411,11 @@ LogicalResult BatchMemoryRewriter::emitView(const BatchPlan &batch,
   bool moves = !plan.maskInductions.empty();
   Value shiftedIndex = moves ? add(shifted, local) : index;
 
-  // Compare on the flat axis before broadcast. Rebinding that coordinate
-  // for the tensor pointer must not reuse a flat arithmetic result.
-  if (!lower(base, values))
-    return function.emitError("invalid projected program origin");
-  flat.map(local, flatRange(count));
+  // Keep flat comparisons separate from the broadcast pointer arithmetic.
   auto bound = [&](Value position, Value end) -> Value {
     auto cmp = ir.make<arith::CmpIOp>(arith::CmpIPredicate::slt, position,
                                       ir.castWidth(end, 64, true, true));
-    Value mask = lower(cmp, flat);
+    Value mask = lower(cmp, true);
     return mask ? expandAxis(mask, fusedTarget) : Value{};
   };
   Value mask = bound(shiftedIndex, moves ? plan.upper : limit);
@@ -438,13 +424,24 @@ LogicalResult BatchMemoryRewriter::emitView(const BatchPlan &batch,
   };
   if (moves)
     intersect(bound(index, endpoint));
-  for (Value residual : plan.residualMasks)
-    intersect(predicate(residual, plan));
+  for (Value residual : plan.residualMasks) {
+    unsigned coords = ir.uses(residual).coordinates;
+    // A collapsed leading group in a rank <= 3 view leaves at most one
+    // residual axis. Its flat range retains the original extent.
+    if (llvm::isPowerOf2_32(coords)) {
+      auto dim = plan.mappedAxis(llvm::countr_zero(coords));
+      Value test = lower(residual, true);
+      intersect(dim && test ? expandAxis(test, *dim) : Value{});
+    } else if (!coords || targetShape.size() == plan.shape.size())
+      intersect(splat(lower(residual)));
+    else
+      return function.emitError("invalid collapsed residual axes");
+  }
   if (iterationLanes &&
       llvm::is_contained(fact.loopIDs, batch.logicalAxis()->loopID)) {
     Value extent = r.make<arith::MulIOp>(loc, wide(iterationLanes),
                                          constant(plan.tileExtent));
-    Value lanes = flatRange(count);
+    Value lanes = lower(local, true);
     intersect(
         expandAxis(r.make<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lanes,
                                          splat(extent, lanes.getType())),
@@ -453,7 +450,6 @@ LogicalResult BatchMemoryRewriter::emitView(const BatchPlan &batch,
 
   // Keep the scalar and tensor addptr steps separate. Lower the same values
   // used by the two byte endpoints and all intermediate no-wrap checks.
-  values.map(local, range(fusedTarget));
   Value offset = local;
   if (literal(plan.elementStride) != 1) {
     base = mul(base, plan.elementStride);
@@ -468,14 +464,13 @@ LogicalResult BatchMemoryRewriter::emitView(const BatchPlan &batch,
       if (!axis)
         return function.emitError("invalid projected axis");
       v = coordinate(*axis);
-      values.map(v, range(*axis));
     } else if (kind == K::Induction)
       v = iv(v);
     Value &part = kind == K::Coordinate ? offset : base;
     part = add(part, literal(weight) == 1 ? v : mul(v, weight));
   }
-  view.scalar = lower(base, values);
-  view.tensor = lower(offset, values);
+  view.scalar = lower(base);
+  view.tensor = lower(offset);
   view.mask = mask;
   if (!view.scalar || !view.tensor || !mask)
     return function.emitError("invalid projected memory access");

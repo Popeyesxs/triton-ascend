@@ -71,7 +71,7 @@ private:
                          View &view);
   FailureOr<Value> buildPointer(Operation *op, Value root, Value base,
                                 Value offset, unsigned bytes);
-  Value lower(Value value, IRMapping &values);
+  Value lower(Value value, bool flat = false);
   LogicalResult replaceAccess(Operation *op, Value pointer, Value mask,
                               const BatchLayoutPlan &plan, int64_t factor);
   LogicalResult eraseColumnSources();
@@ -80,10 +80,6 @@ private:
   Value splat(Value v, Type peer = {});
   Value expandAxis(Value value, unsigned axis);
   Value flatRange(int64_t extent);
-  Value range(unsigned axis) {
-    return expandAxis(flatRange(targetShape[axis]), axis);
-  }
-  Value predicate(Value expr, const BatchLayoutPlan &plan);
   static UniformInput uniformInput(Value value);
   bool supports(Value value);
   bool proveClosedRegion(ArrayRef<BatchAccessLayout> plans,
