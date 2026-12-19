@@ -172,15 +172,16 @@ bool BatchMemoryRewriter::supports(Value value) {
   return true;
 }
 
-bool BatchMemoryRewriter::proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
+bool BatchMemoryRewriter::proveClosedRegion(ArrayRef<BatchAccessLayout> plans,
                                             ArrayRef<Operation *> accesses,
                                             std::optional<int64_t> laneWidth) {
   // The source probe sees [M,N]. The lane IR sees [F,M,N] and
   // materializes [M,F*N]. The same rule applies to a rank-one tile.
-  for (const auto &plan : plans) {
+  for (const auto &slot : plans) {
+    const auto &plan = *slot.geometry;
     if (plan.action != BatchLayoutPlan::PointwiseRegion)
       continue;
-    Operation *op = accesses[plan.accessID];
+    Operation *op = accesses[slot.accessID];
     if (!op || op->getBlock() != block || !plan.canMaterialize())
       return false;
     if (semanticShape.empty())
@@ -266,9 +267,10 @@ Value BatchMemoryRewriter::materializeRegion(Value value) {
 
 bool BatchMemoryRewriter::probeColumnRegion(
     triton::FuncOp function, const BatchRewriteWorkspace &scope,
-    ArrayRef<BatchLayoutPlan> plans,
+    ArrayRef<BatchAccessLayout> plans,
     llvm::function_ref<bool()> analyzeVariation) {
-  if (plans.empty() || llvm::any_of(plans, [](const BatchLayoutPlan &plan) {
+  if (plans.empty() || llvm::any_of(plans, [](const BatchAccessLayout &slot) {
+        const auto &plan = *slot.geometry;
         return plan.action != BatchLayoutPlan::PointwiseRegion ||
                cfg::literal(plan.elementStride) != 1;
       }))
@@ -290,17 +292,15 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
   auto plans = batch.layouts();
   auto accesses = ArrayRef<Operation *>(scope.semanticAccesses);
   if (plans.size() != accesses.size() || results.size() != plans.size() ||
-      !group || !group.getType().isInteger(64))
+      !group || !group.getType().isInteger(64) ||
+      !llvm::all_of(accesses, [](Operation *op) {
+        return isa_and_nonnull<triton::LoadOp, triton::StoreOp>(op);
+      }))
     return function.emitError("incomplete memory view access mapping");
-  bool columnRegion = false;
-  for (auto [id, op] : llvm::enumerate(accesses)) {
-    if (!isa_and_nonnull<triton::LoadOp, triton::StoreOp>(op) ||
-        plans[id].accessID != id)
-      return function.emitError("invalid memory view access mapping");
-    columnRegion |= plans[id].linearMemoryView &&
-                    plans[id].action == BatchLayoutPlan::PointwiseRegion;
-  }
-
+  bool columnRegion = llvm::any_of(plans, [](const BatchAccessLayout &slot) {
+    return slot.geometry->linearMemoryView &&
+           slot.geometry->action == BatchLayoutPlan::PointwiseRegion;
+  });
   BatchMemoryRewriter edit(function, originalArgCount);
   edit.iterationLanes = scope.iterationLanes;
   edit.projection = &batch.facts().projection();
@@ -308,14 +308,15 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
       columnRegion && edit.proveClosedRegion(plans, accesses, batch.factor());
   // Each access may decline only before its first insertion. A hard failure
   // aborts the enclosing candidate, including mutations to earlier accesses.
-  for (auto [plan, result, op] : llvm::zip_equal(plans, results, accesses)) {
+  for (auto [slot, result, op] : llvm::zip_equal(plans, results, accesses)) {
+    const auto &plan = *slot.geometry;
     if (plan.action == BatchLayoutPlan::PointwiseRegion && !closed) {
       if (columnRegion)
         result.refusal = "EXPENSIVE_LAYOUT_BRIDGE";
       continue;
     }
     if (plan.action != BatchLayoutPlan::Keep && plan.canMaterialize() &&
-        failed(edit.rewriteMemoryView(op, batch, plan, result, group)))
+        failed(edit.rewriteMemoryView(op, batch, slot, result, group)))
       return failure();
   }
   return closed ? edit.eraseColumnSources() : success();
@@ -323,57 +324,68 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
 
 LogicalResult
 BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
-                                       const BatchLayoutPlan &plan,
+                                       const BatchAccessLayout &slot,
                                        BatchLayoutResult &result, Value group) {
-  const auto &fact = batch.facts().access(plan.accessID);
+  const auto &fact = batch.facts().access(slot.accessID);
+  const auto &plan = *slot.geometry;
   if (originalArgs + batch.axis() >= function.getNumArguments() ||
       fact.root < 0 || static_cast<unsigned>(fact.root) >= originalArgs)
     return function.emitError("invalid planned memory shape or ABI");
   r.setInsertionPoint(op);
   loc = op->getLoc();
-  // The fresh pointer follows every pure definition that the previous
-  // access bound. No cached computation crosses a branch or a shape change.
+  // Every cached definition dominates the most recently built pointer.
   auto *last = lowered.lastPointer;
   if (last &&
       (last->getBlock() != op->getBlock() || !last->isBeforeInBlock(op) ||
        targetShape != ArrayRef<int64_t>(plan.targetShape)))
     lowered = {};
   targetShape = plan.targetShape;
-  SmallVector<scf::ForOp, 4> enclosing;
-  for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
-       loop = loop->getParentOfType<scf::ForOp>())
-    enclosing.push_back(loop);
-  bool mismatch = enclosing.size() != fact.loopIDs.size();
-  if (mismatch || !plan.loopUnitsMatch) {
-    result.refusal =
-        mismatch ? "LOOP_NESTING_MISMATCH" : "LOOP_MASK_UNIT_MISMATCH";
-    return success();
+  auto &view = lowered.views[&plan];
+  if (!view.mask) {
+    SmallVector<scf::ForOp, 4> enclosing;
+    for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
+         loop = loop->getParentOfType<scf::ForOp>())
+      enclosing.push_back(loop);
+    bool mismatch = enclosing.size() != fact.loopIDs.size();
+    if (mismatch || !plan.loopUnitsMatch) {
+      result.refusal =
+          mismatch ? "LOOP_NESTING_MISMATCH" : "LOOP_MASK_UNIT_MISMATCH";
+      return success();
+    }
+    // Both endpoints can fit i32 even when their difference does not.
+    for (auto [id, loop] : llvm::zip_equal(fact.loopIDs, enclosing)) {
+      if (inductionVars.contains(id))
+        continue; // One defining subtraction dominates every use in this loop.
+      OpBuilder::InsertionGuard guard(r);
+      r.setInsertionPointToStart(loop.getBody());
+      Value iv = wide(loop.getInductionVar());
+      Value lower = wide(loop.getLowerBound());
+      inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
+    }
+    if (failed(emitView(batch, plan, fact, group, view)))
+      return failure();
   }
-  // Both endpoints can fit i32 even when their difference does not.
-  for (auto [id, loop] : llvm::zip_equal(fact.loopIDs, enclosing)) {
-    if (inductionVars.contains(id))
-      continue; // One defining subtraction dominates every use in this loop.
-    OpBuilder::InsertionGuard guard(r);
-    r.setInsertionPointToStart(loop.getBody());
-    Value iv = wide(loop.getInductionVar());
-    Value lower = wide(loop.getLowerBound());
-    inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
-  }
-  return emitView(op, batch, plan, result, group);
+  auto pointer = buildPointer(op, function.getArgument(fact.root), view.scalar,
+                              view.tensor, fact.bytes);
+  if (failed(pointer) ||
+      failed(replaceAccess(op, *pointer, view.mask, plan, batch.factor())))
+    return failure();
+  lowered.lastPointer = pointer->getDefiningOp();
+  result.projection = view.proof;
+  return success();
 }
 
-LogicalResult BatchMemoryRewriter::emitView(Operation *op,
-                                            const BatchPlan &batch,
+LogicalResult BatchMemoryRewriter::emitView(const BatchPlan &batch,
                                             const BatchLayoutPlan &plan,
-                                            BatchLayoutResult &result,
-                                            Value group) {
-  const auto &fact = batch.facts().access(plan.accessID);
+                                            const BatchFacts::Access &fact,
+                                            Value group, View &view) {
   int axis = batch.axis();
   unsigned fusedTarget = plan.localAxes.front();
   int64_t count = targetShape[fusedTarget];
   auto &ir = *projection;
   using K = BatchInput;
   auto &values = lowered.tensors;
+  auto &flat = lowered.flat;
   auto add = [&](Value a, Value b) { return ir.combine<arith::AddIOp>(a, b); };
   auto mul = [&](Value a, Value b) { return ir.combine<arith::MulIOp>(a, b); };
   auto origin = [&](Value v) {
@@ -413,7 +425,6 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   // for the tensor pointer must not reuse a flat arithmetic result.
   if (!lower(base, values))
     return function.emitError("invalid projected program origin");
-  auto &flat = lowered.flat;
   flat.map(local, flatRange(count));
   auto bound = [&](Value position, Value end) -> Value {
     auto cmp = ir.make<arith::CmpIOp>(arith::CmpIPredicate::slt, position,
@@ -463,16 +474,12 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
     Value &part = kind == K::Coordinate ? offset : base;
     part = add(part, literal(weight) == 1 ? v : mul(v, weight));
   }
-  Value scalar = lower(base, values), tensor = lower(offset, values);
-  if (!scalar || !tensor || !mask)
+  view.scalar = lower(base, values);
+  view.tensor = lower(offset, values);
+  view.mask = mask;
+  if (!view.scalar || !view.tensor || !mask)
     return function.emitError("invalid projected memory access");
-  auto pointer = buildPointer(op, function.getArgument(fact.root), scalar,
-                              tensor, fact.bytes);
-  if (failed(pointer) ||
-      failed(replaceAccess(op, *pointer, mask, plan, batch.factor())))
-    return failure();
-  lowered.lastPointer = pointer->getDefiningOp();
-  auto &proof = result.projection.emplace();
+  auto &proof = view.proof;
   Value bytes = ir.constant(fact.bytes);
   proof.byteBase = mul(base, bytes);
   proof.byteOffset = mul(add(base, offset), bytes);

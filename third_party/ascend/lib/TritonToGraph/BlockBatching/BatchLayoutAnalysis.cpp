@@ -313,14 +313,17 @@ BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts)
   }
 }
 
-SmallVector<BatchLayoutPlan, 0> BatchLayoutPlanner::plan(int axis,
-                                                         int64_t factor) {
-  SmallVector<BatchLayoutPlan, 0> plans(inputs.size());
+SmallVector<BatchAccessLayout, 0> BatchLayoutPlanner::plan(int axis,
+                                                           int64_t factor) {
+  SmallVector<BatchAccessLayout, 0> plans(inputs.size());
   for (auto [id, input] : llvm::enumerate(inputs)) {
-    auto &plan = plans[id];
+    auto &slot = plans[id];
+    slot.accessID = id;
     if (id != input.first) {
-      plan = plans[input.first];
+      slot.geometry = plans[input.first].geometry;
     } else {
+      auto geometry = std::make_shared<BatchLayoutPlan>();
+      auto &plan = *geometry;
       plan.projection = &ir;
       plan.gridAxis = axis;
       plan.shape = input.fact.shape;
@@ -330,26 +333,27 @@ SmallVector<BatchLayoutPlan, 0> BatchLayoutPlanner::plan(int axis,
               : planAccess(directions, addresses, input.fact, input.offset,
                            input.mask, clauses.find(input.mask)->second, factor,
                            plan);
+      slot.geometry = std::move(geometry);
     }
-    plan.accessID = id;
   }
   return plans;
 }
-std::string serializeBatchLayouts(ArrayRef<BatchLayoutPlan> plans,
+std::string serializeBatchLayouts(ArrayRef<BatchAccessLayout> plans,
                                   ArrayRef<BatchLayoutResult> results) {
   static constexpr StringLiteral masks[] = {
       "unknown", "shared", "independent_axes", "linear_prefix"};
   llvm::json::Array rows;
-  for (const auto &plan : plans) {
+  for (const auto &slot : plans) {
+    const auto &plan = *slot.geometry;
     using Array = llvm::json::Array;
-    auto *outcome = results.empty() ? nullptr : &results[plan.accessID];
+    auto *outcome = results.empty() ? nullptr : &results[slot.accessID];
     bool rewritten = outcome && outcome->projection;
     bool refused = outcome && !outcome->refusal.empty();
     auto action = refused ? BatchLayoutPlan::Keep : plan.action;
     auto effectiveShape = llvm::make_filter_range(
         plan.shape, [](int64_t extent) { return extent != 1; });
     rows.push_back(llvm::json::Object{
-        {"access_id", plan.accessID},
+        {"access_id", slot.accessID},
         {"action", action == BatchLayoutPlan::Keep         ? "Keep"
                    : action == BatchLayoutPlan::MemoryView ? "MemoryView"
                                                            : "PointwiseRegion"},
@@ -357,12 +361,12 @@ std::string serializeBatchLayouts(ArrayRef<BatchLayoutPlan> plans,
         {"local_axes", Array(plan.localAxes)},
         {"original_shape", Array(plan.shape)},
         {"effective_shape", Array(effectiveShape)},
-        {"control_flow_independent", plan.controlFlowIndependent},
+        {"control_flow_independent", slot.controlFlowIndependent},
         {"tile_extent", plan.tileExtent},
         {"origin", plan.origin},
         {"reason", refused ? outcome->refusal : plan.reason},
         {"mask_class", masks[plan.maskClass]},
-        {"source_location", plan.location},
+        {"source_location", slot.location},
         {"rewritten", rewritten},
         {"bridge", !rewritten ? "not_applied"
                    : action == BatchLayoutPlan::PointwiseRegion

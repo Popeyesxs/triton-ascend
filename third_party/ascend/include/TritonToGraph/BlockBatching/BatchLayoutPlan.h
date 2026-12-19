@@ -20,9 +20,9 @@ class BatchLayoutPlanner {
 
 public:
   explicit BatchLayoutPlanner(const BatchFacts &facts);
-  SmallVector<BatchLayoutPlan, 0> plan(int axis, int64_t factor);
+  SmallVector<BatchAccessLayout, 0> plan(int axis, int64_t factor);
 };
-std::string serializeBatchLayouts(ArrayRef<BatchLayoutPlan> plans,
+std::string serializeBatchLayouts(ArrayRef<BatchAccessLayout> plans,
                                   ArrayRef<BatchLayoutResult> results = {});
 } // namespace mlir::triton::cfg
 #endif

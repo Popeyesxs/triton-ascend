@@ -26,13 +26,13 @@ llvm::json::Object effectsJSON(const BatchFacts &facts,
     if (rewritten) {
       // Every wide intermediate executes on the full physical tile, even
       // for inactive lanes. Only a verified rewrite may publish this guard.
-      const auto &plan = applied->layouts()[id];
+      const auto &plan = *applied->layouts()[id].geometry;
       const auto &view = *layouts[id].projection;
       layoutChecks.push_back(llvm::json::Object{
           {"version", 1},
           {"axis", applied->axis()},
           {"factor", applied->factor()},
-          {"access_id", plan.accessID},
+          {"access_id", static_cast<int64_t>(id)},
           {"root", fact.root},
           {"bytes", fact.bytes},
           {"shape", A(plan.targetShape)},

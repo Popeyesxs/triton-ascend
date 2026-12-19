@@ -102,9 +102,11 @@ int main() {
   check(!BatchFacts::createChecked({dangling}, {}, owner),
         "unknown loop ID must fail");
   auto facts = std::make_shared<const BatchFacts>(*vv);
-  llvm::SmallVector<BatchLayoutPlan, 0> layouts(2);
+  llvm::SmallVector<BatchAccessLayout, 0> layouts(2);
+  BatchLayoutPlan shape;
+  shape.projection = &facts->projection();
   for (auto &layout : layouts)
-    layout.projection = &facts->projection();
+    layout.geometry = std::make_shared<const BatchLayoutPlan>(shape);
   layouts[0].accessID = 0;
   layouts[1].accessID = 1;
   using Strategy = BatchStrategy;
@@ -112,7 +114,7 @@ int main() {
   const BatchLogicalAxis loopAxis{BatchLogicalAxis::Blocked, 7, 1, 1};
   auto planFor = [&](Strategy strategy, int axis, int64_t factor,
                      std::optional<BatchLogicalAxis> loop,
-                     llvm::SmallVector<BatchLayoutPlan, 0> layout,
+                     llvm::SmallVector<BatchAccessLayout, 0> layout,
                      llvm::SmallVector<bool, 0> obligations,
                      llvm::SmallVector<unsigned, 0> terminalReads = {}) {
     auto result = BatchPlan::createChecked(
@@ -129,7 +131,10 @@ int main() {
   };
   auto foreign = layouts;
   BatchProjection otherGeneration(&context);
-  foreign[1].projection = &otherGeneration;
+  check(!planFor(Strategy::VectorLanes, 1, 4, loopAxis, {{}, {}}, effects),
+        "missing geometry cannot be bound");
+  shape.projection = &otherGeneration;
+  foreign[1].geometry = std::make_shared<const BatchLayoutPlan>(shape);
   check(!planFor(Strategy::VectorLanes, 1, 4, loopAxis, foreign, effects),
         "projected values must belong to the accepted source generation");
   auto program =

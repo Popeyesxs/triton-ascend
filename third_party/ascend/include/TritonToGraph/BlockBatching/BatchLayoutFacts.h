@@ -4,6 +4,7 @@
 #include "TritonToGraph/BlockBatching/BatchProjection.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -14,7 +15,6 @@ struct BatchLayoutPlan {
   enum Action { Keep, MemoryView, PointwiseRegion };
   Action action = Keep;
   BatchProjection *projection = nullptr;
-  unsigned accessID = 0;
   int gridAxis = -1;
   SmallVector<int64_t> localAxes, shape;
   int64_t tileExtent = 0, origin = 0;
@@ -41,8 +41,14 @@ struct BatchLayoutPlan {
   enum MaskClass { Unknown, Shared, Independent, LinearPrefix };
   MaskClass maskClass = Unknown;
   StringRef reason = "DIRECTION_UNPROVEN";
-  std::string location;
   Value upper;
+};
+// The same immutable geometry may be used by several loads and stores.
+// Operation identity, source location and control history never coalesce.
+struct BatchAccessLayout {
+  unsigned accessID = 0;
+  std::shared_ptr<const BatchLayoutPlan> geometry;
+  std::string location;
   bool controlFlowIndependent = false;
 };
 // Results occupy the same immutable access slots as the accepted plan.

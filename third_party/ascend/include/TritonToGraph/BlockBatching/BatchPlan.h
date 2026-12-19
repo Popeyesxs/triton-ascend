@@ -40,10 +40,12 @@ class BatchPlan {
 public:
   BatchPlan(const BatchPlan &) = delete;
   BatchPlan &operator=(const BatchPlan &) = delete;
-  static BatchResult<std::shared_ptr<const BatchPlan>> createChecked(
-      std::shared_ptr<const BatchFacts> facts, int axis, int64_t factor,
-      BatchStrategy strategy, std::optional<BatchLogicalAxis> logicalAxis,
-      llvm::SmallVector<BatchLayoutPlan, 0> &&layouts, BatchEffects &&effects) {
+  static BatchResult<std::shared_ptr<const BatchPlan>>
+  createChecked(std::shared_ptr<const BatchFacts> facts, int axis,
+                int64_t factor, BatchStrategy strategy,
+                std::optional<BatchLogicalAxis> logicalAxis,
+                llvm::SmallVector<BatchAccessLayout, 0> &&layouts,
+                BatchEffects &&effects) {
     using Result = BatchResult<std::shared_ptr<const BatchPlan>>;
     auto invalid = [](std::string reason,
                       std::optional<unsigned> sourceID = {}) {
@@ -64,9 +66,11 @@ public:
     case BatchStrategy::MatrixBatch:
       if (layouts.size() != facts->accesses().size())
         return invalid("INCOMPLETE_BATCH_LAYOUT_MAPPING");
-      for (auto [id, layout] : llvm::enumerate(layouts)) {
-        if (layout.accessID != id || layout.projection != &facts->projection())
+      for (auto [id, slot] : llvm::enumerate(layouts)) {
+        if (slot.accessID != id || !slot.geometry ||
+            slot.geometry->projection != &facts->projection())
           return invalid("INVALID_BATCH_LAYOUT_MAPPING", id);
+        const auto &layout = *slot.geometry;
         if (layout.canMaterialize() &&
             (layout.gridAxis != axis ||
              layout.shape != facts->access(id).shape ||
@@ -118,13 +122,13 @@ public:
   const BatchLoopFact *groupedLoop() const {
     return preservesGrid() ? sourceFacts->findLoop(loopAxis->loopID) : nullptr;
   }
-  llvm::ArrayRef<BatchLayoutPlan> layouts() const { return layoutPlans; }
+  llvm::ArrayRef<BatchAccessLayout> layouts() const { return layoutPlans; }
   const BatchEffects &effects() const { return proof; }
 
 private:
   BatchPlan(std::shared_ptr<const BatchFacts> facts, int axis, int64_t factor,
             BatchStrategy strategy, std::optional<BatchLogicalAxis> logicalAxis,
-            llvm::SmallVector<BatchLayoutPlan, 0> &&layouts,
+            llvm::SmallVector<BatchAccessLayout, 0> &&layouts,
             BatchEffects &&effects)
       : sourceFacts(std::move(facts)), selectedAxis(axis), laneWidth(factor),
         selectedStrategy(strategy), loopAxis(logicalAxis),
@@ -134,7 +138,7 @@ private:
   int64_t laneWidth;
   BatchStrategy selectedStrategy;
   std::optional<BatchLogicalAxis> loopAxis;
-  llvm::SmallVector<BatchLayoutPlan, 0> layoutPlans;
+  llvm::SmallVector<BatchAccessLayout, 0> layoutPlans;
   BatchEffects proof;
 };
 } // namespace mlir::triton::cfg

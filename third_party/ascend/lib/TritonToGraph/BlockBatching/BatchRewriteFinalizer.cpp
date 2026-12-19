@@ -39,8 +39,9 @@ LogicalResult BatchRewriteFinalizer::publish(
     return fail("incomplete finalized batch layouts");
   for (auto [planned, result] : llvm::zip_equal(plan->layouts(), layouts))
     if (result.projection &&
-        (!result.refusal.empty() || planned.action == BatchLayoutPlan::Keep ||
-         !planned.canMaterialize()))
+        (!result.refusal.empty() ||
+         planned.geometry->action == BatchLayoutPlan::Keep ||
+         !planned.geometry->canMaterialize()))
       return fail("invalid finalized batch layout outcome");
   triton::FuncOp function;
   for (auto candidate : module.getOps<triton::FuncOp>())

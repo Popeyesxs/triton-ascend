@@ -16,7 +16,7 @@ public:
   // A successful source proof leaves the selected axis's variation in scope.
   static bool probeColumnRegion(triton::FuncOp function,
                                 const BatchRewriteWorkspace &scope,
-                                ArrayRef<BatchLayoutPlan> plans,
+                                ArrayRef<BatchAccessLayout> plans,
                                 llvm::function_ref<bool()> analyzeVariation);
 
   // Called only inside the outer rewrite sandbox. A hard failure discards it.
@@ -52,18 +52,23 @@ private:
   llvm::DenseMap<Value, UniformInput> checked;
   unsigned budget = 4096;
   IRMapping bindings;
-  // One insertion sequence. Scalars are shared by all lowering modes;
-  // flat masks and broadcast offsets bind the same coordinate differently.
+  struct View {
+    Value scalar, tensor, mask;
+    BatchLayoutResult::Projection proof;
+  };
+  // A view binds a complete geometry. Different views can still share
+  // common subexpressions in the same block and physical shape.
   struct {
     Operation *lastPointer = nullptr;
+    DenseMap<const BatchLayoutPlan *, View> views{};
     IRMapping scalars, flat, tensors;
   } lowered;
   LogicalResult rewriteMemoryView(Operation *op, const BatchPlan &batch,
-                                  const BatchLayoutPlan &plan,
+                                  const BatchAccessLayout &slot,
                                   BatchLayoutResult &result, Value group);
-  LogicalResult emitView(Operation *op, const BatchPlan &batch,
-                         const BatchLayoutPlan &plan, BatchLayoutResult &result,
-                         Value group);
+  LogicalResult emitView(const BatchPlan &batch, const BatchLayoutPlan &plan,
+                         const BatchFacts::Access &fact, Value group,
+                         View &view);
   FailureOr<Value> buildPointer(Operation *op, Value root, Value base,
                                 Value offset, unsigned bytes);
   Value lower(Value value, IRMapping &values);
@@ -81,7 +86,7 @@ private:
   Value predicate(Value expr, const BatchLayoutPlan &plan);
   static UniformInput uniformInput(Value value);
   bool supports(Value value);
-  bool proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
+  bool proveClosedRegion(ArrayRef<BatchAccessLayout> plans,
                          ArrayRef<Operation *> accesses,
                          std::optional<int64_t> laneWidth = std::nullopt);
   Value materializeRegion(Value value);

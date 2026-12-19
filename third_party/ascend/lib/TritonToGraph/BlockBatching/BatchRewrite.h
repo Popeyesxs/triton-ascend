@@ -41,7 +41,7 @@ private:
   BatchRequest request;
   BatchRewriteWorkspace workspace;
   std::shared_ptr<const BatchPlan> plan;
-  SmallVector<BatchLayoutPlan, 0> sourceLayouts;
+  SmallVector<BatchAccessLayout, 0> sourceLayouts;
   BatchEffects pendingEffects;
   struct Aggregation {
     RankedTensorType type;

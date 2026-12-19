@@ -137,14 +137,17 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   assert(facts);
   BatchLayoutPlanner planner(*facts);
   auto plans = planner.plan(0, 2);
-  assert(plans[0].action == BatchLayoutPlan::MemoryView &&
-         plans[0].tileExtent == 8);
+  assert(plans[0].geometry->action == BatchLayoutPlan::MemoryView &&
+         plans[0].geometry->tileExtent == 8);
   assert(plans[0].accessID == 0 && plans[1].accessID == 1 &&
-         plans[0].elementStride == plans[1].elementStride);
-  assert(plans[0].targetShape == SmallVector<int64_t>({16}) &&
-         plans[0].targetShape == plans[1].targetShape &&
-         !plans[0].mappedAxis(0) && !plans[0].mappedAxis(1) &&
-         !plans[0].mappedAxis(2) && !plans[2].canMaterialize());
+         plans[0].geometry == plans[1].geometry &&
+         plans[0].geometry != plans[8].geometry);
+  assert(plans[0].geometry->targetShape == SmallVector<int64_t>({16}) &&
+         plans[0].geometry->targetShape == plans[1].geometry->targetShape &&
+         !plans[0].geometry->mappedAxis(0) &&
+         !plans[0].geometry->mappedAxis(1) &&
+         !plans[0].geometry->mappedAxis(2) &&
+         !plans[2].geometry->canMaterialize());
   BatchEffects effects;
   effects.invariantLoads.assign(plans.size(), false);
   auto wrong =
@@ -154,18 +157,21 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   assert(!wrong.hasValue() &&
          wrong.diagnostic().reason == "INVALID_BATCH_LAYOUT_GEOMETRY");
   plans = planner.plan(0, 2);
-  assert(planner.plan(0, 3).front().targetShape == SmallVector<int64_t>({24}));
-  assert(plans[2].reason == "NON_ELEMENT_ALIGNED_LAYOUT");
-  assert(plans[3].action == BatchLayoutPlan::Keep);
-  assert(plans[4].reason == "MASK_NOT_INTERVAL_OR_RECTANGLE");
-  assert(plans[5].reason == "MULTI_AXIS_PROVENANCE_UNPROVEN");
-  assert(plans[6].reason == "STRIDE_CHAIN_UNPROVEN" &&
-         plans[7].reason == "STRIDE_CHAIN_UNPROVEN" &&
-         plans[8].reason == plans[0].reason && plans[8].canMaterialize());
+  assert(planner.plan(0, 3).front().geometry->targetShape ==
+         SmallVector<int64_t>({24}));
+  assert(plans[2].geometry->reason == "NON_ELEMENT_ALIGNED_LAYOUT");
+  assert(plans[3].geometry->action == BatchLayoutPlan::Keep);
+  assert(plans[4].geometry->reason == "MASK_NOT_INTERVAL_OR_RECTANGLE");
+  assert(plans[5].geometry->reason == "MULTI_AXIS_PROVENANCE_UNPROVEN");
+  assert(plans[6].geometry->reason == "STRIDE_CHAIN_UNPROVEN" &&
+         plans[7].geometry->reason == "STRIDE_CHAIN_UNPROVEN" &&
+         plans[8].geometry->reason == plans[0].geometry->reason &&
+         plans[8].geometry->canMaterialize());
   auto shared = planner.plan(1, 2);
-  assert(shared.front().reason == "SHARED_ACCESS" &&
-         shared.front().maskClass == BatchLayoutPlan::Shared);
-  assert(planner.plan(0, 1 << 20).front().reason == "ANALYSIS_BUDGET_EXCEEDED");
+  assert(shared.front().geometry->reason == "SHARED_ACCESS" &&
+         shared.front().geometry->maskClass == BatchLayoutPlan::Shared);
+  assert(planner.plan(0, 1 << 20).front().geometry->reason ==
+         "ANALYSIS_BUDGET_EXCEEDED");
 }
 
 static void checkLocalReuse(mlir::MLIRContext &context) {

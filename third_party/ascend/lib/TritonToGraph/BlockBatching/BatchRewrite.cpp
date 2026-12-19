@@ -606,7 +606,7 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
   }
   if (!acceptPlan(BatchStrategy::VectorLanes, scheduledAxis))
     return failure();
-  ArrayRef<BatchLayoutPlan> layouts = plan->layouts();
+  ArrayRef<BatchAccessLayout> layouts = plan->layouts();
 
   // Uniform pointwise loops need a row view when all accesses stay inside
   // the loop, with independent masks and no recurrence or reduction.
@@ -617,9 +617,9 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
       !report.operations.count("tt.reduce") &&
       !report.operations.count("tt.scan") &&
       !report.operations.count("tt.dot") && !layouts.empty() &&
-      llvm::all_of(layouts, [&](const BatchLayoutPlan &layout) {
+      llvm::all_of(layouts, [&](const BatchAccessLayout &layout) {
         const auto &fact = workspace.facts->accesses()[layout.accessID];
-        return layout.maskClass == BatchLayoutPlan::Independent &&
+        return layout.geometry->maskClass == BatchLayoutPlan::Independent &&
                !fact.deviceAddress && !fact.isVolatile && !fact.shape.empty() &&
                llvm::count_if(fact.shape,
                               [](int64_t size) { return size != 1; }) <= 1 &&
@@ -635,7 +635,7 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
   if (programLoopOp && plan->logicalAxis())
     for (const auto &layout : layouts)
       if (!workspace.facts->accesses()[layout.accessID].loopIDs.empty() &&
-          !layout.linearMemoryView) {
+          !layout.geometry->linearMemoryView) {
         diagnosticOp = workspace.sourceAccesses()[layout.accessID];
         return reject("LOOP_ACCESS_NOT_PROVEN");
       }
