@@ -5,7 +5,6 @@
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LogicalResult.h"
 #include "llvm/ADT/SmallVector.h"
-#include <optional>
 #include <string>
 #include <utility>
 namespace mlir::triton::cfg {
@@ -27,9 +26,10 @@ BatchMemoryObservation observeBatchMemory(ModuleOp module,
 bool hasBatchDynamicContiguousCopy(ModuleOp module);
 struct BatchPointerPlan {
   Value base;
-  llvm::SmallVector<std::pair<Value, bool>> byteOffsets; // value, subtract
+  llvm::SmallVector<std::pair<Value, bool>, 0> byteOffsets;
+  bool lowerable = true;
+  // Zero means the byte steps cannot be emitted as element displacements.
+  unsigned elementBytes(Type result) const;
 };
-std::optional<BatchPointerPlan> getBatchPointerPlan(Value address,
-                                                    unsigned bytes);
 } // namespace mlir::triton::cfg
 #endif

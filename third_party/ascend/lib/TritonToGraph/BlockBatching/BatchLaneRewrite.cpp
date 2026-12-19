@@ -464,23 +464,22 @@ private:
 
   LogicalResult emitPointer(triton::IntToPtrOp intToPtr, bool var,
                             Operation *&replacement) {
-    auto pointer =
-        dyn_cast<triton::PointerType>(getElementTypeOrSelf(intToPtr.getType()));
-    unsigned bytes =
-        pointer ? pointer.getPointeeType().getIntOrFloatBitWidth() / 8 : 0;
-    auto pointerPlan = getBatchPointerPlan(intToPtr.getSrc(), bytes);
-    if (!pointerPlan ||
-        getElementTypeOrSelf(pointerPlan->base.getType()) != pointer)
+    auto entry = workspace.integerAddresses.find(intToPtr.getSrc());
+    if (entry == workspace.integerAddresses.end())
+      return reject("POINTER_ROUNDTRIP_NOT_LOWERABLE");
+    const auto &pointerPlan = entry->second;
+    unsigned bytes = pointerPlan.elementBytes(intToPtr.getType());
+    if (!bytes)
       return reject("POINTER_ROUNDTRIP_NOT_LOWERABLE");
     Type resultType =
         var ? Type(liftedType(intToPtr.getType())) : intToPtr.getType();
     auto tensor = dyn_cast<RankedTensorType>(resultType);
     Type integerType = tensor ? Type(tensor.clone(i64)) : Type(i64);
-    Value base = lift(pointerPlan->base, resultType);
+    Value base = lift(pointerPlan.base, resultType);
     if (!base)
       return bindingError();
     Value offset = constant(integerType, 0);
-    for (auto [delta, subtract] : pointerPlan->byteOffsets) {
+    for (auto [delta, subtract] : pointerPlan.byteOffsets) {
       Value value = lift(delta, integerType);
       if (!value)
         return bindingError();

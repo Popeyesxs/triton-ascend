@@ -396,41 +396,72 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
   if (isa<triton::IntToPtrOp>(op)) {
     normalizedPointer = true;
     llvm::SaveAndRestore guard(allowDeviceAddress, false);
-    return addressInteger(op->getOperand(0), axes);
+    return addressInteger(op->getOperand(0), &axes);
   }
   return {};
 }
-BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value value,
-                                                     const Axes &axes) {
-  if (!spend(value))
-    return {};
-  Operation *op = value.getDefiningOp();
-  if (!op || bits(value) != 64)
-    return {};
-  if (isa<triton::PtrToIntOp>(op))
-    return pointer(op->getOperand(0), axes);
-  if (auto mapped = sourceAxes(op, axes))
-    return addressInteger(op->getOperand(0), *mapped);
-  if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op)) {
-    if (bits(op->getOperand(0)) == 64)
-      return addressInteger(op->getOperand(0), axes);
-    return {};
-  }
-  if (!isa<arith::AddIOp, arith::SubIOp>(op))
-    return {};
-  Pointer lhs = addressInteger(op->getOperand(0), axes);
-  Pointer rhs = addressInteger(op->getOperand(1), axes);
-  if (lhs && rhs) {
-    fail(value, "MERGED_POINTER_ROOTS");
-    return {};
-  }
-  bool subtract = isa<arith::SubIOp>(op);
-  if (!lhs && (!rhs || subtract))
-    return {};
-  Value delta = op->getOperand(lhs ? 1 : 0);
-  Pointer base = lhs ? std::move(lhs) : std::move(rhs);
-  base.shift(integer(delta, axes), subtract ? "subi" : "addi");
-  return base;
+// A memory use needs both its projected proof and the unprojected SSA
+// path. Other uses of int_to_ptr only need the latter.
+BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
+                                                     const Axes *axes) {
+  struct Match : BatchPointerPlan {
+    Pointer proof;
+  };
+  llvm::DenseMap<std::pair<Value, unsigned>, Match> memo;
+  auto visit = [&](auto &&self, Value v, const Axes &projection,
+                   unsigned depth) -> Match {
+    if (axes ? (!spend(v) || bits(v) != 64) : depth > 32)
+      return {};
+    Operation *op = v.getDefiningOp();
+    if (!op)
+      return {};
+    if (auto ptr = dyn_cast<triton::PtrToIntOp>(op)) {
+      Pointer proof = axes ? pointer(ptr.getSrc(), projection) : Pointer{};
+      if (axes && !proof)
+        return {};
+      return {{ptr.getSrc(), {}, depth <= 32}, std::move(proof)};
+    }
+    if (axes || isa<triton::SplatOp>(op)) {
+      auto mapped = sourceAxes(op, projection);
+      if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op) &&
+          bits(op->getOperand(0)) == 64)
+        mapped = projection;
+      if (mapped) {
+        auto path = self(self, op->getOperand(0), *mapped, depth + 1);
+        path.lowerable &= isa<triton::SplatOp>(op);
+        return path;
+      }
+    }
+    if (!isa<arith::AddIOp, arith::SubIOp>(op))
+      return {};
+    auto child = [&](Value operand) {
+      if (axes || operand.hasOneUse())
+        return self(self, operand, projection, depth + 1);
+      auto key = std::make_pair(operand, depth);
+      if (auto it = memo.find(key); it != memo.end())
+        return it->second;
+      return memo.try_emplace(key, self(self, operand, {}, depth + 1))
+          .first->second;
+    };
+    auto lhs = child(op->getOperand(0));
+    auto rhs = child(op->getOperand(1));
+    if (axes && lhs.base && rhs.base)
+      fail(v, "MERGED_POINTER_ROOTS");
+    bool subtract = isa<arith::SubIOp>(op);
+    if (bool(lhs.base) == bool(rhs.base) || (rhs.base && subtract))
+      return {};
+    Value delta = op->getOperand(lhs.base ? 1 : 0);
+    auto &path = lhs.base ? lhs : rhs;
+    if (axes)
+      path.proof.shift(integer(delta, projection),
+                       op->getName().stripDialect());
+    path.byteOffsets.emplace_back(delta, subtract);
+    return std::move(path);
+  };
+  auto path = visit(visit, address, axes ? *axes : Axes{}, 0);
+  Pointer result = std::move(path.proof);
+  workspace.integerAddresses[address] = std::move(path);
+  return result;
 }
 E BatchAnalyzer::readMask(Value value, const Axes &axes, unsigned depth) {
   if (!spend(value))
@@ -524,6 +555,8 @@ void BatchRewriteWorkspace::indexSource(
       recordLoop(op, loopIDs.size());
     else if (isa<triton::LoadOp, triton::StoreOp>(op))
       recordAccess(op);
+    else if (auto cast = dyn_cast<triton::IntToPtrOp>(op))
+      integerAddresses.try_emplace(cast.getSrc());
   });
   indexedRoot = function;
 }
@@ -653,6 +686,10 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     workspace.invalidateSource();
     return Result::decline(std::move(first));
   }
+  // Complete casts that no memory operation consumed.
+  for (auto &entry : workspace.integerAddresses)
+    if (!entry.second.base)
+      addressInteger(entry.first, nullptr);
   auto slots =
       jointScalarStoreEffects(function, accesses, workspace.sourceAccesses());
   SmallVector<BatchLoopFact, 0> table;

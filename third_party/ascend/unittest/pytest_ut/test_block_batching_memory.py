@@ -67,6 +67,57 @@ def test_pointer_roundtrip_shared_offsets(tmp_path, stride, accepted):
         assert str(module) == before
 
 
+@pytest.mark.parametrize('depth,delta,used,accepted', [
+    (2, 2, True, False),  # Aligned sum, two unaligned byte steps.
+    (32, 4, True, True),
+    (33, 4, True, False),
+    (2, 4, False, True),
+    (2, 2, False, False),
+])
+def test_pointer_roundtrip_byte_steps(tmp_path, depth, delta, used, accepted):
+    lines = ['%a0 = tt.ptr_to_int %x : !tt.ptr<f32> -> i64', f'%d = arith.constant {delta} : i64']
+    lines.extend(f'%a{i + 1} = arith.addi %d, %a{i} : i64' for i in range(depth))
+    lines.append(f'%ptr = tt.int_to_ptr %a{depth} : i64 -> !tt.ptr<f32>')
+    lines.append('%xp = tt.splat %ptr' if used else '%xp = tt.splat %x')
+    module = parse(tmp_path, pointwise(0).replace('%xp = tt.splat %x', '\n    '.join(lines)))
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert module.verify()
+    if accepted:
+        assert report['compile_status'] == 'REWRITTEN', report
+        assert 'tt.int_to_ptr' not in str(module)
+        checks = json.loads(report['guard_json'])['accesses'][0]['pointer_checks']
+        assert len(checks) == (depth + 1 if used else 1)
+    else:
+        assert report['reason'] == 'POINTER_ROUNDTRIP_NOT_LOWERABLE', report
+        assert str(module) == before
+
+
+@pytest.mark.parametrize('step,reason', [
+    ('subi %addr, %d', ''),
+    ('subi %d, %addr', 'UNKNOWN_POINTER_ROOT'),
+    ('addi %addr, %addr', 'MERGED_POINTER_ROOTS'),
+    ('addi %addr, %other', 'MERGED_POINTER_ROOTS'),
+])
+def test_pointer_roundtrip_root_order(tmp_path, step, reason):
+    address = f"""%addr = tt.ptr_to_int %x : !tt.ptr<f32> -> i64
+    %other = tt.ptr_to_int %y : !tt.ptr<f32> -> i64
+    %d = arith.constant 4 : i64
+    %adjusted = arith.{step} : i64
+    %ptr = tt.int_to_ptr %adjusted : i64 -> !tt.ptr<f32>
+    %xp = tt.splat %ptr"""
+    module = parse(tmp_path, pointwise(0).replace('%xp = tt.splat %x', address))
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert module.verify()
+    if reason:
+        assert report['reason'] == reason and str(module) == before, report
+    else:
+        assert report['compile_status'] == 'REWRITTEN', report
+        checks = json.loads(report['guard_json'])['accesses'][0]['pointer_checks']
+        assert [node[0] for node in checks] == ['subi', 'addi']
+
+
 # Rectangular masks and shared origins
 
 

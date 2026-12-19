@@ -48,7 +48,7 @@ class BatchAnalyzer {
   std::optional<std::pair<Value, Value>> pointerRecurrence(BlockArgument);
   int rootOnly(Value, unsigned &);
   Pointer pointer(Value, const Axes &, bool normalizedBool = false);
-  Pointer addressInteger(Value, const Axes &);
+  Pointer addressInteger(Value, const Axes *);
   E mask(Value v, const Axes &axes, unsigned depth = 0) {
     return evaluate(v, axes, depth);
   }

@@ -7,7 +7,6 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
-#include <utility>
 namespace mlir::triton::cfg {
 Value castBatchAddressI64(OpBuilder &builder, Location loc, Value value) {
   if (!value)
@@ -43,82 +42,44 @@ bool isBatchNormalizedBoolLoad(Operation *op) {
   return marker && marker.getValue() &&
          isBatchBoolToByteCast(load.getPtr().getDefiningOp());
 }
-namespace {
-// Scope both queries to one address and element width. A shared subexpression
-// can have different remaining depth on different paths.
-struct PointerMatcher {
-  using Key = std::pair<Value, unsigned>;
-  using Plan = std::optional<BatchPointerPlan>;
-  explicit PointerMatcher(unsigned bytes)
-      : requiredBits(llvm::Log2_32(bytes)) {}
-  const unsigned requiredBits;
-  llvm::DenseMap<Key, unsigned> alignment;
-  llvm::DenseMap<Key, Plan> roots;
-
-  template <class T, class Compute>
-  T query(llvm::DenseMap<Key, T> &cache, Value value, unsigned depth,
-          Compute compute) {
+unsigned BatchPointerPlan::elementBytes(Type result) const {
+  auto pointer = dyn_cast<triton::PointerType>(getElementTypeOrSelf(result));
+  if (!base || !lowerable || !pointer || pointer != getElementTypeOrSelf(base))
+    return 0;
+  unsigned bytes = pointer.getPointeeType().getIntOrFloatBitWidth() / 8;
+  if (bytes != 2 && bytes != 4 && bytes != 8)
+    return 0;
+  llvm::DenseMap<std::pair<Value, unsigned>, unsigned> alignment;
+  auto zeroBits = [&](auto &&self, Value value, unsigned depth) -> unsigned {
     auto *op = value.getDefiningOp();
     if (!op || depth > 32)
-      return {};
-    if (value.hasOneUse())
-      return compute(op);
-    Key key{value, depth};
-    if (auto it = cache.find(key); it != cache.end())
-      return it->second;
-    // Recursive calls can reallocate the table. Cache failures as well.
-    return cache.try_emplace(key, compute(op)).first->second;
-  }
-
-  unsigned zeroBits(Value value, unsigned depth = 0) {
-    return query(alignment, value, depth, [&](Operation *op) -> unsigned {
-      APInt literal;
-      if (isa<arith::ConstantOp>(op) &&
-          matchPattern(op, m_ConstantInt(&literal)))
-        return literal.countTrailingZeros();
-      if (auto splat = dyn_cast<triton::SplatOp>(op))
-        return zeroBits(splat.getSrc(), depth + 1);
-      if (isa<arith::MulIOp, arith::AddIOp, arith::SubIOp>(op)) {
-        unsigned a = zeroBits(op->getOperand(0), depth + 1);
-        unsigned b = zeroBits(op->getOperand(1), depth + 1);
-        return isa<arith::MulIOp>(op) ? std::min(64u, a + b) : std::min(a, b);
-      }
-      if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(op))
-        return std::min(
-            getElementTypeOrSelf(value.getType()).getIntOrFloatBitWidth(),
-            zeroBits(op->getOperand(0), depth + 1));
       return 0;
-    });
-  }
-
-  Plan match(Value value, unsigned depth = 0) {
-    return query(roots, value, depth, [&](Operation *op) -> Plan {
-      if (auto cast = dyn_cast<triton::PtrToIntOp>(op))
-        return BatchPointerPlan{cast.getSrc(), {}};
-      if (auto splat = dyn_cast<triton::SplatOp>(op))
-        return match(splat.getSrc(), depth + 1);
-      if (!isa<arith::AddIOp, arith::SubIOp>(op) ||
-          op->getOperand(0) == op->getOperand(1))
-        return {};
-      auto lhs = match(op->getOperand(0), depth + 1);
-      auto rhs = match(op->getOperand(1), depth + 1);
-      bool subtract = isa<arith::SubIOp>(op);
-      if (lhs.has_value() == rhs.has_value() || (rhs && subtract))
-        return {};
-      Value delta = op->getOperand(lhs ? 1 : 0);
-      if (zeroBits(delta) < requiredBits)
-        return {};
-      auto &base = lhs ? lhs : rhs;
-      base->byteOffsets.emplace_back(delta, subtract);
-      return std::move(base);
-    });
-  }
-};
-} // namespace
-std::optional<BatchPointerPlan> getBatchPointerPlan(Value address,
-                                                    unsigned bytes) {
-  if (bytes != 2 && bytes != 4 && bytes != 8)
-    return std::nullopt;
-  return PointerMatcher(bytes).match(address);
+    auto key = std::make_pair(value, depth);
+    if (auto it = alignment.find(key); it != alignment.end())
+      return it->second;
+    unsigned bits = 0;
+    APInt literal;
+    auto child = [&](unsigned i) {
+      return self(self, op->getOperand(i), depth + 1);
+    };
+    if (isa<arith::ConstantOp>(op) && matchPattern(op, m_ConstantInt(&literal)))
+      bits = literal.countTrailingZeros();
+    else if (isa<triton::SplatOp>(op))
+      bits = child(0);
+    else if (isa<arith::MulIOp>(op))
+      bits = std::min(64u, child(0) + child(1));
+    else if (isa<arith::AddIOp, arith::SubIOp>(op))
+      bits = std::min(child(0), child(1));
+    else if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(op))
+      bits = std::min(getElementTypeOrSelf(value).getIntOrFloatBitWidth(),
+                      child(0));
+    if (!value.hasOneUse())
+      alignment[key] = bits;
+    return bits;
+  };
+  for (auto step : byteOffsets)
+    if (zeroBits(zeroBits, step.first, 0) < llvm::Log2_32(bytes))
+      return 0;
+  return bytes;
 }
 } // namespace mlir::triton::cfg

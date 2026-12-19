@@ -2,6 +2,7 @@
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_BATCHREWRITEWORKSPACE_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_BATCHREWRITEWORKSPACE_H
 #include "TritonToGraph/BlockBatching/BatchFacts.h"
+#include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/DenseMap.h"
@@ -32,6 +33,7 @@ private:
 public:
   std::shared_ptr<const BatchFacts> facts;
   SmallVector<Operation *> semanticAccesses, aggregations;
+  llvm::DenseMap<Value, BatchPointerPlan> integerAddresses;
   void indexSource(
       Operation *function,
       llvm::function_ref<void(Operation *, const WalkStage &)> visit = nullptr);
@@ -137,6 +139,7 @@ public:
     sources.clear();
     aggregations.clear();
     captures.clear();
+    integerAddresses.clear();
     sourceIDs.clear();
     loopIDs.clear();
     values.clear();
