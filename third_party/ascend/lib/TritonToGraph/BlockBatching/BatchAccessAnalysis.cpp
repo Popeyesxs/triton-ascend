@@ -40,14 +40,9 @@ void jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
         !fact.shape.empty())
       continue;
     Value base = store.getPtr();
-    int64_t column = 0;
-    auto addptr = base.getDefiningOp<triton::AddPtrOp>();
-    IntegerAttr attr;
-    if (addptr && matchPattern(addptr.getOffset(), m_Constant(&attr))) {
-      column = attr.getInt();
-      base = addptr.getPtr();
-    }
-    groups[base].push_back({column, static_cast<unsigned>(id)});
+    auto add = base.getDefiningOp<triton::AddPtrOp>();
+    auto column = add ? literal(add.getOffset()) : std::nullopt;
+    groups[column ? add.getPtr() : base].emplace_back(column.value_or(0), id);
   }
   for (auto &entry : groups) {
     auto &members = entry.second;
@@ -115,7 +110,7 @@ std::optional<Axes> BatchAnalyzer::sourceAxes(Operation *op, const Axes &axes) {
     return std::nullopt;
   auto source = cast<RankedTensorType>(op->getOperand(0).getType());
   if (isa<triton::UnsplatOp>(op))
-    return Axes(source.getRank(), constant(0));
+    return Axes(source.getRank(), ir.constant(0));
   auto result = cast<RankedTensorType>(op->getResult(0).getType());
   if (static_cast<int64_t>(axes.size()) != result.getRank()) {
     fail(op->getResult(0), "INVALID_INDEX_AXIS_MAP");
@@ -127,18 +122,18 @@ std::optional<Axes> BatchAnalyzer::sourceAxes(Operation *op, const Axes &axes) {
   } else if (isa<triton::BroadcastOp>(op)) {
     for (auto [axis, extent] : llvm::enumerate(source.getShape()))
       if (extent == 1)
-        mapped[axis] = constant(0);
+        mapped[axis] = ir.constant(0);
   } else if (auto trans = dyn_cast<triton::TransOp>(op)) {
     return triton::applyPermutation(
         axes, triton::inversePermutation(trans.getOrder()));
   } else if (source.getShape() != result.getShape()) {
     if (source.getNumElements() == 1)
-      return Axes(source.getRank(), constant(0));
+      return Axes(source.getRank(), ir.constant(0));
     if (source.getRank() != 1 || op->hasAttr("allow_reorder")) {
       fail(op->getResult(0), "UNSUPPORTED_INDEX_RESHAPE");
       return Axes{};
     }
-    E linear = constant(0);
+    E linear = ir.constant(0);
     for (auto [axis, extent] : llvm::enumerate(result.getShape()))
       linear = ir.combine<arith::AddIOp>(scale(ir, linear, extent), axes[axis]);
     return Axes{std::move(linear)};
@@ -151,14 +146,11 @@ E BatchAnalyzer::evaluate(Value value, const Axes &axes,
                           std::optional<unsigned> maskDepth) {
   if (!value || !reason.empty())
     return {};
-  auto read = [&]() -> Value {
-    if (!spend(value))
-      return {};
-    return maskDepth ? readMask(value, axes, *maskDepth)
-                     : readInteger(value, axes);
+  auto project = [&] {
+    return spend(value) ? read(value, axes, maskDepth) : Value{};
   };
   if (value.hasOneUse())
-    return read();
+    return project();
   for (const Summary &s : summaries[value]) {
     if (s.maskDepth == maskDepth && s.scalarBounds == scalarBounds &&
         s.deviceAddress == allowDeviceAddress && budget >= s.cost &&
@@ -170,18 +162,23 @@ E BatchAnalyzer::evaluate(Value value, const Axes &axes,
   // Replay a short budget to preserve the first failing operand. Recursive
   // evaluation may grow the table, so reacquire the bucket afterwards.
   unsigned before = budget;
-  E result = read();
+  E result = project();
   if (result && reason.empty() && !missingLoop)
     summaries[value].push_back({axes, maskDepth, scalarBounds,
                                 allowDeviceAddress, before - budget, result});
   return result;
 }
 
-E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
-  unsigned bitWidth = bits(value);
+E BatchAnalyzer::read(Value value, const Axes &axes,
+                      std::optional<unsigned> depth) {
+  if (depth && *depth >= 256)
+    return fail(value, "ANALYSIS_BUDGET_EXCEEDED");
+  unsigned bitWidth = depth ? 1 : bits(value);
   if (!bitWidth)
     return fail(value, "NON_INTEGER_ADDRESS");
   if (auto arg = dyn_cast<BlockArgument>(value)) {
+    if (depth)
+      return ir.input(K::Unknown, 0, 1);
     if (arg.getOwner() == &function.getBody().front())
       return ir.input(K::Argument, arg.getArgNumber(), bitWidth);
     if (auto loop = scf::getForInductionVarOwner(arg)) {
@@ -192,7 +189,15 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
   }
   Operation *op = value.getDefiningOp();
   if (auto n = literal(value))
-    return constant(*n, bitWidth);
+    return ir.constant(*n, bitWidth);
+  if (op->getNumOperands() == 1)
+    if (auto mapped = sourceAxes(op, axes)) {
+      if (depth)
+        ++*depth;
+      return evaluate(op->getOperand(0), *mapped, depth);
+    }
+  if (depth)
+    return readMask(op, axes, *depth);
   if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
     return ir.input(K::Program, static_cast<int64_t>(pid.getAxis()), 32);
   } else if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op)) {
@@ -201,31 +206,25 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
     if (axes.size() != 1)
       return fail(value, "INVALID_INDEX_AXIS_MAP");
     return ir.range(range.getStart(), axes[0]);
-  } else if (auto mapped = sourceAxes(op, axes)) {
-    return integer(op->getOperand(0), *mapped);
-  } else {
-    if (isa<arith::DivSIOp, arith::RemSIOp>(op)) {
-      auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
-      IntegerAttr amount;
-      // Original program IDs are nonnegative. The runtime proof splits
-      // p = quotient * divisor + remainder only for complete rectangles.
-      // General signed division, nested quotients and tensor divisors stay
-      // outside the affine access model.
-      if (pid && bitWidth == 32 &&
-          matchPattern(op->getOperand(1), m_Constant(&amount)) &&
-          amount.getInt() > 0)
-        return ir.input(isa<arith::DivSIOp>(op) ? K::Quotient : K::Remainder,
-                        static_cast<int64_t>(pid.getAxis()), 32,
-                        amount.getInt());
-    }
-    if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::IndexCastOp,
-            arith::IndexCastUIOp>(op)) {
-      Value input = op->getOperand(0);
-      if (!bits(input))
-        return fail(value, "INDEX_LAYOUT_NOT_PROVEN");
-      return ir.castWidth(integer(input, axes), bitWidth,
-                          !isa<arith::ExtUIOp, arith::IndexCastUIOp>(op));
-    }
+  }
+  if (isa<arith::DivSIOp, arith::RemSIOp>(op)) {
+    auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
+    // Original program IDs are nonnegative. The runtime proof splits
+    // p = quotient * divisor + remainder only for complete rectangles.
+    // General signed division, nested quotients and tensor divisors stay
+    // outside the affine access model.
+    if (auto amount = literal(op->getOperand(1));
+        pid && bitWidth == 32 && amount && *amount > 0)
+      return ir.input(isa<arith::DivSIOp>(op) ? K::Quotient : K::Remainder,
+                      static_cast<int64_t>(pid.getAxis()), 32, *amount);
+  }
+  if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::IndexCastOp,
+          arith::IndexCastUIOp>(op)) {
+    Value input = op->getOperand(0);
+    if (!bits(input))
+      return fail(value, "INDEX_LAYOUT_NOT_PROVEN");
+    return ir.castWidth(evaluate(input, axes), bitWidth,
+                        !isa<arith::ExtUIOp, arith::IndexCastUIOp>(op));
   }
   auto unsupported = [&] {
     return allowDeviceAddress ? ir.input(K::Unknown, 0, bitWidth)
@@ -239,8 +238,8 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
         if (isa<arith::MinSIOp, arith::MaxSIOp>(op) &&
             (!scalarBounds || isa<RankedTensorType>(value.getType())))
           return unsupported();
-        Value lhs = integer(binary.getLhs(), axes);
-        Value rhs = integer(binary.getRhs(), axes);
+        Value lhs = evaluate(binary.getLhs(), axes);
+        Value rhs = evaluate(binary.getRhs(), axes);
         return ir.combine<decltype(binary)>(lhs, rhs, bitWidth);
       })
       .Default([&](Operation *) { return unsupported(); });
@@ -292,7 +291,7 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
   if (auto arg = dyn_cast<BlockArgument>(value)) {
     if (arg.getOwner() == &function.getBody().front() &&
         isa<triton::PointerType>(arg.getType()))
-      return {static_cast<int>(arg.getArgNumber()), constant(0), {}};
+      return {static_cast<int>(arg.getArgNumber()), ir.constant(0), {}};
     if (auto recurrence = pointerRecurrence(arg)) {
       Pointer base =
           pointer(recurrence->first, axes, normalizedBool, depth + 1);
@@ -307,13 +306,13 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
         return {};
       E iteration = ir.combine<arith::SubIOp>(
           ir.input(K::Induction, *id, bits(loop.getInductionVar())),
-          integer(loop.getLowerBound(), {}));
+          evaluate(loop.getLowerBound(), {}));
       // Pointer arithmetic is summarized, not rewritten. The byte-domain
       // guard checks the complete original loop range and every pointer
       // intermediate for overflow, allocation bounds and noninterference.
       base.shift(ir, scale(ir,
                            ir.combine<arith::MulIOp>(
-                               iteration, integer(recurrence->second, axes)),
+                               iteration, evaluate(recurrence->second, axes)),
                            bytes));
       return base;
     }
@@ -332,7 +331,7 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
       fail(value, "UNSUPPORTED_POINTER_TYPE");
       return {};
     }
-    base.shift(ir, scale(ir, integer(offset.getOffset(), axes), bytes));
+    base.shift(ir, scale(ir, evaluate(offset.getOffset(), axes), bytes));
     return base;
   }
   if (isa<triton::BitcastOp>(op) &&
@@ -446,7 +445,7 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
     Value delta = op->getOperand(lhs.base ? 1 : 0);
     auto &path = lhs.base ? lhs : rhs;
     if (axes)
-      path.proof.shift(ir, integer(delta, projection), subtract);
+      path.proof.shift(ir, evaluate(delta, projection), subtract);
     if (path.bytes) {
       auto summary = byteSummary(delta, depth + 1);
       // The alignment depth limit is relative to each byte step.
@@ -463,20 +462,10 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
   workspace.integerAddresses[address] = std::move(path);
   return result;
 }
-E BatchAnalyzer::readMask(Value value, const Axes &axes, unsigned depth) {
-  if (depth >= 256)
-    return fail(value, "ANALYSIS_BUDGET_EXCEEDED");
-  Operation *op = value.getDefiningOp();
-  if (!op)
-    return ir.input(K::Unknown, 0, 1);
-  if (isa<arith::ConstantOp>(op))
-    if (auto n = literal(value))
-      return ir.constant(*n != 0, 1);
-  if (auto mapped = sourceAxes(op, axes))
-    return mask(op->getOperand(0), *mapped, depth + 1);
+E BatchAnalyzer::readMask(Operation *op, const Axes &axes, unsigned depth) {
   if (auto both = dyn_cast<arith::AndIOp>(op)) {
-    E lhs = mask(both.getLhs(), axes, depth + 1);
-    E rhs = mask(both.getRhs(), axes, depth + 1);
+    E lhs = evaluate(both.getLhs(), axes, depth + 1);
+    E rhs = evaluate(both.getRhs(), axes, depth + 1);
     return ir.combine<arith::AndIOp>(lhs, rhs, 1);
   }
   auto cmp = dyn_cast<arith::CmpIOp>(op);
@@ -488,9 +477,9 @@ E BatchAnalyzer::readMask(Value value, const Axes &axes, unsigned depth) {
     return ir.input(K::Unknown, 0, 1);
   // A data-dependent mask may use a full-box proof. An exhausted analysis
   // must decline at the original failing operation.
-  E lhs = integer(cmp.getLhs(), axes);
+  E lhs = evaluate(cmp.getLhs(), axes);
   scalarBounds = true;
-  E rhs = integer(cmp.getRhs(), axes);
+  E rhs = evaluate(cmp.getRhs(), axes);
   scalarBounds = false;
   if (reason == "ANALYSIS_BUDGET_EXCEEDED")
     return {};
@@ -506,7 +495,7 @@ E BatchAnalyzer::readMask(Value value, const Axes &axes, unsigned depth) {
     // to the byte-domain proof. Never subtract one from an arbitrary bound.
     if (literal(rhs) != 0)
       return ir.input(K::Unknown, 0, 1);
-    return ir.make<arith::CmpIOp>(P::slt, constant(-1, width), lhs);
+    return ir.make<arith::CmpIOp>(P::slt, ir.constant(-1, width), lhs);
   }
   return ir.make<arith::CmpIOp>(pred, lhs, rhs);
 }
@@ -615,16 +604,16 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
       unsigned before = budget;
       BatchLoopFact fact{*id,
                          bits(loop.getInductionVar()),
-                         integer(loop.getLowerBound(), {}),
-                         integer(loop.getUpperBound(), {}),
-                         integer(loop.getStep(), {}),
+                         evaluate(loop.getLowerBound(), {}),
+                         evaluate(loop.getUpperBound(), {}),
+                         evaluate(loop.getStep(), {}),
                          batchLoopCarriesValues(loop),
                          storage};
       loopsByID.try_emplace(*id, LoopSummary{std::move(fact), before - budget});
     }
     if (missingLoop)
       break;
-    E predicateMask = mask(predicate, axes);
+    E predicateMask = evaluate(predicate, axes, 0);
     if (!reason.empty())
       break;
     accesses.push_back(

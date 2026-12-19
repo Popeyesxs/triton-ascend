@@ -24,9 +24,6 @@ class BatchAnalyzer {
   unsigned indexBits, budget = kBudget;
   bool scalarBounds = false, allowDeviceAddress = false,
        normalizedPointer = false, pointerRecurrences = false;
-  E constant(int64_t value, unsigned bits = 64) {
-    return ir.constant(value, bits);
-  }
   bool spend(Value);
   Value fail(Value, llvm::StringLiteral);
   std::optional<unsigned> sourceLoopID(Operation *loop);
@@ -41,12 +38,9 @@ class BatchAnalyzer {
     E result;
   };
   llvm::DenseMap<Value, SmallVector<Summary, 0>> summaries;
-  E evaluate(Value, const Axes &, std::optional<unsigned> maskDepth);
-  E readInteger(Value, const Axes &);
-  E readMask(Value, const Axes &, unsigned depth);
-  E integer(Value v, const Axes &axes) {
-    return evaluate(v, axes, std::nullopt);
-  }
+  E evaluate(Value, const Axes &, std::optional<unsigned> maskDepth = {});
+  E read(Value, const Axes &, std::optional<unsigned> depth);
+  E readMask(Operation *, const Axes &, unsigned depth);
   std::optional<std::pair<Value, Value>> pointerRecurrence(BlockArgument);
   Pointer pointer(Value, const Axes &, bool normalizedBool = false,
                   unsigned depth = 0);
@@ -58,9 +52,6 @@ class BatchAnalyzer {
   DenseMap<std::pair<Value, unsigned>, ByteSummary> byteSummaries;
   ByteSummary byteSummary(Value, unsigned depth);
   Pointer addressInteger(Value, const Axes *);
-  E mask(Value v, const Axes &axes, unsigned depth = 0) {
-    return evaluate(v, axes, depth);
-  }
 
   llvm::StringRef reason;
   Operation *operation = nullptr;

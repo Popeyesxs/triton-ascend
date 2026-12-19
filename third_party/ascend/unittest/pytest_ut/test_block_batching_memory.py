@@ -879,3 +879,15 @@ def test_memory_view_reuse_stays_within_dominating_block(tmp_path):
     module.walk(collect)
     # Both reads survive even when the mask computation is shared.
     assert len(masks) == 3 and masks[0] == masks[1] != masks[2]
+
+
+@pytest.mark.parametrize("truth", ["true", "false"])
+@pytest.mark.parametrize("splat", [True, False])
+def test_mask_projection_keeps_boolean_literals(tmp_path, truth, splat):
+    mask = (f"%bit = arith.constant {truth}\n    %mask = tt.splat %bit : i1 -> tensor<4xi1>"
+            if splat else f"%mask = arith.constant dense<{truth}> : tensor<4xi1>")
+    source = pointwise(0).replace("%mask = arith.cmpi slt, %idx, %nv : tensor<4xi32>", mask)
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, "semantic_only")
+    assert module.verify() and report["compile_status"] == "REWRITTEN", report
+    assert [a["mask"] for a in json.loads(report["guard_json"])["accesses"]] == [[truth], [truth]]
