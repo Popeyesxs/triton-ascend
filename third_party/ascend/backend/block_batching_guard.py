@@ -233,7 +233,7 @@ class Domain(_Expressions):
 
     def access(self, access):
         address = self.expression(access["offset"])
-        dimensions = None
+        column_axis = None
         mask = access["mask"]
         if mask is not None:
             if mask[0] != "lt":
@@ -259,15 +259,12 @@ class Domain(_Expressions):
                     raise GuardFailure("NON_CONTIGUOUS_COLUMN_DOMAIN")
                 if address.coefficients[column_axis] != address.coefficients[3] * block:
                     raise GuardFailure("MASK_ADDRESS_DOMAIN_MISMATCH")
-                total_columns = min(bound, self.grid[column_axis] * block)
-                dimensions = [(address.coefficients[a], self.grid[a]) for a in range(3) if a != column_axis]
-                dimensions.append((address.coefficients[3], total_columns))
+                counts[3] = min(bound, self.grid[column_axis] * block)
             else:
                 counts[3] = min(counts[3], bound)
         if self.extent is not None and address.coefficients[3] != 1:
             raise GuardFailure("NON_UNIT_COLUMN_STRIDE")
-        if dimensions is None:
-            dimensions = list(zip(address.coefficients, counts))
+        dimensions = [(c, n) for i, (c, n) in enumerate(zip(address.coefficients, counts)) if i != column_axis]
         span = positive_span(dimensions, 0, lambda: access["write"], "OVERLAPPING_BLOCK_WRITES")
         return checked(address.offset, address.offset + span)
 
@@ -502,31 +499,26 @@ class ByteDomain(_Expressions):
             lo, hi = step.bounds(self.full)
             checked(pointer + lo, pointer + hi + last_byte, 64, unsigned=True)
 
-    def predicates(self, mask):
-        if mask is None or mask in (["unknown"], ["true"]):
-            return []
-        if mask == ["false"]:
-            return [("false", None, None, 0)]
-        if mask[0] == "and":
-            return self.predicates(mask[1]) + self.predicates(mask[2])
-        if mask[0] in ("slt", "ult", "eq"):
-            return [(mask[0], self.expression(mask[1]), self.expression(mask[2]), self.bits(mask[3]))]
-        # No use of an unmodeled predicate to shrink the original domain.
-        return []
-
-    def _cv_predicates(self, mask, reason, allowed):
-        # Unlike predicates(), CV proofs must account for every conjunct.
-        if mask is None or mask == ["true"]:
-            return
-        if not isinstance(mask, list) or not mask:
-            raise GuardFailure(reason)
-        if mask[0] == "and" and len(mask) == 3:
-            yield from self._cv_predicates(mask[1], reason, allowed)
-            yield from self._cv_predicates(mask[2], reason, allowed)
-        elif len(mask) == 4 and mask[0] in allowed:
-            yield mask
-        else:
-            raise GuardFailure(reason)
+    @staticmethod
+    def _conjuncts(mask, reason=None, allowed=("slt", "ult", "eq")):
+        # Intervals can ignore an unknown condition. CV must prove every
+        # conjunct. Preserve source order, including repeated conditions.
+        pending = [(None, mask)]
+        while pending:
+            parent, child = pending.pop()
+            node = child if parent is None else parent[child]
+            if node is None or node == ["true"]:
+                continue
+            if reason and (not isinstance(node, list) or not node):
+                raise GuardFailure(reason)
+            if node[0] == "and" and (not reason or len(node) == 3):
+                pending.extend(((node, 2), (node, 1)))
+            elif node[0] in allowed and (not reason or len(node) == 4):
+                yield node
+            elif reason:
+                raise GuardFailure(reason)
+            elif node == ["false"]:
+                yield node
 
     def _check_full(self, node, lhs, rhs):
         bits = self.bits(node[3])
@@ -540,7 +532,7 @@ class ByteDomain(_Expressions):
 
     def require_full_mask(self, mask):
         """Prove every conjunct on the full original box before eliding the mask."""
-        for node in self._cv_predicates(mask, "CV_FULL_TILE_MASK_NOT_PROVEN", ("slt", "ult", "eq")):
+        for node in self._conjuncts(mask, "CV_FULL_TILE_MASK_NOT_PROVEN"):
             self._check_full(node, self.expression(node[1]), self.expression(node[2]))
 
     def require_same_fractal_bounds(self):
@@ -582,18 +574,15 @@ class ByteDomain(_Expressions):
                 checked(*value.bounds(self.full), self.bits(node[3]), unsigned=True)
         delta = lhs.add(rhs, -1)
         local = delta.coefficients[3:5]
-        axes = [axis for axis, stride in enumerate(local) if stride]
-        if len(axes) != 1 or local[axes[0]] != 1:
+        if local not in ((0, 1), (1, 0)):
             raise GuardFailure(reason)
-        counts = list(self.full)
-        counts[3:5] = [1, 1]
-        _, highest_offset = delta.bounds(counts)
-        return axes[0], max(0, -highest_offset)
+        _, highest_offset = delta.bounds((*self.full[:3], 1, 1, *self.full[5:]))
+        return local.index(1), max(0, -highest_offset)
 
     def _cv_prefix(self, mask, reason, reduction=()):
         active = list(self.shape)
 
-        for node in self._cv_predicates(mask, reason, ("slt", "ult")):
+        for node in self._conjuncts(mask, reason, ("slt", "ult")):
             before = self.budget
             lhs, rhs = self.expression(node[1]), self.expression(node[2])
             if node[0] == "slt" and lhs.uniform and lhs.offset == -1:
@@ -646,7 +635,9 @@ class ByteDomain(_Expressions):
         if type(width) is not int or width not in (1, 2, 4, 8):
             raise GuardFailure("INVALID_MEMORY_ARGUMENT")
         address = self.expression(self.access["offset"])
-        predicates = self.predicates(self.access.get("mask"))
+        predicates = [(node[0], self.expression(node[1]), self.expression(node[2]),
+                       self.bits(node[3])) if node[0] != "false" else ("false", None, None, 0)
+                      for node in self._conjuncts(self.access.get("mask"))]
         self.check_pointers(pointer, self.access.get("pointer_checks", ()))
         # Only trim the domain after checking all source intermediates and
         # pointers. Keep stride gaps in the conservative alias interval.
@@ -697,12 +688,11 @@ class ByteDomain(_Expressions):
                 # [0, min(limit, trip_count * tile)); padded K lanes are not
                 # part of the memory footprint. Keep all arithmetic checks
                 # above, and do not approximate non-unit/gapped recurrences.
-                loop_positions = {value[0] for value in self.loop_axes.values()}
-                grids = [axis for axis in nonzero if axis < 3 or axis in loop_positions]
-                locals_ = [axis for axis in nonzero if 3 <= axis < 3 + len(self.shape)]
-                if len(grids) != 1 or len(locals_) != 1:
+                locals_ = range(3, 3 + len(self.shape))
+                loops = range(locals_.stop, locals_.stop + len(self.loop_axes))
+                g, local = nonzero if nonzero[1] in locals_ else reversed(nonzero)
+                if local not in locals_ or (g >= 3 and g not in loops):
                     continue
-                g, local = grids[0], locals_[0]
                 block = self.full[local]
                 if (index.coefficients[g] != block or index.coefficients[local] != 1
                         or address.coefficients[g] != address.coefficients[local] * block):
@@ -1000,8 +990,9 @@ def check_guard(guard, arguments, grid, factor):
                 raise GuardFailure("INVALID_GUARD_SCHEMA")
         elif not guard.get("accesses"):
             raise GuardFailure("INVALID_GUARD_SCHEMA")
-        grid = _grid(grid)
-        if any(n == 0 for n in grid):
+        if not isinstance(arguments, _BoundArguments):
+            grid = _grid(grid)
+        if 0 in grid:
             return False, "EMPTY_GRID"
         bounds = {}
         _check_request(guard, arguments, grid, factor, bounds)
@@ -1128,7 +1119,7 @@ class RuntimeGuard:
     def __call__(self, arguments, grid):
         try:
             grid = _grid(grid)
-            if any(x == 0 for x in grid):
+            if 0 in grid:
                 return False, "EMPTY_GRID"
         except (GuardFailure, IndexError, KeyError, TypeError, OverflowError) as error:
             return False, str(error)

@@ -1006,3 +1006,31 @@ def test_bound_splits_do_not_cache_rectangularity_or_arguments():
     assert guard([4096, 4], (5, 1, 1)) == (False, 'NON_RECTANGULAR_PROGRAM_SPLIT')
     assert guard([4096, 1 << 62], (4, 1, 1)) == (False, 'INDEX_OVERFLOW')
     assert guard([8192, 8], (8, 1, 1)) == (True, 'PROVEN_AT_RUNTIME')
+
+
+def test_mask_conjunctions_preserve_each_obligation_and_first_error():
+    zero = ['const', 0, 32]
+    valid = ['slt', zero, ['const', 1, 32], 32]
+    unknown = ['unknown']
+    access = dict(root=0, bytes=4, write=False, shape=[], mask=['and', valid, unknown], offset=zero, pointer_checks=[])
+    spec = _guard_spec(2, [access])
+
+    def check(reason):
+        expected = reason == 'PROVEN_AT_RUNTIME', reason
+        args, grid = [4096], (2, 1, 1)
+        assert guard_module.check_guard(spec, args, grid, 2) == guard_module.RuntimeGuard(spec, 2)(args,
+                                                                                                   grid) == expected
+
+    check('PROVEN_AT_RUNTIME')
+    spec['require_full_masks'] = True
+    check('CV_FULL_TILE_MASK_NOT_PROVEN')
+    invalid = ['slt', zero, ['arg', False, 32], 32]
+    access['mask'] = ['and', invalid, unknown]
+    check('INVALID_ARGUMENT_INDEX')
+    access['mask'] = ['and', unknown, invalid]
+    check('CV_FULL_TILE_MASK_NOT_PROVEN')
+    access['mask'] = ['and', valid, valid]
+    domain = guard_module.ByteDomain([], (2, 1, 1), access)
+    domain.budget = 3
+    with pytest.raises(guard_module.GuardFailure, match='ANALYSIS_BUDGET_EXCEEDED'):
+        domain.require_full_mask(access['mask'])
