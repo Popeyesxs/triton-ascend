@@ -412,7 +412,8 @@ def test_guard_schemas_preserve_alias_overflow_and_cache_invalidation(version):
 
 
 @pytest.mark.parametrize('version', [2, 3])
-def test_cv_effect_proof_keeps_both_reduction_axes_and_padding(version):
+@pytest.mark.parametrize('order', [(0, 1), (1, 0)])
+def test_cv_effect_proof_keeps_both_reduction_axes_and_padding(version, order):
     row, column = ['coord', 0, 32, 32], ['coord', 1, 32, 32]
     offset = [
         'addi', 64, ['muli', 64, ['pid', 0, 32], ['const', 4096, 64]],
@@ -422,16 +423,34 @@ def test_cv_effect_proof_keeps_both_reduction_axes_and_padding(version):
         dict(root=i, bytes=4, write=bool(i), mask=None, offset=offset, shape=[32, 32], pointer_checks=[], loops=[],
              volatile=False, device_address=False) for i in range(2)
     ]
-    accesses[0]['mask'] = ['slt', row, ['arg', 2, 32], 32]
     spec = _guard_spec(version, accesses)
     spec.update(
         require_same_fractal_bounds=True,
-        cv_mask_contract=dict(version=1, inputs=[dict(access=0, operand=i, axes=[0, 1]) for i in range(2)],
-                              outputs=[1]))
+        cv_mask_contract=dict(version=1, inputs=[dict(access=0, operand=i, axes=[0, 1]) for i in order], outputs=[1]))
     for limit, expected in [(32, (True, 'PROVEN_AT_RUNTIME')), (31, (False, 'CV_BATCH_REDUCTION_MASK_NOT_PROVEN')),
                             (24, (False, 'CV_BATCH_PADDING_NOT_PROVEN'))]:
-        assert guard_module.check_guard(spec, [1 << 20, 1 << 30, limit], (2, 1, 1), 2) == expected
+        for coord in (row, column):
+            accesses[0]['mask'] = ['slt', coord, ['arg', 2, 32], 32]
+            assert guard_module.static_cv_mask_refusal(spec) is None
+            assert guard_module.check_guard(spec, [1 << 20, 1 << 30, limit], (2, 1, 1), 2) == expected
+            accesses[0]['mask'] = ['slt', coord, ['const', limit, 32], 32]
+            assert guard_module.static_cv_mask_refusal(spec) == (None if expected[0] else expected[1])
+            assert guard_module.check_guard(spec, [1 << 20, 1 << 30], (2, 1, 1), 2) == expected
+    # For A @ A.T, both reduction obligations refer to the column.
+    spec['cv_mask_contract']['inputs'][order.index(1)]['axes'] = [1, 0]
+    accesses[0]['mask'] = ['slt', row, ['const', 31, 32], 32]
+    assert guard_module.static_cv_mask_refusal(spec) is None
+    assert guard_module.check_guard(spec, [1 << 20, 1 << 30], (2, 1, 1), 2) == (True, 'PROVEN_AT_RUNTIME')
+
+    # The shared prefix still counts towards padding, K and interval budgets.
+    leaf = ['slt', row, ['const', 32, 32], 32]
+    mask = ['and', ['and', leaf, leaf], leaf]
+    for _ in range(6):
+        mask = ['and', mask, mask]
+    accesses[0]['mask'] = mask
+    assert guard_module.check_guard(spec, [1 << 20, 1 << 30], (2, 1, 1), 2) == (False, 'ANALYSIS_BUDGET_EXCEEDED')
     if version == 3:
+        accesses[0]['mask'] = None
         spec['obligations'][1]['rule'] = 'ShareInvariantLoad'
         assert guard_module.check_guard(spec, [1 << 20, 1 << 30, 32], (2, 1, 1), 2) == (False, 'INVALID_EFFECT_PROOF')
 

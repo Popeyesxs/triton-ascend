@@ -232,6 +232,16 @@ class Domain:
         return address.offset, end
 
 
+def _cv_padding_incomplete(shape, active, width):
+    quantum = min(16, 32 // width)
+    return any(n == 0 or (n + quantum - 1) // quantum != (full + quantum - 1) // quantum
+               for n, full in zip(active, shape))
+
+
+def _cv_reduction_incomplete(shape, active, axes):
+    return any(active[axis] < shape[axis] for axis in axes)
+
+
 class ByteDomain:
 
     def __init__(self, arguments, grid, access):
@@ -497,7 +507,27 @@ class ByteDomain:
         # This also implies the 16-row NZ allocation extent is unchanged.
         # Keep both axes constrained; the physical layout alone is not enough
         # to prove the zero-filled reduction lanes of a transposed operand.
-        quantum = (min(16, 32 // width), ) * 2
+        before = self.budget
+        active = self._cv_prefix(mask, reason)
+        if _cv_padding_incomplete(self.shape, active, width):
+            raise GuardFailure(reason)
+        return active, before - self.budget
+
+    def _cv_limit(self, node, lhs, rhs, reason):
+        if node[0] == "ult":
+            for value in (lhs, rhs):
+                checked(*value.bounds(self.full), self.bits(node[3]), unsigned=True)
+        delta = lhs.add(rhs, -1)
+        local = delta.coefficients[3:5]
+        axes = [axis for axis, stride in enumerate(local) if stride]
+        if len(axes) != 1 or local[axes[0]] != 1:
+            raise GuardFailure(reason)
+        counts = list(self.full)
+        counts[3:5] = [1, 1]
+        _, highest_offset = delta.bounds(counts)
+        return axes[0], max(0, -highest_offset)
+
+    def _cv_prefix(self, mask, reason, reduction=()):
         active = list(self.shape)
 
         def prefix(node):
@@ -520,28 +550,18 @@ class ByteDomain:
                 except GuardFailure:
                     raise GuardFailure(reason)
                 return
-            if node[0] == "ult":
-                for value in (lhs, rhs):
-                    checked(*value.bounds(self.full), self.bits(node[3]), unsigned=True)
-            delta = lhs.add(rhs, -1)
-            local = delta.coefficients[3:5]
-            axes = [axis for axis, stride in enumerate(local) if stride]
-            if len(axes) != 1 or local[axes[0]] != 1:
+            axis, limit = self._cv_limit(node, lhs, rhs, reason)
+            active[axis] = min(active[axis], limit)
+            if axis in reduction and active[axis] < self.shape[axis]:
                 raise GuardFailure(reason)
-            counts = list(self.full)
-            counts[3:5] = [1, 1]
-            _, highest_offset = delta.bounds(counts)
-            axis = axes[0]
-            active[axis] = max(0, min(active[axis], -highest_offset))
 
         prefix(mask)
         for value, bits in self.checks:
             checked(*value.bounds(self.full), bits)
-        if any(n == 0 or (n + q - 1) // q != (full + q - 1) // q for n, full, q in zip(active, self.shape, quantum)):
-            raise GuardFailure(reason)
+        return active
 
-    def require_full_axes(self, axes):
-        if axes == []:
+    def require_full_axes(self, axes, prefix=None):
+        if not axes:
             return  # Auxiliary rank-one accesses are not dot reduction inputs.
         if len(self.shape) != 2 or not all(type(axis) is int and axis in (0, 1) for axis in axes):
             raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
@@ -550,38 +570,15 @@ class ByteDomain:
             return
         reason = "CV_BATCH_REDUCTION_MASK_NOT_PROVEN"
 
-        def prove(node):
-            if node is None or node == ["true"]:
-                return
-            if not isinstance(node, list) or not node:
-                raise GuardFailure(reason)
-            if node[0] == "and" and len(node) == 3:
-                prove(node[1])
-                prove(node[2])
-                return
-            if node[0] not in ("slt", "ult") or len(node) != 4:
-                raise GuardFailure(reason)
-            lhs, rhs = self.expression(node[1]), self.expression(node[2])
-            if node[0] == "slt" and lhs.uniform and lhs.offset == -1:
-                try:
-                    self.require_full_mask(node)
-                except GuardFailure:
-                    raise GuardFailure(reason)
-                return
-            delta = lhs.add(rhs, -1)
-            local = delta.coefficients[3:5]
-            touched = [axis for axis, stride in enumerate(local) if stride]
-            if len(touched) != 1 or local[touched[0]] != 1:
-                raise GuardFailure(reason)
-            if node[0] == "ult":
-                for value in (lhs, rhs):
-                    checked(*value.bounds(self.full), self.bits(node[3]), unsigned=True)
-            if touched[0] in axes and delta.bounds(self.full)[1] >= 0:
-                raise GuardFailure(reason)
-
-        prove(mask)
-        for value, bits in self.checks:
-            checked(*value.bounds(self.full), bits)
+        # Reuse the untrimmed padding proof, charging both obligations.
+        # A short budget needs the original order of predicate failures.
+        if prefix is None or self.budget < prefix[1]:
+            self._cv_prefix(mask, reason, axes)
+            return
+        active, cost = prefix
+        self.budget -= cost
+        if _cv_reduction_incomplete(self.shape, active, axes):
+            raise GuardFailure(reason)
 
     def interval(self, pointer):
         if any(count == 0 for count in self.loop_counts):
@@ -761,6 +758,15 @@ def check_layout_guards(guard, arguments, grid, factor):
             checked(pointer + lo, pointer + hi + layout["bytes"] - 1, 64, unsigned=True)
 
 
+def _cv_reduction_axes(inputs):
+    # One load can feed both operands. Keep all K axes in load coordinates.
+    axes = {}
+    for item in inputs:
+        axis = item["axes"][1 if item["operand"] == 0 else 0]
+        axes.setdefault(item["access"], set()).add(axis)
+    return axes
+
+
 def static_cv_mask_refusal(guard):
     """Reject a provably ineligible constant prefix before backend compilation.
 
@@ -772,7 +778,7 @@ def static_cv_mask_refusal(guard):
     if guard.get("require_same_fractal_bounds") is not True:
         return None
     inputs = guard.get("cv_mask_contract", {}).get("inputs", [])
-    reduction_axes = {item["access"]: item["axes"][1 if item["operand"] == 0 else 0] for item in inputs}
+    reduction_axes = _cv_reduction_axes(inputs)
     for aid, access in enumerate(guard.get("accesses", [])):
         shape, width = access.get("shape", []), access.get("bytes")
         if access.get("write") or len(shape) != 2 or width not in (2, 4):
@@ -804,25 +810,15 @@ def static_cv_mask_refusal(guard):
             try:
                 domain = ByteDomain([], (1, 1, 1), {"shape": shape})
                 lhs, rhs = domain.expression(mask[1]), domain.expression(mask[2])
-                delta = lhs.add(rhs, -1)
                 for value, bits in domain.checks:
                     checked(*value.bounds(domain.full), bits)
-                if mask[0] == "ult":
-                    for value in (lhs, rhs):
-                        checked(*value.bounds(domain.full), domain.bits(mask[3]), unsigned=True)
-                local = delta.coefficients[3:5]
-                axes = [axis for axis, coefficient in enumerate(local) if coefficient]
-                if len(axes) == 1 and local[axes[0]] == 1 and not any(delta.coefficients[:3]):
-                    axis = axes[0]
-                    active[axis] = max(0, min(active[axis], -delta.offset))
+                axis, limit = domain._cv_limit(mask, lhs, rhs, "CV_BATCH_PADDING_NOT_PROVEN")
+                active[axis] = min(active[axis], limit)
             except (GuardFailure, KeyError, IndexError, TypeError, OverflowError):
                 continue
-        quantum = min(16, 32 // width)
-        if any(n == 0 or (n + quantum - 1) // quantum != (full + quantum - 1) // quantum
-               for n, full in zip(active, shape)):
+        if _cv_padding_incomplete(shape, active, width):
             return "CV_BATCH_PADDING_NOT_PROVEN"
-        reduction = reduction_axes.get(aid)
-        if reduction is not None and active[reduction] < shape[reduction]:
+        if _cv_reduction_incomplete(shape, active, reduction_axes.get(aid, ())):
             return "CV_BATCH_REDUCTION_MASK_NOT_PROVEN"
     return None
 
@@ -882,20 +878,12 @@ def _cv_requirements(guard):
             raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
         if {x.get("operand") for x in cv_contract["inputs"]} != {0, 1}:
             raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-        input_axes = {}
         for item in cv_contract["inputs"]:
-            aid, operand, axes = item.get("access"), item["operand"], item.get("axes")
+            aid, axes = item.get("access"), item.get("axes")
             if (type(aid) is not int or not 0 <= aid < len(guard["accesses"]) or type(axes) is not list
                     or sorted(axes) != [0, 1] or guard["accesses"][aid]["write"]):
                 raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-            # One load can legally supply both dot operands (A @ A.T).
-            # Keep every reduction-axis obligation in original load
-            # coordinates; overwriting the first operand's axis could
-            # incorrectly admit a masked K dimension on that operand.
-            reduction_axis = axes[1] if operand == 0 else axes[0]
-            input_axes.setdefault(aid, [])
-            if reduction_axis not in input_axes[aid]:
-                input_axes[aid].append(reduction_axis)
+        input_axes = _cv_reduction_axes(cv_contract["inputs"])
         if (any(
                 type(aid) is not int or not 0 <= aid < len(guard["accesses"]) or not guard["accesses"][aid]["write"]
                 for aid in cv_contract["outputs"])):
@@ -973,8 +961,8 @@ def _check_byte_accesses(guard, arguments, grid):
         if full_masks:
             domain.require_full_mask(access.get("mask"))
         if same_bounds:
-            domain.require_same_fractal_bounds()
-            domain.require_full_axes(input_axes.get(identity, []))
+            prefix = domain.require_same_fractal_bounds()
+            domain.require_full_axes(input_axes.get(identity, ()), prefix)
         interval = domain.interval(pointer)
         if interval is not None:
             ranges.append(interval)
