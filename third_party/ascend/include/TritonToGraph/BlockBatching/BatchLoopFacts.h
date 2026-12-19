@@ -9,9 +9,10 @@ namespace mlir::triton::cfg {
 struct BatchLoopFact {
   unsigned id = 0;
   unsigned bits = 0;
-  ArrayAttr lower, upper, step;
+  Value lower, upper, step;
   // Unknown iter_args conservatively prevent reassociation.
   bool carriesValues = true;
+  std::shared_ptr<BatchProjection> projection;
 };
 
 } // namespace mlir::triton::cfg

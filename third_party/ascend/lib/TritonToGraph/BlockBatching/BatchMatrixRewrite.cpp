@@ -27,8 +27,9 @@ bool isSelectedProgramDivision(Operation *op, int axis) {
   return pid && static_cast<int>(pid.getAxis()) == axis;
 }
 
-auto coordinateProjection(ArrayAttr expr, unsigned rank, unsigned &budget) {
-  return BatchAffineForm::fromExpr(expr, budget, kAddressLeaves,
+auto coordinateProjection(const BatchProjection &ir, Value expr, unsigned rank,
+                          unsigned &budget) {
+  return BatchAffineForm::fromExpr(ir, expr, budget, kAddressLeaves,
                                    BatchAffineForm::Profile::Coordinates, rank);
 }
 
@@ -96,9 +97,10 @@ using A = llvm::json::Array;
 // This is an eligibility proof, distinct from the conservative byte-domain
 // proof (which may ignore unknown masks). Never admit a data-loaded predicate
 // merely because ignoring it gives an in-bounds rectangular memory footprint.
-bool structuredMaskExpr(ArrayAttr expr, bool allowUniformInduction) {
-  return expr && !guard::contains(expr, "unknown") &&
-         (allowUniformInduction || !guard::contains(expr, "iv"));
+bool structuredMaskExpr(const BatchProjection &ir, Value expr,
+                        bool allowUniformInduction) {
+  auto uses = ir.uses(expr);
+  return expr && !uses.unknown && (allowUniformInduction || !uses.induction);
 }
 
 // The byte-domain summary deliberately ignores predicates it cannot use to
@@ -140,22 +142,25 @@ bool structuredControlMask(Value value, triton::FuncOp function,
 // First masked batch-MMA contract: a conjunction of rectangular upper bounds,
 // identical for all lanes of the merged program axis. Ragged per-batch bounds
 // need a different memory lowering and are deliberately not inferred here.
-bool rectangularBatchMask(ArrayAttr expr, unsigned rank) {
-  if (!expr || guard::op(expr) == "true" || guard::op(expr) == "false")
+bool rectangularBatchMask(const BatchProjection &ir, Value expr,
+                          unsigned rank) {
+  if (!expr || literal(expr))
     return true;
-  if (guard::op(expr) == "and")
-    return rectangularBatchMask(guard::input(expr), rank) &&
-           rectangularBatchMask(guard::input(expr, 1), rank);
-  if (guard::op(expr) != "slt" && guard::op(expr) != "ult")
+  if (auto both = expr.getDefiningOp<arith::AndIOp>())
+    return rectangularBatchMask(ir, both.getLhs(), rank) &&
+           rectangularBatchMask(ir, both.getRhs(), rank);
+  auto cmp = expr.getDefiningOp<arith::CmpIOp>();
+  using P = arith::CmpIPredicate;
+  if (!cmp || (cmp.getPredicate() != P::slt && cmp.getPredicate() != P::ult))
     return false;
   // The canonical -1 < coordinate lower bound must be true on the full
   // original box, as checked by the existing byte-domain contract. It is
   // never used to shorten a prefix or to remove the source load mask.
   bool nonnegative =
-      guard::op(expr) == "slt" && guard::isLiteral(guard::input(expr), -1);
+      cmp.getPredicate() == P::slt && literal(cmp.getLhs()) == -1;
   unsigned budget = 4096;
-  auto left = coordinateProjection(guard::input(expr), rank, budget);
-  auto right = coordinateProjection(guard::input(expr, 1), rank, budget);
+  auto left = coordinateProjection(ir, cmp.getLhs(), rank, budget);
+  auto right = coordinateProjection(ir, cmp.getRhs(), rank, budget);
   if (nonnegative)
     std::swap(left, right);
   if (!left || !right || !right->terms.empty())
@@ -383,7 +388,8 @@ FailureOr<StringRef> MatrixLanes::transposeLoad(triton::LoadOp load, Value ptr,
     return StringRef("CV_BATCH_LOAD_ACCESS_MISSING");
   const auto &fact = workspace.facts->access(id->second);
   unsigned budget = 4096;
-  auto projection = coordinateProjection(fact.byteOffset, 1, budget);
+  auto projection = coordinateProjection(workspace.facts->projection(),
+                                         fact.byteOffset, 1, budget);
   if (!projection || !projection->lookup({"coord", 0, 0}).is(fact.bytes))
     return StringRef{};
   Location loc = load.getLoc();
@@ -459,7 +465,8 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
     if (!mask || constantTrueMask(mask))
       continue;
     diagnosticOp = op;
-    if (!structuredMaskExpr(fact.mask, cvControlFlow)) {
+    if (!structuredMaskExpr(workspace.facts->projection(), fact.mask,
+                            cvControlFlow)) {
       unsigned budget = 1024;
       if (!cvControlFlow ||
           !structuredControlMask(mask, function, workspace, budget))
@@ -606,14 +613,9 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
       matrix.periods[op] = period.getInt();
     }
     for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
-      if (!guard::all(fact.mask,
-                      [&](ArrayAttr item) {
-                        StringRef name = guard::op(item);
-                        return (name != "pid" && name != "pid_div" &&
-                                name != "pid_rem") ||
-                               guard::number(item) != axis;
-                      }) ||
-          !rectangularBatchMask(fact.mask, fact.shape.size())) {
+      auto &ir = workspace.facts->projection();
+      if (ir.uses(fact.mask).usesProgram(axis) ||
+          !rectangularBatchMask(ir, fact.mask, fact.shape.size())) {
         diagnosticOp = workspace.sourceAccesses()[id];
         return reject("CV_BATCH_MASK_RECTANGLE_NOT_PROVEN");
       }

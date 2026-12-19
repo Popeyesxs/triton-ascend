@@ -7,22 +7,24 @@
 namespace mlir::triton::cfg {
 unsigned getBatchIndexBitWidth(ModuleOp module);
 class BatchAnalyzer {
-  using E = ArrayAttr;
+  using E = Value;
   using Axes = SmallVector<E>;
   struct Pointer {
     int root = -1;
     E offset;
     SmallVector<E> checks;
-    void shift(E change, StringRef kind = "addi");
+    void shift(BatchProjection &, E change, bool subtract = false);
     explicit operator bool() const { return root >= 0; }
   };
   triton::FuncOp function;
   BatchRewriteWorkspace &workspace;
+  std::shared_ptr<BatchProjection> storage;
+  BatchProjection &ir;
   unsigned indexBits, budget = 1024;
   bool scalarBounds = false, allowDeviceAddress = false,
        normalizedPointer = false, pointerRecurrences = false;
   E constant(int64_t value, unsigned bits = 64) {
-    return guard::leaf(function.getContext(), "const", value, bits);
+    return ir.constant(value, bits);
   }
   bool spend(Value);
   void fail(Value, llvm::StringRef);
@@ -57,7 +59,9 @@ public:
   Operation *operation = nullptr;
   BatchAnalyzer(triton::FuncOp function, unsigned indexBits,
                 BatchRewriteWorkspace &workspace)
-      : function(function), workspace(workspace), indexBits(indexBits) {}
+      : function(function), workspace(workspace),
+        storage(std::make_shared<BatchProjection>(function.getContext())),
+        ir(*storage), indexBits(indexBits) {}
   BatchResult<std::shared_ptr<const BatchFacts>>
   collect(bool pointerRecurrences, Operation *fallbackLocation);
   LogicalResult analyzeVariation(int axis);

@@ -573,8 +573,8 @@ bool BatchRewrite::acceptPlan(BatchStrategy strategy,
     const auto &fact = workspace.facts->access(layout.accessID);
     layout.controlFlowIndependent =
         isa<triton::FuncOp>(source->getParentOp()) && !fact.deviceAddress &&
-        fact.byteOffset && !guard::contains(fact.byteOffset, "unknown") &&
-        !guard::contains(fact.mask, "unknown");
+        fact.byteOffset &&
+        !workspace.facts->projection().uses(fact.mask).unknown;
     llvm::raw_string_ostream stream(layout.location);
     source->getLoc().print(stream);
   }

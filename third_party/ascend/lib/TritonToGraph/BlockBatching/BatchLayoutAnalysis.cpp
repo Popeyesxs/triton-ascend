@@ -12,22 +12,22 @@
 #include <utility>
 namespace mlir::triton::cfg {
 namespace {
-using Forms = DenseMap<ArrayAttr, std::optional<BatchAffineForm>>;
-const BatchAffineForm *lookup(Forms &forms, ArrayAttr e,
+using Forms = DenseMap<Value, std::optional<BatchAffineForm>>;
+const BatchAffineForm *lookup(const BatchProjection &ir, Forms &forms, Value e,
                               BatchAffineForm::Profile profile) {
   auto [it, fresh] = forms.try_emplace(e);
   if (fresh) {
     bool address = profile == BatchAffineForm::Profile::Parameter;
     unsigned budget = address ? 512 : 256;
     it->second = BatchAffineForm::fromExpr(
-        e, budget,
+        ir, e, budget,
         address ? ArrayRef<StringLiteral>(kAddressLeaves)
                 : ArrayRef<StringLiteral>(kBatchLoopLeaves),
         profile);
   }
   return it->second ? &*it->second : nullptr;
 }
-using E = ArrayAttr;
+using E = Value;
 using Key = BatchAffineForm::Key;
 using Bridge = BatchLayoutPlan::Bridge;
 bool leadingAxes(ArrayRef<int64_t> axes) {
@@ -40,12 +40,13 @@ bool leadingAxes(ArrayRef<int64_t> axes) {
 // from layout matching only when exact affine algebra proves it redundant.
 // The original access mask and its no-wrap guard remain unchanged; arbitrary
 // scalar parameters, induction variables and negative origins are not proven.
-bool redundantNonnegativeBound(E predicate) {
-  if (guard::op(predicate) != "slt" ||
-      !guard::isLiteral(guard::input(predicate), -1))
+bool redundantNonnegativeBound(const BatchProjection &ir, E predicate) {
+  auto cmp = predicate.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
+      literal(cmp.getLhs()) != -1)
     return false;
   unsigned budget = 256;
-  auto form = BatchAffineForm::fromExpr(guard::input(predicate, 1), budget,
+  auto form = BatchAffineForm::fromExpr(ir, cmp.getRhs(), budget,
                                         {"pid", "coord", "grid"},
                                         BatchAffineForm::Profile::Integer);
   return form && form->offset.constant >= 0 &&
@@ -53,36 +54,14 @@ bool redundantNonnegativeBound(E predicate) {
            return term.second.constant >= 0;
          });
 }
-void conjuncts(E mask, SmallVectorImpl<E> &out) {
+void conjuncts(const BatchProjection &ir, E mask, SmallVectorImpl<E> &out) {
   if (!mask)
     return;
-  if (guard::op(mask) == "and") {
-    conjuncts(guard::input(mask), out);
-    conjuncts(guard::input(mask, 1), out);
-  } else if (!redundantNonnegativeBound(mask))
+  if (auto both = mask.getDefiningOp<arith::AndIOp>()) {
+    conjuncts(ir, both.getLhs(), out);
+    conjuncts(ir, both.getRhs(), out);
+  } else if (!redundantNonnegativeBound(ir, mask))
     out.push_back(mask);
-}
-bool rangeGroup(E e, ArrayRef<int64_t> axes) {
-  if (!e)
-    return true;
-  if (guard::tag(e) == "range") {
-    SmallVector<int64_t> ids;
-    guard::all(e, [&](ArrayAttr item) {
-      if (guard::tag(item) != "coord")
-        return true;
-      int64_t id = guard::number(item);
-      if (!llvm::is_contained(ids, id))
-        ids.push_back(id);
-      return true;
-    });
-    llvm::sort(ids);
-    return ArrayRef<int64_t>(ids) == axes;
-  }
-  if (guard::op(e) == "coord")
-    return false;
-  return llvm::all_of(e, [&](Attribute field) {
-    return rangeGroup(dyn_cast<ArrayAttr>(field), axes);
-  });
 }
 // A bound on a coordinate, before byte scaling, associates that coordinate's
 // local projections with the selected program direction. It excludes all
@@ -90,12 +69,15 @@ bool rangeGroup(E e, ArrayRef<int64_t> axes) {
 bool bindProgramDirection(Forms &directions, E predicate,
                           const BatchFacts::Access &fact, BatchLayoutPlan &plan,
                           SmallVectorImpl<int64_t> &weights) {
-  if (guard::op(predicate) != "slt" ||
-      guard::contains(guard::input(predicate, 1), "coord") ||
-      guard::contains(guard::input(predicate, 1), "pid"))
+  auto &ir = *plan.projection;
+  auto cmp = predicate.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt)
     return false;
-  auto *form = lookup(directions, guard::input(predicate),
-                      BatchAffineForm::Profile::Integer);
+  auto upper = ir.uses(cmp.getRhs());
+  if (upper.coordinates || upper.programs)
+    return false;
+  auto *form =
+      lookup(ir, directions, cmp.getLhs(), BatchAffineForm::Profile::Integer);
   if (!form)
     return false;
   SmallVector<int64_t> axes;
@@ -133,7 +115,7 @@ bool bindProgramDirection(Forms &directions, E predicate,
   plan.localAxes = std::move(axes);
   plan.tileExtent = extent;
   plan.origin = form->offset.constant;
-  plan.upper = guard::input(predicate, 1);
+  plan.upper = cmp.getRhs();
   return true;
 }
 // The last local dimension sets the byte stride. Every other local
@@ -233,6 +215,12 @@ const char *planElementLayout(const BatchFacts::Access &fact,
     plan.symbolicBridge = Bridge::Proven;
   }
   plan.linearMemoryView = simple;
+  auto &ir = *plan.projection;
+  plan.canMaterialize = simple && ir.uses(plan.upper).upper &&
+                        llvm::all_of(plan.residualMasks, [&](Value mask) {
+                          auto u = ir.uses(mask);
+                          return u.predicate && !u.usesProgram(plan.gridAxis);
+                        });
   plan.action = plan.localAxes.front() == 0 && !(rowVector && contiguous)
                     ? BatchLayoutPlan::MemoryView
                     : BatchLayoutPlan::PointwiseRegion;
@@ -245,12 +233,16 @@ const char *planAccess(Forms &directions, Forms &addresses,
                        ArrayRef<E> predicates, int64_t factor,
                        BatchLayoutPlan &plan) {
   const int axis = plan.gridAxis;
+  auto &ir = *plan.projection;
+  unsigned bit = 1u << axis;
+  auto offsetUses = ir.uses(offset);
   SmallVector<int64_t> weights;
   bool unknown = false;
   auto bound = predicates.end();
   for (auto &predicate : predicates) {
-    unknown |= guard::op(predicate) == "unknown";
-    if (guard::contains(predicate, "pid", axis)) {
+    auto uses = ir.uses(predicate);
+    unknown |= uses.unknown;
+    if (uses.programs & bit) {
       if (bound != predicates.end() ||
           !bindProgramDirection(directions, predicate, fact, plan, weights))
         unknown = true;
@@ -258,14 +250,14 @@ const char *planAccess(Forms &directions, Forms &addresses,
         bound = &predicate;
     }
   }
-  if (!guard::contains(offset, "pid", axis)) {
+  if (!(offsetUses.programs & bit)) {
     plan.maskClass = "shared";
     return "SHARED_ACCESS";
   }
   if (unknown)
     return "MASK_NOT_INTERVAL_OR_RECTANGLE";
   if (bound == predicates.end()) {
-    if (guard::contains(mask, "pid", axis))
+    if (ir.uses(mask).programs & bit)
       return "DIRECTION_UNPROVEN";
     plan.maskClass = "independent_axes";
     return "ALREADY_STRUCTURED";
@@ -274,20 +266,23 @@ const char *planAccess(Forms &directions, Forms &addresses,
   if (llvm::MulOverflow(plan.tileExtent, factor, total) ||
       total > kMaxBatchTileElements)
     return "ANALYSIS_BUDGET_EXCEEDED";
-  if (plan.localAxes.size() > 1 &&
-      !rangeGroup(guard::input(*bound), plan.localAxes))
-    return "MULTI_AXIS_PROVENANCE_UNPROVEN";
+  unsigned fused = 0;
+  for (int64_t local : plan.localAxes)
+    fused |= 1u << local;
+  if (plan.localAxes.size() > 1) {
+    auto uses = ir.uses(bound->getDefiningOp<arith::CmpIOp>().getLhs());
+    if (uses.bare || (uses.group && *uses.group != fused))
+      return "MULTI_AXIS_PROVENANCE_UNPROVEN";
+  }
   // Reject selected-axis splits before cancellation, independently of the
   // shared mathematical decomposition.
   auto *address =
-      lookup(addresses, offset, BatchAffineForm::Profile::Parameter);
+      lookup(ir, addresses, offset, BatchAffineForm::Profile::Parameter);
   // A coupled column tail with an unproved parameterized pitch cannot
   // safely fall back to a full-tile read/select/write.
-  if (!address && !leadingAxes(plan.localAxes) &&
-      guard::contains(offset, "arg"))
+  if (!address && !leadingAxes(plan.localAxes) && offsetUses.parameter)
     plan.symbolicBridge = Bridge::Unknown;
-  if (!address || guard::contains(offset, "pid_div", axis) ||
-      guard::contains(offset, "pid_rem", axis) ||
+  if (!address || (offsetUses.splits & bit) ||
       !hasStrideChain(*address, plan, weights))
     return "STRIDE_CHAIN_UNPROVEN";
 
@@ -295,22 +290,22 @@ const char *planAccess(Forms &directions, Forms &addresses,
   // constraint on a collapsed coordinate cannot be emitted as a residual.
   SmallVector<E> residual(predicates);
   residual.erase(residual.begin() + (bound - predicates.begin()));
-  for (const auto &predicate : residual)
-    for (int64_t local : plan.localAxes)
-      if (guard::contains(predicate, "coord", local))
-        return "MASK_NOT_INTERVAL_OR_RECTANGLE";
+  for (Value predicate : residual)
+    if (ir.uses(predicate).coordinates & fused)
+      return "MASK_NOT_INTERVAL_OR_RECTANGLE";
   return planElementLayout(fact, *address, std::move(residual), factor, plan);
 }
 } // namespace
 
-BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts) {
+BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts)
+    : ir(facts.projection()) {
   inputs.reserve(facts.accesses().size());
   for (const auto &fact : facts.accesses()) {
     Input input{fact, fact.byteOffset, fact.mask, {}};
     for (unsigned id : fact.loopIDs)
       std::tie(input.offset, input.mask) = normalizeBatchAccessOnLogicalAxis(
           input.offset, input.mask, *facts.findLoop(id));
-    conjuncts(input.mask, input.predicates);
+    conjuncts(ir, input.mask, input.predicates);
     inputs.push_back(std::move(input));
   }
 }
@@ -321,6 +316,7 @@ SmallVector<BatchLayoutPlan, 0> BatchLayoutPlanner::plan(int axis,
   plans.reserve(inputs.size());
   for (auto [id, input] : llvm::enumerate(inputs)) {
     auto &plan = plans.emplace_back();
+    plan.projection = &ir;
     plan.accessID = id;
     plan.gridAxis = axis;
     plan.shape = input.fact.shape;
@@ -340,20 +336,21 @@ initialBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans) {
   return results;
 }
 // Unmaterialized plans still report their candidate stride.
-static ArrayAttr reportStride(const BatchLayoutPlan &plan,
-                              const BatchLayoutResult &result) {
+static Value reportStride(const BatchLayoutPlan &plan,
+                          const BatchLayoutResult &result) {
   if (result.projection)
     return result.projection->stride;
   if (!plan.elementStride)
     return {};
-  auto *ctx = plan.upper.getContext();
+  auto &ir = *plan.projection;
   return plan.elementStride->emit(
-      [&](int64_t n) { return guard::leaf(ctx, "const", n, 64); },
+      [&](int64_t n) { return ir.constant(n); },
       [&](int64_t id, unsigned bits) {
-        return guard::wideArgument(ctx, id, bits);
+        return ir.castWidth(ir.input(BatchInput::Argument, id, bits), 64);
       },
-      [](StringRef name, E a, E b) {
-        return guard::arithmetic(name, 64, a, b);
+      [&](StringRef name, E a, E b) {
+        return name == "muli" ? ir.combine<arith::MulIOp>(a, b)
+                              : ir.combine<arith::AddIOp>(a, b);
       });
 }
 
@@ -400,7 +397,8 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
          plan.elementStride && !plan.elementStride->parameters.empty()},
         {"requires_layout_guard",
          plan.action != BatchLayoutPlan::Keep && plan.linearMemoryView},
-        {"element_stride", guardJSON(reportStride(plan, result))},
+        {"element_stride",
+         guardJSON(*plan.projection, reportStride(plan, result))},
         // A materialized view also needs absolute pointer bounds.
         {"proof_scope", result.projection ? "original_and_layout_runtime_guard"
                                           : "existing_guard_no_wrap"}});

@@ -16,42 +16,47 @@ BatchResult<BatchLogicalAxis> reject(const char *reason) {
 
 // Look through extensions only at the matched operator. Preserve the
 // original width expression for structural equality at both segment ends.
-ArrayAttr stripWidening(ArrayAttr e) {
-  while (e && (guard::op(e) == "extsi" || guard::op(e) == "extui"))
-    e = guard::input(e);
+Value stripWidening(Value e) {
+  while (e &&
+         isa_and_nonnull<arith::ExtSIOp, arith::ExtUIOp>(e.getDefiningOp()))
+    e = e.getDefiningOp()->getOperand(0);
   return e;
 }
 
-template <typename Matches>
-ArrayAttr otherOperand(ArrayAttr e, StringRef kind, Matches matches) {
-  const auto &op = stripWidening(e);
-  if (!op || guard::op(op) != kind)
+template <class Op, typename Matches>
+Value otherOperand(Value e, Matches matches) {
+  auto v = stripWidening(e);
+  auto op = v ? v.getDefiningOp<Op>() : Op{};
+  if (!op)
     return {};
-  if (matches(guard::input(op)))
-    return guard::input(op, 1);
-  return matches(guard::input(op, 1)) ? guard::input(op) : ArrayAttr{};
+  if (matches(op.getLhs()))
+    return op.getRhs();
+  return matches(op.getRhs()) ? op.getLhs() : Value{};
 }
 
 // Blocked bounds are either uniform or p*R to min((p+1)*R, cap).
 // A uniform upper bound is also legal with a per-program lower bound.
 bool hasBlockedBounds(const BatchLoopFact &loop, int axis) {
-  auto uniform = [axis](ArrayAttr v) { return guard::isLaneUniform(v, axis); };
-  auto program = [axis](ArrayAttr v) {
-    const auto &p = stripWidening(v);
-    return p && guard::op(p) == "pid" && guard::number(p) == axis;
+  auto &ir = *loop.projection;
+  auto uniform = [&](Value v) { return guard::isLaneUniform(ir, v, axis); };
+  auto program = [&](Value v) {
+    auto p = stripWidening(v);
+    return p && isa<BlockArgument>(p) &&
+           ir.binding(p).kind == BatchInput::Program &&
+           ir.binding(p).id == axis;
   };
   if (uniform(loop.lower))
     return uniform(loop.upper);
-  auto width = otherOperand(loop.lower, "muli", program);
+  auto width = otherOperand<arith::MulIOp>(loop.lower, program);
   if (!uniform(width))
     return false;
   if (uniform(loop.upper))
     return true;
-  auto end = otherOperand(loop.upper, "minsi", uniform);
+  auto end = otherOperand<arith::MinSIOp>(loop.upper, uniform);
   auto next =
-      otherOperand(end, "muli", [&](ArrayAttr v) { return width == v; });
-  auto increment = otherOperand(next, "addi", program);
-  return guard::isLiteral(stripWidening(increment), 1);
+      otherOperand<arith::MulIOp>(end, [&](Value v) { return width == v; });
+  auto increment = otherOperand<arith::AddIOp>(next, program);
+  return literal(stripWidening(increment)) == 1;
 }
 } // namespace
 
@@ -91,10 +96,11 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
   // Cyclic distribution needs exactly p*R and G*R with the same R.
   // Charge both expressions to the same budget, including rejected terms.
   unsigned budget = kBudget;
-  auto soleCoefficient = [&](ArrayAttr e,
+  auto soleCoefficient = [&](Value e,
                              StringRef kind) -> std::optional<int64_t> {
-    auto form = BatchAffineForm::fromExpr(e, budget, kBatchLoopLeaves,
-                                          BatchAffineForm::Profile::Integer);
+    auto form =
+        BatchAffineForm::fromExpr(*loop.projection, e, budget, kBatchLoopLeaves,
+                                  BatchAffineForm::Profile::Integer);
     if (!form || !form->offset.is(0) || form->terms.size() != 1)
       return std::nullopt;
     const auto &[key, coefficient] = *form->terms.begin();
@@ -109,33 +115,24 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
 
   // Cyclic batching folds F programs' rows into one shared loop, so its
   // upper bound must be uniform across lanes.
-  if (!guard::isLaneUniform(loop.upper, gridAxis))
+  if (!guard::isLaneUniform(*loop.projection, loop.upper, gridAxis))
     return reject("VARYING_LOOP_BOUND");
 
   return BatchResult<BatchLogicalAxis>::success(
       {BatchLogicalAxis::Cyclic, loop.id, gridAxis, *perProgram});
 }
 
-ArrayAttr normalizeBatchAccessOnLogicalAxis(ArrayAttr e,
-                                            const BatchLoopFact &loop) {
+Value normalizeBatchAccessOnLogicalAxis(Value e, const BatchLoopFact &loop) {
   return normalizeBatchAccessOnLogicalAxis(e, {}, loop).first;
 }
 
-std::pair<ArrayAttr, ArrayAttr>
-normalizeBatchAccessOnLogicalAxis(ArrayAttr offset, ArrayAttr mask,
+std::pair<Value, Value>
+normalizeBatchAccessOnLogicalAxis(Value offset, Value mask,
                                   const BatchLoopFact &loop) {
-  AttrTypeReplacer replacer;
-  replacer.addReplacement(
-      [&](ArrayAttr node) -> std::optional<std::pair<Attribute, WalkResult>> {
-        if (guard::tag(node) != "iv" || guard::number(node) != loop.id)
-          return std::nullopt;
-        auto shifted =
-            guard::arithmetic("addi", guard::number(node, 2), loop.lower, node);
-        return std::make_pair(shifted, WalkResult::skip());
-      });
-  auto replace = [&](ArrayAttr a) {
-    return a ? dyn_cast_or_null<ArrayAttr>(replacer.replace(a)) : ArrayAttr{};
-  };
-  return {replace(offset), replace(mask)};
+  auto &ir = *loop.projection;
+  auto iv = ir.input(BatchInput::Induction, loop.id, loop.bits);
+  IRMapping substitution;
+  substitution.map(iv, ir.combine<arith::AddIOp>(loop.lower, iv, loop.bits));
+  return {ir.remap(offset, substitution), ir.remap(mask, substitution)};
 }
 } // namespace mlir::triton::cfg

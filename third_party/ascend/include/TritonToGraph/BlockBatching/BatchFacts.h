@@ -17,23 +17,25 @@ public:
     unsigned bytes = 0;
     bool write = false;
     llvm::SmallVector<int64_t> shape;
-    ArrayAttr byteOffset, mask;
-    llvm::SmallVector<ArrayAttr> pointerChecks;
+    Value byteOffset, mask;
+    llvm::SmallVector<Value> pointerChecks;
     llvm::SmallVector<unsigned, 0> loopIDs;
     bool isVolatile = false, deviceAddress = false, normalizedPointer = false;
     int64_t cache = 0, evict = 0;
   };
   struct EffectSlot {
-    ArrayAttr offset, mask;
+    Value offset, mask;
     int64_t jointWidth = 0;
   };
   static std::optional<BatchFacts>
   createChecked(llvm::SmallVector<Access, 0> accesses,
                 llvm::SmallVector<EffectSlot, 0> slots,
-                llvm::SmallVector<BatchLoopFact, 0> loops) {
-    if (accesses.size() != slots.size())
+                llvm::SmallVector<BatchLoopFact, 0> loops,
+                std::shared_ptr<BatchProjection> projection) {
+    if (!projection || accesses.size() != slots.size())
       return std::nullopt;
     BatchFacts facts(std::move(accesses), std::move(slots), std::move(loops));
+    facts.storage = std::move(projection);
     for (unsigned i = 1; i < facts.loopFacts.size(); ++i)
       if (facts.loopFacts[i - 1].id == facts.loopFacts[i].id)
         return std::nullopt;
@@ -43,6 +45,7 @@ public:
           return std::nullopt;
     return facts;
   }
+  BatchProjection &projection() const { return *storage; }
   llvm::ArrayRef<Access> accesses() const { return accessFacts; }
   const Access &access(unsigned id) const { return accessFacts[id]; }
   llvm::ArrayRef<EffectSlot> effects() const { return effectSlots; }
@@ -64,6 +67,7 @@ private:
     llvm::sort(loopFacts,
                [](const auto &a, const auto &b) { return a.id < b.id; });
   }
+  std::shared_ptr<BatchProjection> storage;
   llvm::SmallVector<Access, 0> accessFacts;
   llvm::SmallVector<EffectSlot, 0> effectSlots;
   llvm::SmallVector<BatchLoopFact, 0> loopFacts;

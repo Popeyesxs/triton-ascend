@@ -1,0 +1,103 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+#ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_PROJECTION_H
+#define TRITON_TO_GRAPH_BLOCK_BATCHING_PROJECTION_H
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
+#include "llvm/ADT/DenseMap.h"
+#include <memory>
+#include <optional>
+namespace mlir::triton::cfg {
+// A projected scalar is an ordinary MLIR SSA value. Only block arguments
+// need a binding. The same coordinate in different shapes is a distinct input.
+struct BatchInput {
+  enum Kind {
+    Program,
+    Quotient,
+    Remainder,
+    Grid,
+    Coordinate,
+    Induction,
+    Argument,
+    Unknown
+  };
+  Kind kind;
+  int64_t id, extent;
+  StringRef name() const;
+};
+
+// Syntactic occurrences, before algebraic cancellation. One bit per axis.
+// A range group is valid only when every contributing make_range covers
+// precisely the same coordinates, with no bare coordinates outside it.
+struct BatchUses {
+  unsigned programs = 0, splits = 0, coordinates = 0, bare = 0;
+  std::optional<unsigned> group;
+  bool parameter = false, induction = false, unknown = false;
+  bool upper = true, predicate = true;
+  bool usesProgram(unsigned axis) const {
+    return (programs | splits) & (1u << axis);
+  }
+  void merge(const BatchUses &other);
+};
+
+// Own a detached scalar block for one source generation. No source Value
+// is retained. Interning preserves operand order and never folds an original
+// intermediate, whose integer width and overflow checks must reach the guard.
+class BatchProjection {
+  Block block;
+  OpBuilder builder;
+  SmallVector<BatchInput> inputs;
+  DenseMap<std::tuple<unsigned, int64_t, unsigned, int64_t>, Value> bindings;
+  DenseMap<Value, BatchUses> occurrences;
+  DenseMap<size_t, SmallVector<Operation *, 1>> operations;
+  Value record(Operation *op);
+
+public:
+  explicit BatchProjection(MLIRContext *ctx) : builder(ctx) {
+    ctx->getOrLoadDialect<arith::ArithDialect>();
+    builder.setInsertionPointToEnd(&block);
+  }
+  Value input(BatchInput::Kind kind, int64_t id, unsigned bits = 32,
+              int64_t extent = 0);
+  const BatchInput &binding(Value value) const {
+    auto arg = cast<BlockArgument>(value);
+    assert(arg.getOwner() == &block);
+    return inputs[arg.getArgNumber()];
+  }
+  BatchUses uses(Value v) const {
+    return v ? occurrences.lookup(v) : BatchUses{};
+  }
+  template <class Op, class... Args> Value make(Args &&...args) {
+    return record(builder.create<Op>(builder.getUnknownLoc(),
+                                     std::forward<Args>(args)...));
+  }
+  Value constant(int64_t n, unsigned bits = 64) {
+    return make<arith::ConstantIntOp>(n, bits);
+  }
+  Value castWidth(Value v, unsigned width, bool sign = true,
+                  bool implicit = false);
+  Value binary(Operation *source, unsigned width, Value x, Value y);
+  Value range(int64_t start, Value coordinate);
+  Value remap(Value v, IRMapping &mapping);
+  template <class Op> Value combine(Value a, Value b, unsigned bits = 64) {
+    if (!a || !b)
+      return {};
+    return make<Op>(castWidth(a, bits, true, true),
+                    castWidth(b, bits, true, true));
+  }
+};
+inline unsigned scalarBits(Value v) {
+  return v.getType().getIntOrFloatBitWidth();
+}
+inline Value sourceOperand(Value v) {
+  auto *op = v.getDefiningOp();
+  return op && op->hasAttr("batch.implicit") ? op->getOperand(0) : v;
+}
+inline std::optional<int64_t> literal(Value v) {
+  APInt n;
+  if (v && matchPattern(v, m_ConstantInt(&n)))
+    return n.getSExtValue();
+  return {};
+}
+} // namespace mlir::triton::cfg
+#endif

@@ -63,11 +63,10 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis);
 // Return null if substitution cannot be proved, including a missing lower
 // bound. Callers must not fall back to the original expression. Expressions
 // independent of this induction variable retain their original pointer.
-ArrayAttr normalizeBatchAccessOnLogicalAxis(ArrayAttr e,
-                                            const BatchLoopFact &loop);
+Value normalizeBatchAccessOnLogicalAxis(Value e, const BatchLoopFact &loop);
 // Share the substitution table between the address and its predicate.
-std::pair<ArrayAttr, ArrayAttr>
-normalizeBatchAccessOnLogicalAxis(ArrayAttr offset, ArrayAttr mask,
+std::pair<Value, Value>
+normalizeBatchAccessOnLogicalAxis(Value offset, Value mask,
                                   const BatchLoopFact &loop);
 } // namespace mlir::triton::cfg
 #endif

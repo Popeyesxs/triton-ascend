@@ -16,7 +16,7 @@
 // WRITE_ALIAS and selects the unbatched baseline. Preserve this wire format.
 //
 // Only reporting code includes this header. The fact and legality layers use
-// frozen MLIR attributes without depending on JSON.
+// owned MLIR scalar projections without depending on JSON.
 namespace mlir::triton::cfg {
 
 llvm::json::Value batchEffectsJSON(const BatchFacts &facts);
@@ -28,7 +28,7 @@ encodeBatchPendingGuard(const BatchFacts &facts,
                         llvm::ArrayRef<unsigned> terminalReads, int axis,
                         int64_t factor, const llvm::json::Object &extensions);
 
-llvm::json::Value guardJSON(ArrayAttr expr);
+llvm::json::Value guardJSON(const BatchProjection &ir, Value expr);
 
 // These five keys and their shapes predate the in-memory type refactoring;
 // changing the data types must not change the wire format.

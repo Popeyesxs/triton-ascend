@@ -12,6 +12,7 @@ add_triton_library(TritonToGraph
   BlockBatching/BatchAccessAnalysis.cpp
   BlockBatching/BatchFactsJSON.cpp
   BlockBatching/BatchRangeAnalysis.cpp
+  BlockBatching/BatchProjection.cpp
   BlockBatching/BatchAffine.cpp
   BlockBatching/BatchLoopSchedule.cpp
   BlockBatching/BatchLoopForm.cpp

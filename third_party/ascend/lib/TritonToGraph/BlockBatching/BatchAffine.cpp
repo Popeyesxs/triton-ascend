@@ -15,7 +15,7 @@ std::optional<BatchCoefficient> BatchCoefficient::divide(int64_t d) const {
 }
 
 std::optional<BatchAffineForm>
-BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
+BatchAffineForm::fromExpr(const BatchProjection &ir, Value e, unsigned &budget,
                           ArrayRef<StringLiteral> leaves, Profile profile,
                           unsigned rank) {
   const bool coordinates = profile == Profile::Coordinates;
@@ -58,24 +58,24 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
     __int128 bound;
     bool dimension, symbol;
   };
-  auto read = [&](auto &self, ArrayAttr a) -> std::optional<Term> {
+  auto read = [&](auto &self, Value a) -> std::optional<Term> {
     if (!a || !budget)
       return {};
     --budget;
     auto *ctx = a.getContext();
-    StringRef name = guard::op(a);
+    StringRef name = guard::op(ir, a);
     auto literal = [&](int64_t n) {
       return Term{getAffineConstantExpr(n, ctx), n < 0 ? -__int128(n) : n,
                   false, false};
     };
     if (name == "const")
-      return literal(coordinates ? 0 : guard::number(a));
+      return literal(coordinates ? 0 : *cfg::literal(a));
     if (llvm::is_contained(leaves, name)) {
-      int64_t id = guard::number(a);
+      int64_t id = ir.binding(a).id;
       if (coordinates && (name != "coord" || id < 0 || id >= rank))
         return literal(0);
       if (parameter && name == "arg") {
-        unsigned bits = guard::number(a, 2);
+        unsigned bits = scalarBits(a);
         if (bits != 32 && bits != 64)
           return {};
         unsigned pos = intern(symbols, std::make_pair(id, bits));
@@ -83,7 +83,7 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
       }
       int64_t divisor = 0;
       if (parameter && (name == "pid_div" || name == "pid_rem")) {
-        divisor = guard::number(a, 2);
+        divisor = ir.binding(a).extent;
         if (divisor <= 0)
           return {};
       }
@@ -106,9 +106,9 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
         return literal(0);
       unsigned scale = x->dimension ? 1 : 0;
       auto operand = guard::input(a, scale);
-      if (guard::op(operand) != "const")
+      if (!cfg::literal(operand))
         return {};
-      (scale ? y : x) = literal(guard::number(operand));
+      (scale ? y : x) = literal(*cfg::literal(operand));
     }
     auto conflict = [&] {
       return (x->dimension && y->dimension) || (x->symbol && y->symbol);

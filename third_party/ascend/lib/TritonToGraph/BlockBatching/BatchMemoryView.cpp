@@ -17,33 +17,6 @@
 #include "llvm/Support/SaveAndRestore.h"
 namespace mlir::triton::cfg {
 namespace {
-// Upper bounds must remain scalar. Rebuild only exact signed arithmetic
-// already covered by the original guard, never an unmodeled predicate.
-bool supportedUpper(ArrayAttr e) {
-  return e && guard::all(e, [](ArrayAttr a) {
-           StringRef n = guard::op(a);
-           return n == "const" || n == "arg" || n == "grid" || n == "extsi" ||
-                  n == "addi" || n == "subi" || n == "muli" || n == "minsi" ||
-                  n == "maxsi";
-         });
-}
-bool supportedPredicate(ArrayAttr e, int axis, ArrayRef<int64_t> fused) {
-  return e && guard::all(e, [&](ArrayAttr a) {
-           StringRef n = guard::op(a);
-           if (n == "coord")
-             return !llvm::is_contained(fused, guard::number(a));
-           if (n == "pid" || n == "pid_div" || n == "pid_rem")
-             return guard::number(a) != axis;
-           return n != "unknown" && n != "iv" && n != "extui" &&
-                  n != "trunci" && n != "ult";
-         });
-}
-bool canMaterialize(const BatchLayoutPlan &plan, int axis) {
-  return plan.linearMemoryView && supportedUpper(plan.upper) &&
-         llvm::all_of(plan.residualMasks, [&](ArrayAttr mask) {
-           return supportedPredicate(mask, axis, plan.localAxes);
-         });
-}
 // The same closed map covers [N] and [M, N]. Only the final contiguous
 // dimension is widened; other dimensions and scalar row origins are kept.
 bool pointwiseTile(const BatchLayoutPlan &plan) {
@@ -58,18 +31,18 @@ Value BatchMemoryRewriter::constant(int64_t n) {
 Value BatchMemoryRewriter::wide(Value value) {
   return castBatchAddressI64(r, loc, value);
 }
-Value BatchMemoryRewriter::expression(ArrayAttr e) {
+Value BatchMemoryRewriter::expression(Value e) {
   if (!e)
     return {};
-  StringRef name = guard::op(e);
+  StringRef name = guard::op(*projection, e);
   if (name == "true" || name == "false")
     return r.create<arith::ConstantIntOp>(loc, name == "true", 1);
   if (name == "extsi")
     return expression(guard::input(e));
   if (name == "const")
-    return constant(guard::number(e));
+    return constant(*literal(e));
   if (name == "arg" || name == "grid") {
-    uint64_t id = guard::number(e);
+    uint64_t id = projection->binding(e).id;
     if (name == "grid")
       return id < 3 && originalArgs + id < function.getNumArguments()
                  ? wide(function.getArgument(originalArgs + id))
@@ -77,27 +50,27 @@ Value BatchMemoryRewriter::expression(ArrayAttr e) {
     return id < originalArgs ? wide(function.getArgument(id)) : Value{};
   }
   if (name == "pid" || name == "pid_div" || name == "pid_rem") {
-    uint64_t axis = guard::number(e);
+    uint64_t axis = projection->binding(e).id;
     if (axis >= 3)
       return {};
     Value pid = wide(r.create<triton::GetProgramIdOp>(
         loc, static_cast<triton::ProgramIDDim>(axis)));
     if (name == "pid")
       return pid;
-    if (guard::number(e, 2) <= 0)
+    if (projection->binding(e).extent <= 0)
       return {};
-    Value divisor = constant(guard::number(e, 2));
+    Value divisor = constant(projection->binding(e).extent);
     if (name == "pid_div")
       return r.create<arith::DivSIOp>(loc, pid, divisor);
     return r.create<arith::RemSIOp>(loc, pid, divisor);
   }
   if (name == "iv")
-    return inductionVars.lookup(guard::number(e));
+    return inductionVars.lookup(projection->binding(e).id);
   if (name == "coord") {
-    auto axis = mappedAxis(guard::number(e));
+    auto axis = mappedAxis(projection->binding(e).id);
     return axis ? range(*axis) : Value{};
   }
-  if (e.size() != 4 && name != "and")
+  if (!e.getDefiningOp() || e.getDefiningOp()->getNumOperands() != 2)
     return {};
   Value a = expression(guard::input(e)), b = expression(guard::input(e, 1));
   return binary(name, a, b);
@@ -175,21 +148,14 @@ std::optional<unsigned> BatchMemoryRewriter::mappedAxis(int64_t id) const {
   return static_cast<unsigned>(dim);
 }
 
-Value BatchMemoryRewriter::predicate(ArrayAttr expr) {
-  llvm::DenseSet<int64_t> axes;
-  auto collect = [&](int64_t id) {
-    auto axis = mappedAxis(id);
-    if (axis)
-      axes.insert(*axis);
-    return axis.has_value();
-  };
-  if (!expr || !guard::all(expr, [&](ArrayAttr a) {
-        return guard::tag(a) != "coord" || collect(guard::number(a));
-      }))
-    return {};
-  if (axes.size() != 1)
+Value BatchMemoryRewriter::predicate(Value expr) {
+  auto coordinates = projection->uses(expr).coordinates;
+  if (!llvm::isPowerOf2_32(coordinates))
     return splat(expression(expr));
-  unsigned axis = *axes.begin();
+  auto dim = mappedAxis(llvm::countr_zero(coordinates));
+  if (!dim)
+    return {};
+  unsigned axis = *dim;
   Value comparison;
   {
     llvm::SaveAndRestore<SmallVector<int64_t>> shape(targetShape,
@@ -261,7 +227,7 @@ bool BatchMemoryRewriter::proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
     if (plan.action != BatchLayoutPlan::PointwiseRegion)
       continue;
     Operation *op = accesses[plan.accessID];
-    if (!op || op->getBlock() != block || !canMaterialize(plan, axis) ||
+    if (!op || op->getBlock() != block || !plan.canMaterialize ||
         !pointwiseTile(plan))
       return false;
     if (semanticShape.empty())
@@ -385,6 +351,7 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
 
   BatchMemoryRewriter edit(function, originalArgCount);
   edit.iterationLanes = scope.iterationLanes;
+  edit.projection = &batch.facts().projection();
   if (columnRegion &&
       !edit.proveClosedRegion(plans, accesses, batch.axis(), batch.factor())) {
     for (auto &result : results)
@@ -400,7 +367,7 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
     bool materialize = result.action == BatchLayoutPlan::PointwiseRegion
                            ? columnRegion
                            : result.action == BatchLayoutPlan::MemoryView &&
-                                 canMaterialize(plan, batch.axis());
+                                 plan.canMaterialize;
     if (!materialize)
       continue;
     if (failed(edit.rewriteMemoryView(op, batch, plan, result, group)))
@@ -484,26 +451,28 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   // Compute the projected addresses and their proof together. Only the
   // runtime guard uses bytes. Keep the scalar pointer base separate from
   // the tensor offset so structured lowering can recover the strides.
-  using E = ArrayAttr;
+  auto &ir = *projection;
+  using K = BatchInput;
+  using E = Value;
   struct Term {
     Value value;
     E proof;
   };
-  auto literal = [&](int64_t n) {
-    return Term{constant(n),
-                guard::leaf(function.getContext(), "const", n, 64)};
-  };
+  auto literal = [&](int64_t n) { return Term{constant(n), ir.constant(n)}; };
   auto term = [&](E e) { return Term{expression(e), e}; };
   auto combine = [&](StringRef kind, Term a, Term b) {
     return Term{binary(kind, a.value, b.value),
-                guard::arithmetic(kind, 64, a.proof, b.proof)};
+                kind == "addi" ? ir.combine<arith::AddIOp>(a.proof, b.proof)
+                : kind == "muli"
+                    ? ir.combine<arith::MulIOp>(a.proof, b.proof)
+                    : ir.combine<arith::MinSIOp>(a.proof, b.proof)};
   };
   auto coefficient = [&](const BatchCoefficient &c) {
     return c.emit(
         literal,
         [&](int64_t id, unsigned bits) {
           return Term{wide(function.getArgument(id)),
-                      guard::wideArgument(function.getContext(), id, bits)};
+                      ir.castWidth(ir.input(K::Argument, id, bits), 64)};
         },
         combine);
   };
@@ -511,30 +480,29 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   auto mul = [&](Term a, Term b) { return combine("muli", a, b); };
   auto iv = [&](unsigned id) {
     const auto &loop = *batch.facts().findLoop(id);
-    E e = guard::leaf(function.getContext(), "iv", id, loop.bits);
+    E e = ir.input(K::Induction, id, loop.bits);
     // The cyclic runtime domain already absorbs pid*R into the IV.
     const auto &logical = batch.logicalAxis();
-    if (!guard::isLiteral(loop.lower, 0) &&
+    if (cfg::literal(loop.lower) != 0 &&
         !(logical && logical->loopID == id &&
           logical->distribution == BatchLogicalAxis::Cyclic))
-      e = guard::arithmetic("subi", 64, e, loop.lower);
+      e = ir.combine<arith::SubIOp>(e, loop.lower);
     return Term{inductionVars.lookup(id), e};
   };
   auto coordinate = [&](unsigned d) {
-    return Term{range(d), guard::leaf(function.getContext(), "coord", d, 32,
-                                      targetShape[d])};
+    return Term{range(d), ir.input(K::Coordinate, d, 32, targetShape[d])};
   };
   auto origin = [&](Term v) {
     return plan.origin ? add(v, literal(plan.origin)) : v;
   };
-  Term pid{wide(group), guard::leaf(function.getContext(), "pid", axis, 32)};
+  Term pid{wide(group), ir.input(K::Program, axis, 32)};
   Term base = mul(pid, literal(count));
   Term local = coordinate(fusedTarget);
   Term logical = origin(base), shifted = logical;
   for (auto [id, coefficient] : plan.maskInductions)
     shifted = add(
         shifted, coefficient == 1 ? iv(id) : mul(iv(id), literal(coefficient)));
-  Term grid = term(guard::leaf(function.getContext(), "grid", axis, 32));
+  Term grid = term(ir.input(K::Grid, axis, 32));
   Term endpoint = origin(mul(grid, literal(plan.tileExtent)));
   Term upper = term(plan.upper);
   if (!shifted.value || !endpoint.value || !upper.value)
@@ -555,7 +523,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
     mask = binary("and", mask, axisMask(constant(0), extent, fusedTarget));
   }
 
-  E strideProof = guard::leaf(function.getContext(), "const", 1, 64);
+  E strideProof = ir.constant(1);
   Term offset = local;
   if (!plan.elementStride->is(1)) {
     Term stride = coefficient(*plan.elementStride);
@@ -574,9 +542,13 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
         return function.emitError("invalid projected axis");
       value = coordinate(*axis);
     } else
-      value = t.kind == "iv" ? iv(t.id)
-                             : term(guard::leaf(function.getContext(), t.kind,
-                                                t.id, 32, t.divisor));
+      value = t.kind == "iv"
+                  ? iv(t.id)
+                  : term(ir.input(t.kind == "grid"      ? K::Grid
+                                  : t.kind == "pid_div" ? K::Quotient
+                                  : t.kind == "pid_rem" ? K::Remainder
+                                                        : K::Program,
+                                  t.id, 32, t.divisor));
     if (!t.coefficient.is(1))
       value = mul(value, coefficient(t.coefficient));
     Term &part = tensor ? offset : base;
@@ -594,22 +566,18 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   auto &proof = result.projection.emplace();
   proof.stride = strideProof;
   proof.shape = std::move(targetShape);
-  auto sum = [](Term x, Term y) {
-    return guard::arithmetic("addi", 64, x.proof, y.proof);
+  auto sum = [&](Term x, Term y) {
+    return ir.combine<arith::AddIOp>(x.proof, y.proof);
   };
   auto bytes = [&](E x) {
-    return guard::arithmetic(
-        "muli", 64, x,
-        guard::leaf(function.getContext(), "const", fact.bytes, 64));
+    return ir.combine<arith::MulIOp>(x, ir.constant(fact.bytes));
   };
   proof.byteBase = bytes(base.proof);
   proof.byteOffset = bytes(sum(base, offset));
-  proof.checks = {logical.proof,
-                  sum(logical, local),
-                  endpoint.proof,
-                  guard::arithmetic("minsi", 64, upper.proof, endpoint.proof),
-                  base.proof,
-                  offset.proof};
+  proof.checks = {
+      logical.proof,  sum(logical, local),
+      endpoint.proof, ir.combine<arith::MinSIOp>(upper.proof, endpoint.proof),
+      base.proof,     offset.proof};
   if (moves)
     proof.checks.push_back(sum(shifted, local));
   result.rewritten = true;

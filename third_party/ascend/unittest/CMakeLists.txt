@@ -36,7 +36,7 @@ add_triton_ut(
 add_triton_ut(
   NAME TestAscendBatchRewriteWorkspace
   SRCS BlockBatching/WorkspaceTest.cpp
-  LIBS MLIRIR
+  LIBS MLIRArithDialect MLIRIR
 )
 
 # Standalone contract tests supply their own main, also in release builds.
@@ -62,7 +62,8 @@ add_executable(TestAscendBatchAffineProfiles
 )
 
 foreach(_batch_check TestAscendBatchEffectProjection TestAscendBatchAffineProfiles)
-  target_link_libraries(${_batch_check} PRIVATE MLIRAnalysis MLIRIR)
+  target_sources(${_batch_check} PRIVATE ${_BLOCK_BATCHING_LIB}/BatchProjection.cpp)
+  target_link_libraries(${_batch_check} PRIVATE MLIRAnalysis MLIRArithDialect MLIRIR)
   if(NOT MSVC)
     # AffineProfilesTest states its contract with assert(); a release build
     # would otherwise define NDEBUG and leave an empty executable passing.

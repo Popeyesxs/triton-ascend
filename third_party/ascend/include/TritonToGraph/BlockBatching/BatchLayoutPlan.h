@@ -15,12 +15,13 @@ serializeBatchLayoutResults(llvm::ArrayRef<BatchLayoutPlan> plans,
 class BatchLayoutPlanner {
   struct Input {
     const BatchFacts::Access &fact;
-    ArrayAttr offset, mask;
-    SmallVector<ArrayAttr> predicates;
+    Value offset, mask;
+    SmallVector<Value> predicates;
   };
+  BatchProjection &ir;
   SmallVector<Input, 0> inputs;
   // Per planner, keyed by the full projection, widths and range provenance.
-  DenseMap<ArrayAttr, std::optional<BatchAffineForm>> directions, addresses;
+  DenseMap<Value, std::optional<BatchAffineForm>> directions, addresses;
 
 public:
   explicit BatchLayoutPlanner(const BatchFacts &facts);

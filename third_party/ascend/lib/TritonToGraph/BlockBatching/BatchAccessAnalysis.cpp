@@ -18,16 +18,11 @@
 
 namespace mlir::triton::cfg {
 namespace {
-using E = ArrayAttr;
+using E = Value;
 using Axes = SmallVector<E>;
-E add(E lhs, E rhs) {
-  return guard::arithmetic("addi", 64, std::move(lhs), std::move(rhs));
-}
-E scale(E value, int64_t factor) {
-  return value ? guard::arithmetic(
-                     "muli", 64, value,
-                     guard::leaf(value.getContext(), "const", factor, 64))
-               : E{};
+using K = BatchInput;
+E scale(BatchProjection &ir, E value, int64_t factor) {
+  return ir.combine<arith::MulIOp>(value, ir.constant(factor));
 }
 
 // Keep scalar-only checks distinct from the splat-aware address matcher.
@@ -40,7 +35,7 @@ IntegerAttr scalarConstant(Value value) {
 // Group only unconditional, adjacent fields of the same scalar SSA pointer.
 // The IR and layout access IDs remain unchanged; only the proof is normalized.
 SmallVector<BatchFacts::EffectSlot, 0>
-jointScalarStoreEffects(triton::FuncOp function,
+jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
                         ArrayRef<BatchFacts::Access> accesses,
                         ArrayRef<Operation *> sources) {
   SmallVector<BatchFacts::EffectSlot, 0> effects(accesses.size());
@@ -81,14 +76,13 @@ jointScalarStoreEffects(triton::FuncOp function,
     auto &joint = effects[first];
     int64_t count = members.size();
     joint.jointWidth = count;
-    joint.offset =
-        add(leader.byteOffset,
-            scale(guard::leaf(function.getContext(), "coord", 0, 32, count),
-                  leader.bytes));
+    joint.offset = ir.combine<arith::AddIOp>(
+        leader.byteOffset,
+        scale(ir, ir.input(K::Coordinate, 0, 32, count), leader.bytes));
     // Keep member slots and original address/pointer checks. False suppresses
     // only redundant alias hulls, after the guard checks their arithmetic.
     for (auto member : llvm::drop_begin(members))
-      effects[member.second].mask = guard::leaf(function.getContext(), "false");
+      effects[member.second].mask = ir.constant(0, 1);
   }
   return effects;
 }
@@ -156,7 +150,7 @@ std::optional<Axes> BatchAnalyzer::sourceAxes(Operation *op, const Axes &axes) {
     }
     E linear = constant(0);
     for (auto [axis, extent] : llvm::enumerate(result.getShape()))
-      linear = add(scale(std::move(linear), extent), axes[axis]);
+      linear = ir.combine<arith::AddIOp>(scale(ir, linear, extent), axes[axis]);
     return Axes{std::move(linear)};
   }
   return mapped;
@@ -193,23 +187,21 @@ E BatchAnalyzer::evaluate(Value value, const Axes &axes,
 
 E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
   if (!spend(value))
-    return nullptr;
+    return {};
   unsigned bitWidth = bits(value);
   if (!bitWidth) {
     fail(value, "NON_INTEGER_ADDRESS");
-    return nullptr;
+    return {};
   }
   if (auto arg = dyn_cast<BlockArgument>(value)) {
     if (arg.getOwner() == &function.getBody().front())
-      return guard::leaf(function.getContext(), "arg", arg.getArgNumber(),
-                         bitWidth);
+      return ir.input(K::Argument, arg.getArgNumber(), bitWidth);
     if (auto loop = scf::getForInductionVarOwner(arg)) {
       auto id = sourceLoopID(loop);
-      return id ? guard::leaf(function.getContext(), "iv", *id, bitWidth)
-                : nullptr;
+      return id ? ir.input(K::Induction, *id, bitWidth) : Value{};
     }
     fail(value, "UNSUPPORTED_INDEX_CAPTURE");
-    return nullptr;
+    return {};
   }
   Operation *op = value.getDefiningOp();
   if (auto c = dyn_cast<arith::ConstantOp>(op)) {
@@ -217,18 +209,15 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
     if (matchPattern(c.getValue(), m_ConstantInt(&n)))
       return constant(n.getSExtValue(), bitWidth);
   } else if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
-    return guard::leaf(function.getContext(), "pid",
-                       static_cast<int64_t>(pid.getAxis()), 32);
+    return ir.input(K::Program, static_cast<int64_t>(pid.getAxis()), 32);
   } else if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op)) {
-    return guard::leaf(function.getContext(), "grid",
-                       static_cast<int64_t>(grid.getAxis()), 32);
+    return ir.input(K::Grid, static_cast<int64_t>(grid.getAxis()), 32);
   } else if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
     if (axes.size() != 1) {
       fail(value, "INVALID_INDEX_AXIS_MAP");
-      return nullptr;
+      return {};
     }
-    return guard::arithmetic("range", 32, constant(range.getStart(), 32),
-                             axes[0]);
+    return ir.range(range.getStart(), axes[0]);
   } else if (auto mapped = sourceAxes(op, axes)) {
     return integer(op->getOperand(0), *mapped);
   } else {
@@ -240,10 +229,9 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
       // General signed division, nested quotients and tensor divisors stay
       // outside the affine access model.
       if (pid && amount && amount.getInt() > 0 && bitWidth == 32)
-        return guard::leaf(function.getContext(),
-                           isa<arith::DivSIOp>(op) ? "pid_div" : "pid_rem",
-                           static_cast<int64_t>(pid.getAxis()), 32,
-                           amount.getInt());
+        return ir.input(isa<arith::DivSIOp>(op) ? K::Quotient : K::Remainder,
+                        static_cast<int64_t>(pid.getAxis()), 32,
+                        amount.getInt());
     }
     if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op) ||
         (scalarBounds && !isa<RankedTensorType>(value.getType()) &&
@@ -251,8 +239,7 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
       // Freeze the original width and operand order before affine folding.
       E lhs = integer(op->getOperand(0), axes);
       E rhs = integer(op->getOperand(1), axes);
-      return guard::arithmetic(op->getName().stripDialect(), bitWidth, lhs,
-                               rhs);
+      return ir.binary(op, bitWidth, lhs, rhs);
     }
     if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::IndexCastOp,
             arith::IndexCastUIOp>(op)) {
@@ -260,21 +247,16 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
       unsigned before = bits(input);
       if (!before) {
         fail(value, "INDEX_LAYOUT_NOT_PROVEN");
-        return nullptr;
+        return {};
       }
-      E operand = integer(input, axes);
-      if (before == bitWidth)
-        return operand;
-      auto kind = before > bitWidth                               ? "trunci"
-                  : isa<arith::ExtUIOp, arith::IndexCastUIOp>(op) ? "extui"
-                                                                  : "extsi";
-      return guard::extend(kind, bitWidth, operand, before);
+      return ir.castWidth(integer(input, axes), bitWidth,
+                          !isa<arith::ExtUIOp, arith::IndexCastUIOp>(op));
     }
   }
   if (allowDeviceAddress)
-    return guard::leaf(function.getContext(), "unknown");
+    return ir.input(K::Unknown, 0, bitWidth);
   fail(value, "UNSUPPORTED_ADDRESS_EXPRESSION");
-  return nullptr;
+  return {};
 }
 // Root provenance does not depend on an integer/coordinate summary.
 // Keep pointer normalization on its separately proved path.
@@ -324,8 +306,10 @@ int BatchAnalyzer::rootOnly(Value value, unsigned &remaining) {
     return rootOnly(op->getOperand(0), remaining);
   return -1;
 }
-void BatchAnalyzer::Pointer::shift(E change, StringRef kind) {
-  offset = guard::arithmetic(kind, 64, std::move(offset), std::move(change));
+void BatchAnalyzer::Pointer::shift(BatchProjection &ir, E change,
+                                   bool subtract) {
+  offset = subtract ? ir.combine<arith::SubIOp>(offset, change)
+                    : ir.combine<arith::AddIOp>(offset, change);
   checks.push_back(offset);
 }
 
@@ -348,17 +332,16 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
       auto id = sourceLoopID(loop);
       if (!id)
         return {};
-      E iteration =
-          guard::arithmetic("subi", 64,
-                            guard::leaf(function.getContext(), "iv", *id,
-                                        bits(loop.getInductionVar())),
-                            integer(loop.getLowerBound(), {}));
+      E iteration = ir.combine<arith::SubIOp>(
+          ir.input(K::Induction, *id, bits(loop.getInductionVar())),
+          integer(loop.getLowerBound(), {}));
       // Pointer arithmetic is summarized, not rewritten. The byte-domain
       // guard checks the complete original loop range and every pointer
       // intermediate for overflow, allocation bounds and noninterference.
-      base.shift(scale(guard::arithmetic("muli", 64, std::move(iteration),
-                                         integer(recurrence->second, axes)),
-                       bytes));
+      base.shift(ir, scale(ir,
+                           ir.combine<arith::MulIOp>(
+                               iteration, integer(recurrence->second, axes)),
+                           bytes));
       return base;
     }
   }
@@ -376,7 +359,7 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
       fail(value, "UNSUPPORTED_POINTER_TYPE");
       return {};
     }
-    base.shift(scale(integer(offset.getOffset(), axes), bytes));
+    base.shift(ir, scale(ir, integer(offset.getOffset(), axes), bytes));
     return base;
   }
   if (isa<triton::BitcastOp>(op) &&
@@ -443,8 +426,7 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
     Value delta = op->getOperand(lhs.base ? 1 : 0);
     auto &path = lhs.base ? lhs : rhs;
     if (axes)
-      path.proof.shift(integer(delta, projection),
-                       op->getName().stripDialect());
+      path.proof.shift(ir, integer(delta, projection), subtract);
     path.byteOffsets.emplace_back(delta, subtract);
     return std::move(path);
   };
@@ -455,33 +437,31 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
 }
 E BatchAnalyzer::readMask(Value value, const Axes &axes, unsigned depth) {
   if (!spend(value))
-    return nullptr;
+    return {};
   if (depth >= 256) {
     fail(value, "ANALYSIS_BUDGET_EXCEEDED");
-    return nullptr;
+    return {};
   }
   Operation *op = value.getDefiningOp();
   if (!op)
-    return guard::leaf(function.getContext(), "unknown");
+    return ir.input(K::Unknown, 0, 1);
   APInt n;
   if (isa<arith::ConstantOp>(op) && matchPattern(op, m_ConstantInt(&n)))
-    return guard::leaf(function.getContext(), n.isZero() ? "false" : "true");
+    return ir.constant(!n.isZero(), 1);
   if (auto mapped = sourceAxes(op, axes))
     return mask(op->getOperand(0), *mapped, depth + 1);
   if (auto both = dyn_cast<arith::AndIOp>(op)) {
     E lhs = mask(both.getLhs(), axes, depth + 1);
     E rhs = mask(both.getRhs(), axes, depth + 1);
-    return lhs && rhs
-               ? guard::predicate("and", 1, std::move(lhs), std::move(rhs))
-               : nullptr;
+    return ir.combine<arith::AndIOp>(lhs, rhs, 1);
   }
   auto cmp = dyn_cast<arith::CmpIOp>(op);
   if (!cmp)
-    return guard::leaf(function.getContext(), "unknown");
+    return ir.input(K::Unknown, 0, 1);
   using P = arith::CmpIPredicate;
   auto pred = cmp.getPredicate();
   if (pred != P::slt && pred != P::ult && pred != P::eq && pred != P::sge)
-    return guard::leaf(function.getContext(), "unknown");
+    return ir.input(K::Unknown, 0, 1);
   // A data-dependent mask may use a full-box proof. An exhausted analysis
   // must decline at the original failing operation.
   E lhs = integer(cmp.getLhs(), axes);
@@ -489,23 +469,22 @@ E BatchAnalyzer::readMask(Value value, const Axes &axes, unsigned depth) {
   E rhs = integer(cmp.getRhs(), axes);
   scalarBounds = false;
   if (reason == "ANALYSIS_BUDGET_EXCEEDED")
-    return nullptr;
+    return {};
   if (!reason.empty()) {
     reason.clear();
     operation = nullptr;
-    return guard::leaf(function.getContext(), "unknown");
+    return ir.input(K::Unknown, 0, 1);
   }
   unsigned width = bits(cmp.getLhs());
   if (pred == P::sge) {
     // Canonical block-pointer lower bound x >= 0 is exactly -1 < x.
     // Keep the original device predicate; this only exposes its meaning
     // to the byte-domain proof. Never subtract one from an arbitrary bound.
-    if (!guard::isLiteral(rhs, 0))
-      return guard::leaf(function.getContext(), "unknown");
-    return guard::predicate("slt", width, constant(-1, width), std::move(lhs));
+    if (literal(rhs) != 0)
+      return ir.input(K::Unknown, 0, 1);
+    return ir.make<arith::CmpIOp>(P::slt, constant(-1, width), lhs);
   }
-  auto kind = pred == P::eq ? "eq" : pred == P::ult ? "ult" : "slt";
-  return guard::predicate(kind, width, std::move(lhs), std::move(rhs));
+  return ir.make<arith::CmpIOp>(pred, lhs, rhs);
 }
 
 unsigned getBatchIndexBitWidth(ModuleOp module) {
@@ -588,8 +567,7 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
         break;
       }
       for (auto [axis, extent] : llvm::enumerate(type.getShape())) {
-        axes.push_back(
-            guard::leaf(function.getContext(), "coord", axis, 32, extent));
+        axes.push_back(ir.input(K::Coordinate, axis, 32, extent));
         shape.push_back(extent);
       }
     }
@@ -605,16 +583,15 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
       unsigned remaining = 1024;
       int root = rootOnly(ptr, remaining);
       if (root >= 0) {
-        base = {root, nullptr, {}};
+        base = {root, {}, {}};
         reason.clear();
         operation = nullptr;
         summaryUnavailable = true;
       }
     }
-    bool deviceAddress =
-        summaryUnavailable || guard::contains(base.offset, "unknown");
+    bool deviceAddress = summaryUnavailable || ir.uses(base.offset).unknown;
     if (deviceAddress) {
-      base.offset = nullptr;
+      base.offset = {};
       base.checks.clear();
     }
     if (!base && reason.empty())
@@ -644,7 +621,8 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
                          integer(loop.getLowerBound(), {}),
                          integer(loop.getUpperBound(), {}),
                          integer(loop.getStep(), {}),
-                         batchLoopCarriesValues(loop)};
+                         batchLoopCarriesValues(loop),
+                         storage};
       loopsByID.try_emplace(*id, LoopSummary{std::move(fact), before - budget});
     }
     if (missingLoop)
@@ -680,13 +658,13 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
   for (auto &entry : workspace.integerAddresses)
     if (!entry.second.base)
       addressInteger(entry.first, nullptr);
-  auto slots =
-      jointScalarStoreEffects(function, accesses, workspace.sourceAccesses());
+  auto slots = jointScalarStoreEffects(function, ir, accesses,
+                                       workspace.sourceAccesses());
   SmallVector<BatchLoopFact, 0> table;
   for (auto &entry : loopsByID)
     table.push_back(std::move(entry.second.fact));
   auto frozen = BatchFacts::createChecked(std::move(accesses), std::move(slots),
-                                          std::move(table));
+                                          std::move(table), storage);
   if (!frozen) {
     workspace.invalidateSource();
     return Result::error(

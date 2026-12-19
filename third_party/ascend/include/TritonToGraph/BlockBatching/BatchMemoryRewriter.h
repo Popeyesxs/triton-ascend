@@ -34,6 +34,7 @@ private:
   IRRewriter r;
   Location loc;
   triton::FuncOp function;
+  BatchProjection *projection = nullptr;
   unsigned originalArgs;
   SmallVector<int64_t> targetShape, coordinateMap;
   llvm::DenseMap<int64_t, Value> inductionVars;
@@ -74,8 +75,8 @@ private:
     return expandAxis(flatRange(targetShape[axis]), axis);
   }
   Value axisMask(Value base, Value limit, unsigned axis);
-  Value predicate(ArrayAttr expr);
-  Value expression(ArrayAttr e);
+  Value predicate(Value expr);
+  Value expression(Value e);
   static UniformInput uniformInput(Value value);
   bool supports(Value value);
   bool proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,

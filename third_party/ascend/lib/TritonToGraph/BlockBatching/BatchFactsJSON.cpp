@@ -15,18 +15,21 @@ llvm::json::Array loopsJSON(const BatchFacts &facts,
 } // namespace
 
 llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
+  auto encode = [&](Value value) {
+    return guardJSON(facts.projection(), value);
+  };
   llvm::json::Array accesses;
   using A = llvm::json::Array;
   for (auto [id, slot] : llvm::enumerate(facts.effects())) {
     const auto &fact = facts.access(id);
     accesses.push_back(llvm::json::Object{
         {"root", fact.root},
-        {"offset", guardJSON(slot.offset ? slot.offset : fact.byteOffset)},
+        {"offset", encode(slot.offset ? slot.offset : fact.byteOffset)},
         {"shape", slot.jointWidth ? A{slot.jointWidth} : A(fact.shape)},
-        {"mask", guardJSON(slot.mask ? slot.mask : fact.mask)},
+        {"mask", encode(slot.mask ? slot.mask : fact.mask)},
         {"write", fact.write},
         {"bytes", fact.bytes},
-        {"pointer_checks", A(llvm::map_range(fact.pointerChecks, guardJSON))},
+        {"pointer_checks", A(llvm::map_range(fact.pointerChecks, encode))},
         {"loops", loopsJSON(facts, fact)},
         {"volatile", fact.isVolatile},
         {"device_address", fact.deviceAddress}});
@@ -41,6 +44,9 @@ namespace {
 llvm::json::Value
 layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
                    const BatchLayoutResult::Projection &projection) {
+  auto encode = [&](Value value) {
+    return guardJSON(batch.facts().projection(), value);
+  };
   const auto &fact = batch.facts().access(plan.accessID);
   return llvm::json::Object{
       {"version", 1},
@@ -51,11 +57,10 @@ layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
       {"bytes", fact.bytes},
       {"shape", llvm::json::Array(projection.shape)},
       {"loops", loopsJSON(batch.facts(), fact)},
-      {"positive", llvm::json::Array{guardJSON(projection.stride)}},
-      {"checks",
-       llvm::json::Array(llvm::map_range(projection.checks, guardJSON))},
-      {"pointer_checks", llvm::json::Array{guardJSON(projection.byteBase),
-                                           guardJSON(projection.byteOffset)}}};
+      {"positive", llvm::json::Array{encode(projection.stride)}},
+      {"checks", llvm::json::Array(llvm::map_range(projection.checks, encode))},
+      {"pointer_checks", llvm::json::Array{encode(projection.byteBase),
+                                           encode(projection.byteOffset)}}};
 }
 
 llvm::json::Value batchProofJSON(const BatchFacts &facts,
@@ -125,24 +130,42 @@ std::string encodeBatchGuard(const BatchAppliedRewrite &applied) {
   return llvm::formatv("{0}", wire).str();
 }
 
-llvm::json::Value guardJSON(ArrayAttr a) {
-  if (!a)
+llvm::json::Value guardJSON(const BatchProjection &ir, Value v) {
+  if (!v)
     return nullptr;
-  llvm::json::Array operands{guard::op(a)};
-  for (Attribute field : a.getValue().drop_front()) {
-    if (auto n = dyn_cast<IntegerAttr>(field))
-      operands.push_back(n.getInt());
-    else
-      operands.push_back(guardJSON(cast<ArrayAttr>(field)));
+  v = sourceOperand(v);
+  auto encode = [&](Value x) { return guardJSON(ir, x); };
+  StringRef name = guard::op(ir, v);
+  unsigned bits = scalarBits(v);
+  using A = llvm::json::Array;
+  if (name == "unknown" || name == "true" || name == "false")
+    return A{name};
+  if (isa<BlockArgument>(v)) {
+    auto [kind, id, extent] = ir.binding(v);
+    if (kind == BatchInput::Coordinate || kind == BatchInput::Quotient ||
+        kind == BatchInput::Remainder)
+      return A{name, id, extent, bits};
+    return A{name, id, bits};
   }
-  return operands;
+  if (auto n = literal(v))
+    return A{name, *n, bits};
+  auto *op = v.getDefiningOp();
+  Value x = op->getOperand(0);
+  if (op->getNumOperands() == 1)
+    return A{name, bits, encode(x), scalarBits(x)};
+  Value y = op->getOperand(1);
+  if (isa<arith::CmpIOp>(op))
+    return A{name, encode(x), encode(y), scalarBits(x)};
+  if (isa<arith::AndIOp>(op))
+    return A{name, encode(x), encode(y)};
+  return A{name, bits, encode(x), encode(y)};
 }
 llvm::json::Value batchLoopJSON(const BatchLoopFact &loop) {
   return llvm::json::Object{{"id", loop.id},
                             {"bits", loop.bits},
-                            {"lower", guardJSON(loop.lower)},
-                            {"upper", guardJSON(loop.upper)},
-                            {"step", guardJSON(loop.step)}};
+                            {"lower", guardJSON(*loop.projection, loop.lower)},
+                            {"upper", guardJSON(*loop.projection, loop.upper)},
+                            {"step", guardJSON(*loop.projection, loop.step)}};
 }
 
 } // namespace mlir::triton::cfg

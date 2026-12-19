@@ -33,28 +33,31 @@ int main() {
   mlir::MLIRContext context;
   std::optional<BatchFacts> vv;
   {
+    auto storage = std::make_shared<BatchProjection>(&context);
+    auto &ir = *storage;
     BatchFacts::Access source;
     source.root = 2;
     source.bytes = 4;
     source.write = true;
     source.shape = {8};
-    source.byteOffset = guard::leaf(&context, "arg", 3, 64);
+    source.byteOffset = ir.input(BatchInput::Argument, 3, 64);
     source.pointerChecks = {source.byteOffset};
     // The wire order is innermost first, not numeric LoopId order.
     BatchLoopFact inner, outer;
+    inner.projection = outer.projection = storage;
     inner.id = 7;
     outer.id = 2;
     inner.bits = outer.bits = 32;
-    inner.lower = outer.lower = guard::leaf(&context, "const", 0, 32);
-    inner.upper = outer.upper = guard::leaf(&context, "arg", 4, 32);
-    inner.step = outer.step = guard::leaf(&context, "const", 1, 32);
+    inner.lower = outer.lower = ir.constant(0, 32);
+    inner.upper = outer.upper = ir.input(BatchInput::Argument, 4, 32);
+    inner.step = outer.step = ir.constant(1, 32);
     source.loopIDs = {inner.id, outer.id};
     llvm::SmallVector<BatchFacts::Access, 0> accesses{source, source};
     llvm::SmallVector<BatchFacts::EffectSlot, 0> overrides(2);
-    overrides[1].mask = guard::leaf(&context, "false");
+    overrides[1].mask = ir.constant(0, 1);
     vv = BatchFacts::createChecked(
         std::move(accesses), std::move(overrides),
-        llvm::SmallVector<BatchLoopFact, 0>{inner, outer});
+        llvm::SmallVector<BatchLoopFact, 0>{inner, outer}, storage);
   }
   check(vv.has_value(), "sparse valid loop IDs must freeze");
   auto wire = batchEffectsJSON(*vv);
@@ -80,17 +83,19 @@ int main() {
         "one loop table must serve all original accesses and effects");
   check(vv->accesses()[1].loopIDs[0] == 7 &&
             vv->accesses()[1].loopIDs[1] == 2 &&
-            guard::number(vv->findLoop(7)->upper) == 4,
+            vv->projection().binding(vv->findLoop(7)->upper).id == 4,
         "stable sparse IDs must survive source destruction");
-  check(!vv->accesses()[1].mask && guard::tag(vv->effects()[1].mask) == "false",
+  check(!vv->accesses()[1].mask && literal(vv->effects()[1].mask) == 0,
         "guard normalization must not modify original facts");
   check(vv->loops()[0].id == 2 && vv->loops()[1].id == 7,
         "loop table order is independent of the access nesting order");
   BatchFacts::Access dangling;
   dangling.loopIDs.push_back(9);
-  check(!BatchFacts::createChecked({dangling}, {}, {}),
+  check(!BatchFacts::createChecked({dangling}, {}, {},
+                                   std::make_shared<BatchProjection>(&context)),
         "missing effect slot must fail");
-  check(!BatchFacts::createChecked({dangling}, {{}}, {}),
+  check(!BatchFacts::createChecked({dangling}, {{}}, {},
+                                   std::make_shared<BatchProjection>(&context)),
         "unknown loop ID must fail");
   auto facts = std::make_shared<const BatchFacts>(*vv);
   llvm::SmallVector<BatchLayoutPlan, 0> layouts(2);
