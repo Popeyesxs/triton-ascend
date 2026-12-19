@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_PROJECTION_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_PROJECTION_H
+#include "TritonToGraph/Transforms/BlockValueBuilder.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
@@ -52,12 +53,11 @@ struct BatchIntegerFacts {
 // intermediate, whose integer width and overflow checks must reach the guard.
 class BatchProjection {
   Block block;
-  OpBuilder builder;
+  graph::BlockValueBuilder builder;
   SmallVector<BatchInput> inputs;
   DenseMap<std::tuple<unsigned, int64_t, unsigned, int64_t>, Value> bindings;
   DenseMap<Value, BatchUses> occurrences;
   mutable DenseMap<Value, BatchIntegerFacts> integers;
-  DenseMap<size_t, SmallVector<Operation *, 1>> operations;
   Value record(Operation *op);
 
 public:

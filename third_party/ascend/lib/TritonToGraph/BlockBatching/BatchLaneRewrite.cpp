@@ -11,10 +11,8 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
-#include <tuple>
 
 namespace mlir::triton::cfg {
 namespace {
@@ -31,16 +29,13 @@ class LaneEmitter {
   const MatrixLanes *matrix;
   int axis;
   int64_t lanes;
-  IRRewriter rewriter;
+  graph::BlockValueBuilder rewriter;
   Location loc;
   IntegerType i32, i64;
   RankedTensorType lane32;
   Value folded, lane, live, pid;
   Operation *current = nullptr;
   std::optional<BatchDiagnostic> rejection;
-  // Reuse only within the current insertion block. A value materialized in
-  // one if arm must never be reused in its sibling or after the join.
-  llvm::DenseMap<std::tuple<Block *, Value, Type>, Value> liftedValues;
 
 public:
   LaneEmitter(triton::FuncOp function, BatchRewriteWorkspace &workspace,
@@ -126,7 +121,8 @@ private:
     for (Value arg : function.getArguments())
       workspace.generated.map(arg, arg);
 
-    return group;
+    // Views use the same widened group, which dominates all accesses.
+    return group64;
   }
 
   RankedTensorType liftedType(Type t) {
@@ -136,21 +132,16 @@ private:
     return RankedTensorType::get(shape, getElementTypeOrSelf(t));
   }
 
-  Value broadcast(Value source, Value value, RankedTensorType target,
-                  bool varying) {
-    auto &result = liftedValues[{rewriter.getInsertionBlock(), source, target}];
-    if (result)
-      return result;
-    if (auto tensor = dyn_cast<RankedTensorType>(value.getType())) {
-      for (int rank = tensor.getRank(); rank < target.getRank(); ++rank)
-        value = rewriter.create<triton::ExpandDimsOp>(loc, value,
-                                                      varying ? rank : 0);
-      result = value;
-      if (value.getType() != target)
-        result = rewriter.create<triton::BroadcastOp>(loc, target, value);
-    } else
-      result = rewriter.create<triton::SplatOp>(loc, target, value);
-    return result;
+  Value broadcast(Value value, RankedTensorType target, bool varying) {
+    auto tensor = dyn_cast<RankedTensorType>(value.getType());
+    if (!tensor)
+      return rewriter.make<triton::SplatOp>(loc, target, value);
+    for (int rank = tensor.getRank(); rank < target.getRank(); ++rank)
+      value =
+          rewriter.make<triton::ExpandDimsOp>(loc, value, varying ? rank : 0);
+    return value.getType() == target
+               ? value
+               : rewriter.make<triton::BroadcastOp>(loc, target, value);
   }
 
   Value lift(Value old, Type target) {
@@ -158,7 +149,7 @@ private:
     auto type = dyn_cast<RankedTensorType>(target);
     if (!value || !type || value.getType() == target)
       return value;
-    return broadcast(old, value, type, old.getType() != value.getType());
+    return broadcast(value, type, old.getType() != value.getType());
   }
 
   Value liftLike(Value operand, RankedTensorType type) {
@@ -168,9 +159,9 @@ private:
   Value liveFor(RankedTensorType target) {
     auto maskType = target.clone(rewriter.getI1Type());
     if (cv)
-      return rewriter.create<arith::ConstantOp>(
+      return rewriter.make<arith::ConstantOp>(
           loc, maskType, DenseElementsAttr::get(maskType, true));
-    return broadcast(live, live, maskType, true);
+    return broadcast(live, maskType, true);
   }
 
   Value memoryMask(Value source, RankedTensorType type) {

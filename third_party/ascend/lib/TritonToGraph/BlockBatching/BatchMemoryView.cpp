@@ -25,10 +25,12 @@ bool pointwiseTile(const BatchLayoutPlan &plan) {
 }
 } // namespace
 Value BatchMemoryRewriter::constant(int64_t n) {
-  return r.create<arith::ConstantIntOp>(loc, n, 64);
+  return r.make<arith::ConstantIntOp>(loc, n, 64);
 }
 Value BatchMemoryRewriter::wide(Value value) {
-  return castBatchAddressI64(r, loc, value);
+  Value widened = castBatchAddressI64(r, loc, value);
+  return widened && widened != value ? r.reuse(widened.getDefiningOp())
+                                     : widened;
 }
 // Lower a scalar proof in one insertion scope. Coordinate, selected program
 // and logical IV bindings are provided by that scope, never by a prior access.
@@ -38,8 +40,7 @@ Value BatchMemoryRewriter::lower(Value v, IRMapping &values) {
     return known;
   auto materialize = [&]() -> Value {
     if (auto n = literal(v))
-      return r.create<arith::ConstantIntOp>(loc, *n,
-                                            scalarBits(v) == 1 ? 1 : 64);
+      return r.make<arith::ConstantIntOp>(loc, *n, scalarBits(v) == 1 ? 1 : 64);
     auto *op = v.getDefiningOp();
     if (!op) {
       using K = BatchInput;
@@ -54,15 +55,15 @@ Value BatchMemoryRewriter::lower(Value v, IRMapping &values) {
       }
       if (kind != K::Program && kind != K::Quotient && kind != K::Remainder)
         return {};
-      Value pid = wide(r.create<triton::GetProgramIdOp>(
+      Value pid = wide(r.make<triton::GetProgramIdOp>(
           loc, static_cast<triton::ProgramIDDim>(id)));
       if (kind == K::Program)
         return pid;
       if (divisor <= 0)
         return {};
       if (kind == K::Quotient)
-        return r.create<arith::DivSIOp>(loc, pid, constant(divisor));
-      return r.create<arith::RemSIOp>(loc, pid, constant(divisor));
+        return r.make<arith::DivSIOp>(loc, pid, constant(divisor));
+      return r.make<arith::RemSIOp>(loc, pid, constant(divisor));
     }
     Value a = lower(op->getOperand(0), values);
     if (isa<arith::ExtSIOp>(op))
@@ -82,7 +83,7 @@ Value BatchMemoryRewriter::lower(Value v, IRMapping &values) {
     auto *copy = cloneBatchLeaf(r, op, {a, b}, type);
     copy->setLoc(loc);
     copy->removeAttr("batch.range");
-    return copy->getResult(0);
+    return r.reuse(copy);
   };
   Value result = materialize();
   if (result)
@@ -95,29 +96,22 @@ Value BatchMemoryRewriter::splat(Value v, Type peer) {
   auto tensor = dyn_cast_or_null<RankedTensorType>(peer);
   auto type = tensor ? tensor.clone(v.getType())
                      : RankedTensorType::get(targetShape, v.getType());
-  return r.create<triton::SplatOp>(loc, type, v);
+  return r.make<triton::SplatOp>(loc, type, v);
 }
 Value BatchMemoryRewriter::expandAxis(Value value, unsigned axis) {
   Type element = cast<RankedTensorType>(value.getType()).getElementType();
   for (unsigned dim = 0; dim < targetShape.size(); ++dim)
     if (dim != axis)
-      value = r.create<triton::ExpandDimsOp>(loc, value, dim);
+      value = r.make<triton::ExpandDimsOp>(loc, value, dim);
   auto target = RankedTensorType::get(targetShape, element);
   if (value.getType() != target)
-    value = r.create<triton::BroadcastOp>(loc, target, value);
+    value = r.make<triton::BroadcastOp>(loc, target, value);
   return value;
 }
 Value BatchMemoryRewriter::flatRange(int64_t extent) {
-  // All uses insert before an access. Never reuse across sibling regions
-  // or above a definition if access materialization order changes.
-  Value &value = ranges[{r.getInsertionBlock(), extent}];
-  if (!value ||
-      !value.getDefiningOp()->isBeforeInBlock(&*r.getInsertionPoint())) {
-    auto type = RankedTensorType::get({extent}, r.getI32Type());
-    Value indices = r.create<triton::MakeRangeOp>(loc, type, 0, extent);
-    value = r.create<arith::ExtSIOp>(loc, type.clone(r.getI64Type()), indices);
-  }
-  return value;
+  auto type = RankedTensorType::get({extent}, r.getI32Type());
+  Value indices = r.make<triton::MakeRangeOp>(loc, type, 0, extent);
+  return r.make<arith::ExtSIOp>(loc, type.clone(r.getI64Type()), indices);
 }
 std::optional<unsigned> BatchMemoryRewriter::mappedAxis(int64_t id) const {
   if (id < 0 || static_cast<uint64_t>(id) >= coordinateMap.size())
@@ -318,7 +312,7 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
   auto plans = batch.layouts();
   auto accesses = ArrayRef<Operation *>(scope.semanticAccesses);
   if (plans.size() != accesses.size() || results.size() != plans.size() ||
-      !group)
+      !group || !group.getType().isInteger(64))
     return function.emitError("incomplete memory view access mapping");
   bool columnRegion = false;
   for (auto [id, op] : llvm::enumerate(accesses)) {
@@ -454,7 +448,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
     return ir.input(K::Coordinate, d, 32, targetShape[d]);
   };
   Value pid = ir.input(K::Program, axis);
-  values.map(pid, wide(group));
+  values.map(pid, group);
   Value base = mul(pid, ir.constant(count)), local = coordinate(fusedTarget);
   Value logical = origin(base), shifted = logical;
   for (auto [id, weight] : plan.maskInductions)
@@ -481,8 +475,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   };
   Value mask = bound(shiftedIndex, moves ? plan.upper : limit);
   auto intersect = [&](Value other) {
-    mask = mask && other ? r.create<arith::AndIOp>(loc, mask, other).getResult()
-                         : Value{};
+    mask = mask && other ? r.make<arith::AndIOp>(loc, mask, other) : Value{};
   };
   if (moves)
     intersect(bound(index, endpoint));
@@ -490,13 +483,13 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
     intersect(predicate(residual, plan));
   if (iterationLanes &&
       llvm::is_contained(fact.loopIDs, batch.logicalAxis()->loopID)) {
-    Value extent = r.create<arith::MulIOp>(loc, wide(iterationLanes),
-                                           constant(plan.tileExtent));
+    Value extent = r.make<arith::MulIOp>(loc, wide(iterationLanes),
+                                         constant(plan.tileExtent));
     Value lanes = flatRange(count);
-    intersect(expandAxis(
-        r.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lanes,
-                                splat(extent, lanes.getType())),
-        fusedTarget));
+    intersect(
+        expandAxis(r.make<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lanes,
+                                         splat(extent, lanes.getType())),
+                   fusedTarget));
   }
 
   // Keep the scalar and tensor addptr steps separate. Lower the same values

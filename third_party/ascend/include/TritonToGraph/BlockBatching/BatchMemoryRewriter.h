@@ -31,14 +31,13 @@ private:
                                unsigned originalArgs = 0)
       : r(function.getContext()), loc(function.getLoc()), function(function),
         originalArgs(originalArgs), block(&function.getBody().front()) {}
-  IRRewriter r;
+  graph::BlockValueBuilder r;
   Location loc;
   triton::FuncOp function;
   BatchProjection *projection = nullptr;
   unsigned originalArgs;
   SmallVector<int64_t> targetShape, coordinateMap;
   llvm::DenseMap<int64_t, Value> inductionVars;
-  llvm::DenseMap<std::pair<Block *, int64_t>, Value> ranges;
   Value iterationLanes;
   Block *block;
   SmallVector<int64_t> semanticShape;

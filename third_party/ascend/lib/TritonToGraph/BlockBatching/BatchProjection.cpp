@@ -45,18 +45,11 @@ Value BatchProjection::input(BatchInput::Kind kind, int64_t id, unsigned bits,
 }
 
 Value BatchProjection::record(Operation *op) {
-  using Eq = OperationEquivalence;
-  auto &bucket = operations[Eq::computeHash(
-      op, Eq::directHashValue, Eq::ignoreHashValue, Eq::IgnoreLocations)];
-  for (auto *prior : bucket)
-    if (Eq::isEquivalentTo(prior, op, Eq::exactValueMatch, nullptr,
-                           Eq::IgnoreLocations)) {
-      op->erase();
-      return prior->getResult(0);
-    }
-  bucket.push_back(op);
-  Value result = op->getResult(0);
-  auto &use = occurrences[result];
+  Value result = builder.reuse(op);
+  auto [it, fresh] = occurrences.try_emplace(result);
+  if (!fresh)
+    return result;
+  auto &use = it->second;
   for (Value operand : op->getOperands())
     use.merge(uses(operand));
   if (op->hasAttr("batch.range")) {

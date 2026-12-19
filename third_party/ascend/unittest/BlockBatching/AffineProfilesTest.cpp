@@ -144,9 +144,31 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   assert(planner.plan(0, 1 << 20).front().reason == "ANALYSIS_BUDGET_EXCEEDED");
 }
 
+static void checkLocalReuse(mlir::MLIRContext &context) {
+  mlir::Block left, right;
+  mlir::triton::graph::BlockValueBuilder builder(&context);
+  auto loc = builder.getUnknownLoc();
+  auto make = [&](int n) {
+    return builder.make<arith::ConstantIntOp>(loc, n, 32);
+  };
+  builder.setInsertionPointToEnd(&left);
+  Value x = make(1), y = make(2);
+  assert(make(1) == x);
+  auto sum = builder.make<arith::AddIOp>(loc, x, y);
+  assert(builder.make<arith::AddIOp>(loc, x, y) == sum);
+  assert(builder.make<arith::AddIOp>(loc, y, x) != sum);
+  builder.setInsertionPointToStart(&left);
+  Value early = make(1);
+  assert(early != x &&
+         early.getDefiningOp()->isBeforeInBlock(x.getDefiningOp()));
+  builder.setInsertionPointToEnd(&right);
+  assert(make(1) != x && make(1) != early);
+}
+
 int main() {
   mlir::MLIRContext context;
   auto storage = std::make_shared<BatchProjection>(&context);
+  checkLocalReuse(context);
   auto &ir = *storage;
   checkLoopArithmetic(storage);
   checkSharedGeometry(storage);
