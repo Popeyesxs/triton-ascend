@@ -28,7 +28,7 @@ class BatchAnalyzer {
     return ir.constant(value, bits);
   }
   bool spend(Value);
-  void fail(Value, llvm::StringRef);
+  Value fail(Value, llvm::StringLiteral);
   std::optional<unsigned> sourceLoopID(Operation *loop);
   Operation *missingLoop = nullptr;
   unsigned bits(Value);
@@ -62,7 +62,7 @@ class BatchAnalyzer {
     return evaluate(v, axes, depth);
   }
 
-  std::string reason;
+  llvm::StringRef reason;
   Operation *operation = nullptr;
 
 public:

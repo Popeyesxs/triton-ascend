@@ -86,12 +86,13 @@ bool BatchAnalyzer::spend(Value value) {
   fail(value, "ANALYSIS_BUDGET_EXCEEDED");
   return false;
 }
-void BatchAnalyzer::fail(Value value, llvm::StringRef why) {
-  if (!reason.empty())
-    return;
-  reason = why.str();
-  operation =
-      value.getDefiningOp() ? value.getDefiningOp() : function.getOperation();
+Value BatchAnalyzer::fail(Value value, llvm::StringLiteral why) {
+  if (reason.empty()) {
+    reason = why;
+    operation =
+        value.getDefiningOp() ? value.getDefiningOp() : function.getOperation();
+  }
+  return {};
 }
 std::optional<unsigned> BatchAnalyzer::sourceLoopID(Operation *loop) {
   auto id = workspace.loopID(loop);
@@ -149,7 +150,9 @@ E BatchAnalyzer::evaluate(Value value, const Axes &axes,
                           std::optional<unsigned> maskDepth) {
   if (!value || !reason.empty())
     return {};
-  auto read = [&] {
+  auto read = [&]() -> Value {
+    if (!spend(value))
+      return {};
     return maskDepth ? readMask(value, axes, *maskDepth)
                      : readInteger(value, axes);
   };
@@ -174,13 +177,9 @@ E BatchAnalyzer::evaluate(Value value, const Axes &axes,
 }
 
 E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
-  if (!spend(value))
-    return {};
   unsigned bitWidth = bits(value);
-  if (!bitWidth) {
-    fail(value, "NON_INTEGER_ADDRESS");
-    return {};
-  }
+  if (!bitWidth)
+    return fail(value, "NON_INTEGER_ADDRESS");
   if (auto arg = dyn_cast<BlockArgument>(value)) {
     if (arg.getOwner() == &function.getBody().front())
       return ir.input(K::Argument, arg.getArgNumber(), bitWidth);
@@ -188,8 +187,7 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
       auto id = sourceLoopID(loop);
       return id ? ir.input(K::Induction, *id, bitWidth) : Value{};
     }
-    fail(value, "UNSUPPORTED_INDEX_CAPTURE");
-    return {};
+    return fail(value, "UNSUPPORTED_INDEX_CAPTURE");
   }
   Operation *op = value.getDefiningOp();
   if (auto n = literal(value))
@@ -199,10 +197,8 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
   } else if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op)) {
     return ir.input(K::Grid, static_cast<int64_t>(grid.getAxis()), 32);
   } else if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
-    if (axes.size() != 1) {
-      fail(value, "INVALID_INDEX_AXIS_MAP");
-      return {};
-    }
+    if (axes.size() != 1)
+      return fail(value, "INVALID_INDEX_AXIS_MAP");
     return ir.range(range.getStart(), axes[0]);
   } else if (auto mapped = sourceAxes(op, axes)) {
     return integer(op->getOperand(0), *mapped);
@@ -232,19 +228,15 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
     if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::IndexCastOp,
             arith::IndexCastUIOp>(op)) {
       Value input = op->getOperand(0);
-      unsigned before = bits(input);
-      if (!before) {
-        fail(value, "INDEX_LAYOUT_NOT_PROVEN");
-        return {};
-      }
+      if (!bits(input))
+        return fail(value, "INDEX_LAYOUT_NOT_PROVEN");
       return ir.castWidth(integer(input, axes), bitWidth,
                           !isa<arith::ExtUIOp, arith::IndexCastUIOp>(op));
     }
   }
   if (allowDeviceAddress)
     return ir.input(K::Unknown, 0, bitWidth);
-  fail(value, "UNSUPPORTED_ADDRESS_EXPRESSION");
-  return {};
+  return fail(value, "UNSUPPORTED_ADDRESS_EXPRESSION");
 }
 // Root provenance does not depend on an integer/coordinate summary.
 // Keep pointer normalization on its separately proved path.
@@ -465,18 +457,14 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
   return result;
 }
 E BatchAnalyzer::readMask(Value value, const Axes &axes, unsigned depth) {
-  if (!spend(value))
-    return {};
-  if (depth >= 256) {
-    fail(value, "ANALYSIS_BUDGET_EXCEEDED");
-    return {};
-  }
+  if (depth >= 256)
+    return fail(value, "ANALYSIS_BUDGET_EXCEEDED");
   Operation *op = value.getDefiningOp();
   if (!op)
     return ir.input(K::Unknown, 0, 1);
-  APInt n;
-  if (isa<arith::ConstantOp>(op) && matchPattern(op, m_ConstantInt(&n)))
-    return ir.constant(!n.isZero(), 1);
+  if (isa<arith::ConstantOp>(op))
+    if (auto n = literal(value))
+      return ir.constant(*n != 0, 1);
   if (auto mapped = sourceAxes(op, axes))
     return mask(op->getOperand(0), *mapped, depth + 1);
   if (auto both = dyn_cast<arith::AndIOp>(op)) {
@@ -500,7 +488,7 @@ E BatchAnalyzer::readMask(Value value, const Axes &axes, unsigned depth) {
   if (reason == "ANALYSIS_BUDGET_EXCEEDED")
     return {};
   if (!reason.empty()) {
-    reason.clear();
+    reason = {};
     operation = nullptr;
     return ir.input(K::Unknown, 0, 1);
   }
@@ -530,33 +518,15 @@ unsigned getBatchIndexBitWidth(ModuleOp module) {
   return layout->getIndexSizeInBits(0) == 64 ? 64 : 0;
 }
 
-// The rewriter can validate in preorder during the same walk. Standalone
-// analyzers request just the postorder IDs, including for empty functions.
-void BatchRewriteWorkspace::indexSource(
-    Operation *function,
-    llvm::function_ref<void(Operation *, const WalkStage &)> visit) {
-  if (indexedRoot) {
-    assert(indexedRoot == function && !visit && "stale batch source index");
-    return;
-  }
-  facts.reset(); // A new index may also have no accesses.
-  function->walk([&](Operation *op, const WalkStage &stage) {
-    if (op == function)
-      return;
-    if (visit)
-      visit(op, stage);
-    if (!stage.isAfterAllRegions())
-      return;
-    if (isa<triton::ReduceOp, triton::ScanOp>(op))
-      aggregations.push_back(op);
-    else if (isa<scf::ForOp>(op))
-      recordLoop(op, loopIDs.size());
-    else if (isa<triton::LoadOp, triton::StoreOp>(op))
-      recordAccess(op);
-    else if (auto cast = dyn_cast<triton::IntToPtrOp>(op))
-      integerAddresses.try_emplace(cast.getSrc());
-  });
-  indexedRoot = function;
+void BatchRewriteWorkspace::recordSource(Operation *op) {
+  if (isa<triton::ReduceOp, triton::ScanOp>(op))
+    aggregations.push_back(op);
+  else if (isa<scf::ForOp>(op))
+    recordLoop(op, loopIDs.size());
+  else if (isa<triton::LoadOp, triton::StoreOp>(op))
+    recordAccess(op);
+  else if (auto cast = dyn_cast<triton::IntToPtrOp>(op))
+    integerAddresses.try_emplace(cast.getSrc());
 }
 
 BatchResult<std::shared_ptr<const BatchFacts>>
@@ -569,7 +539,6 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     unsigned cost;
   };
   llvm::DenseMap<unsigned, LoopSummary> loopsByID;
-  workspace.indexSource(function);
   for (Operation *op : workspace.sourceAccesses()) {
     auto load = dyn_cast<triton::LoadOp>(op);
     auto store = dyn_cast<triton::StoreOp>(op);
@@ -595,10 +564,9 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
         fail(ptr, "ANALYSIS_BUDGET_EXCEEDED");
         break;
       }
-      for (auto [axis, extent] : llvm::enumerate(type.getShape())) {
+      shape = llvm::to_vector(type.getShape());
+      for (auto [axis, extent] : llvm::enumerate(shape))
         axes.push_back(ir.input(K::Coordinate, axis, 32, extent));
-        shape.push_back(extent);
-      }
     }
     normalizedPointer = false;
     allowDeviceAddress = !write && !isVolatile;
@@ -609,17 +577,17 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
         reason != "ANALYSIS_BUDGET_EXCEEDED" &&
         reason != "UNSUPPORTED_POINTER_TYPE" &&
         reason != "INDEX_LAYOUT_NOT_PROVEN") {
-      reason.clear();
+      reason = {};
       operation = nullptr;
       deviceAddress = true;
     }
     allowDeviceAddress = false;
     if (deviceAddress)
       base = {base.root, {}, {}};
-    if (!base && reason.empty())
+    if (!base)
       fail(ptr, "UNKNOWN_POINTER_ROOT");
     unsigned bytes = batchElementBytes(ptr);
-    if (!bytes && reason.empty())
+    if (!bytes)
       fail(ptr, "UNSUPPORTED_POINTER_TYPE");
     if (!reason.empty())
       break;
@@ -659,23 +627,18 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
          static_cast<int64_t>(load ? load.getCache() : store.getCache()),
          static_cast<int64_t>(load ? load.getEvict() : store.getEvict())});
   }
-  if (missingLoop ||
-      (reason.empty() && !workspace.validSourceMapping(accesses.size()))) {
-    auto first = snapshotBatchDiagnostic(
-        missingLoop ? missingLoop : fallbackLocation, "source",
-        missingLoop ? "MISSING_BATCH_SOURCE_LOOP"
-                    : "INVALID_BATCH_SOURCE_MAPPING");
-    workspace.invalidateSource();
-    return Result::error(std::move(first));
-  }
-  if (reason.empty() && accesses.empty())
-    reason = "NO_MEMORY_ACCESSES";
-  if (!reason.empty()) {
-    auto first = snapshotBatchDiagnostic(
-        operation ? operation : fallbackLocation, "source", reason);
-    workspace.invalidateSource();
-    return Result::decline(std::move(first));
-  }
+  if (missingLoop)
+    return Result::error(snapshotBatchDiagnostic(missingLoop, "source",
+                                                 "MISSING_BATCH_SOURCE_LOOP"));
+  if (!reason.empty())
+    return Result::decline(snapshotBatchDiagnostic(
+        operation ? operation : fallbackLocation, "source", reason));
+  if (!workspace.validSourceMapping(accesses.size()))
+    return Result::error(snapshotBatchDiagnostic(
+        fallbackLocation, "source", "INVALID_BATCH_SOURCE_MAPPING"));
+  if (accesses.empty())
+    return Result::decline(snapshotBatchDiagnostic(fallbackLocation, "source",
+                                                   "NO_MEMORY_ACCESSES"));
   // Complete casts that no memory operation consumed.
   for (auto &entry : workspace.integerAddresses)
     if (!entry.second.base)
@@ -685,11 +648,9 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
       loopsByID, [](auto &entry) { return std::move(entry.second.fact); }));
   auto frozen =
       BatchFacts::createChecked(std::move(accesses), std::move(table), storage);
-  if (!frozen) {
-    workspace.invalidateSource();
+  if (!frozen)
     return Result::error(
         {"INVALID_BATCH_FACT_INDEX", "source", {}, {}, {}, {}});
-  }
   return Result::success(
       std::make_shared<const BatchFacts>(std::move(*frozen)));
 }

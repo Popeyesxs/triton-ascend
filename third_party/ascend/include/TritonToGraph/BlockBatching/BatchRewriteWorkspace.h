@@ -5,7 +5,6 @@
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 namespace mlir::triton::cfg {
 class BatchRewriteWorkspace {
@@ -14,7 +13,6 @@ class BatchRewriteWorkspace {
   DenseMap<Value, bool> variation;
   using Domain = std::pair<llvm::SmallBitVector, bool>;
   DenseMap<Value, Domain> domains;
-  Operation *indexedRoot = nullptr;
   SmallVector<Operation *> sources;
   llvm::DenseMap<Operation *, SmallVector<Value, 0>> captures;
   llvm::DenseMap<Operation *, unsigned> sourceIDs, loopIDs;
@@ -23,9 +21,7 @@ public:
   std::shared_ptr<const BatchFacts> facts;
   SmallVector<Operation *> semanticAccesses, aggregations;
   llvm::DenseMap<Value, BatchPointerPlan> integerAddresses;
-  void indexSource(
-      Operation *function,
-      llvm::function_ref<void(Operation *, const WalkStage &)> visit = nullptr);
+  void recordSource(Operation *op);
   ArrayRef<Value> combinerCaptures(Operation *op);
   // Scalar prefix of lanes entering the current program-loop iteration, before
   // the grid mask. Shared by semantic lanes and projected memory views.
@@ -78,7 +74,6 @@ public:
     return it == domains.end() ? std::nullopt : std::optional(it->second);
   }
   void invalidateSource() {
-    indexedRoot = nullptr;
     sources.clear();
     aggregations.clear();
     captures.clear();

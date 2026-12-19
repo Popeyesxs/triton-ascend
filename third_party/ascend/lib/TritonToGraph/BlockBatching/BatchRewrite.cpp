@@ -259,7 +259,11 @@ bool BatchRewrite::collect() {
   unsigned depth = 0;
   bool valid = true;
   Operation *opaque = nullptr;
-  workspace.indexSource(function, [&](Operation *op, const WalkStage &stage) {
+  function.walk([&](Operation *op, const WalkStage &stage) {
+    if (op == function)
+      return;
+    if (stage.isAfterAllRegions())
+      workspace.recordSource(op);
     // Combiners have their own checks. Keep the full aggregation report
     // even for a rejected nested operation.
     if (!valid)
@@ -410,6 +414,7 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
   auto collected = BatchAnalyzer(function, indexBits, workspace)
                        .collect(cvControlFlow, diagnosticOp);
   if (!collected.hasValue()) {
+    workspace.invalidateSource();
     const auto &first = collected.diagnostic();
     if (collected.status() == decltype(collected)::Status::InternalError) {
       module.emitError(first.reason);
