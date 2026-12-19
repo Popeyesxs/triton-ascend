@@ -52,6 +52,12 @@ private:
   llvm::DenseMap<Value, UniformInput> checked;
   unsigned budget = 4096;
   IRMapping bindings;
+  // One insertion sequence. Scalars are shared by all lowering modes;
+  // flat masks and broadcast offsets bind the same coordinate differently.
+  struct {
+    Operation *lastPointer = nullptr;
+    IRMapping scalars, flat, tensors;
+  } lowered;
   LogicalResult rewriteMemoryView(Operation *op, const BatchPlan &batch,
                                   const BatchLayoutPlan &plan,
                                   BatchLayoutResult &result, Value group);

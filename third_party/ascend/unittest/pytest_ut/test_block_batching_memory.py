@@ -850,3 +850,32 @@ def test_read_root_survives_unprojectable_pointer_reshape(tmp_path, wrapped):
         read = guard['accesses'][0]
         assert guard['terminal_read_ids'] == [0] and read['root'] == 0 and read['device_address']
         assert read['offset'] is None and read['pointer_checks'] == []
+
+
+def test_memory_view_reuse_stays_within_dominating_block(tmp_path):
+    load = 'tt.load %xa, %mask, %zero : tensor<4x!tt.ptr<f32>>'
+    source = pointwise(0).replace(
+        '%v = ' + load, f"""%cond = arith.cmpi slt, %n, %b : i32
+    %v = scf.if %cond -> (tensor<4xf32>) {{
+      %first = {load}
+      %second = {load}
+      %sum = arith.addf %first, %second : tensor<4xf32>
+      scf.yield %sum : tensor<4xf32>
+    }} else {{
+      %third = {load}
+      scf.yield %third : tensor<4xf32>
+    }}""")
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'auto')
+    assert report['compile_status'] == 'REWRITTEN' and module.verify(), report
+    checks = json.loads(report['guard_json'])['layout_checks']
+    assert [item['access_id'] for item in checks] == [0, 1, 2, 3]
+    masks = []
+
+    def collect(op):
+        if op.get_name() == 'tt.load':
+            masks.append(op.get_operand(1).id())
+
+    module.walk(collect)
+    # Both reads survive even when the mask computation is shared.
+    assert len(masks) == 3 and masks[0] == masks[1] != masks[2]

@@ -23,11 +23,10 @@ Value BatchMemoryRewriter::wide(Value value) {
   return widened && widened != value ? r.reuse(widened.getDefiningOp())
                                      : widened;
 }
-// Lower a scalar proof in one insertion scope. Coordinate, selected program
-// and logical IV bindings are provided by that scope, never by a prior access.
 Value BatchMemoryRewriter::lower(Value v, IRMapping &values) {
   v = sourceOperand(v);
-  if (Value known = values.lookupOrNull(v))
+  auto &mapping = projection->uses(v).coordinates ? values : lowered.scalars;
+  if (Value known = mapping.lookupOrNull(v))
     return known;
   auto materialize = [&]() -> Value {
     if (auto n = literal(v))
@@ -78,7 +77,7 @@ Value BatchMemoryRewriter::lower(Value v, IRMapping &values) {
   };
   Value result = materialize();
   if (result)
-    values.map(v, result);
+    mapping.map(v, result);
   return result;
 }
 Value BatchMemoryRewriter::splat(Value v, Type peer) {
@@ -332,6 +331,13 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
     return function.emitError("invalid planned memory shape or ABI");
   r.setInsertionPoint(op);
   loc = op->getLoc();
+  // The fresh pointer follows every pure definition that the previous
+  // access bound. No cached computation crosses a branch or a shape change.
+  auto *last = lowered.lastPointer;
+  if (last &&
+      (last->getBlock() != op->getBlock() || !last->isBeforeInBlock(op) ||
+       targetShape != ArrayRef<int64_t>(plan.targetShape)))
+    lowered = {};
   targetShape = plan.targetShape;
   SmallVector<scf::ForOp, 4> enclosing;
   for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
@@ -367,7 +373,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   int64_t count = targetShape[fusedTarget];
   auto &ir = *projection;
   using K = BatchInput;
-  IRMapping values;
+  auto &values = lowered.tensors;
   auto add = [&](Value a, Value b) { return ir.combine<arith::AddIOp>(a, b); };
   auto mul = [&](Value a, Value b) { return ir.combine<arith::MulIOp>(a, b); };
   auto origin = [&](Value v) {
@@ -383,14 +389,14 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
         !(logical && logical->loopID == id &&
           logical->distribution == BatchLogicalAxis::Cyclic))
       v = ir.combine<arith::SubIOp>(v, loop.lower);
-    values.map(v, inductionVars.lookup(id));
+    lowered.scalars.map(v, inductionVars.lookup(id));
     return v;
   };
   auto coordinate = [&](unsigned d) {
     return ir.input(K::Coordinate, d, 32, targetShape[d]);
   };
   Value pid = ir.input(K::Program, axis);
-  values.map(pid, group);
+  lowered.scalars.map(pid, group);
   Value base = mul(pid, ir.constant(count)), local = coordinate(fusedTarget);
   Value logical = origin(base), shifted = logical;
   for (auto [input, weight] : plan.maskInductions)
@@ -407,7 +413,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   // for the tensor pointer must not reuse a flat arithmetic result.
   if (!lower(base, values))
     return function.emitError("invalid projected program origin");
-  IRMapping flat = values;
+  auto &flat = lowered.flat;
   flat.map(local, flatRange(count));
   auto bound = [&](Value position, Value end) -> Value {
     auto cmp = ir.make<arith::CmpIOp>(arith::CmpIPredicate::slt, position,
@@ -465,6 +471,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   if (failed(pointer) ||
       failed(replaceAccess(op, *pointer, mask, plan, batch.factor())))
     return failure();
+  lowered.lastPointer = pointer->getDefiningOp();
   auto &proof = result.projection.emplace();
   Value bytes = ir.constant(fact.bytes);
   proof.byteBase = mul(base, bytes);
