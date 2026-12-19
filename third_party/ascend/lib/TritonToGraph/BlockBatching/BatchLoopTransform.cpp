@@ -3,6 +3,7 @@
 #include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
@@ -117,16 +118,31 @@ BatchResult<std::array<Value, 3>> retileBatchLoopBounds(
       builder.cloneWithoutRegions(*op, mapping);
     return mapping.lookup(loop.getLowerBound());
   };
-  if (!collect(collect, loop.getLowerBound()))
+  Value start = loop.getLowerBound();
+  if (!collect(collect, start))
     return decline();
-  if (blockedSpacing && axis.distribution == BatchLogicalAxis::Blocked) {
+  auto spacing = [&]() -> Value {
+    // Use the collected query (including equivalent IDs) and its remapped
+    // literal. Charge the same expansion budget as the general substitution.
+    if (queries.size() == 1) {
+      Value width;
+      auto pid = matchers::m_Val(queries.front());
+      auto operand = matchers::m_Any(&width);
+      llvm::APInt n;
+      if ((matchPattern(start, m_Op<arith::MulIOp>(pid, operand)) ||
+           matchPattern(start, m_Op<arith::MulIOp>(operand, pid))) &&
+          matchPattern(width, m_ConstantInt(&n)) && n.isStrictlyPositive())
+        return mapping.lookup(width);
+    }
     auto at = [&](int64_t p) {
       return rebuild(builder.create<arith::ConstantOp>(
           loop.getLoc(), builder.getIntegerAttr(programId.getType(), p)));
     };
     Value zero = at(0), one = at(1);
-    *blockedSpacing = builder.create<arith::SubIOp>(loop.getLoc(), one, zero);
-  }
+    return builder.create<arith::SubIOp>(loop.getLoc(), one, zero);
+  };
+  if (blockedSpacing && axis.distribution == BatchLogicalAxis::Blocked)
+    *blockedSpacing = spacing();
   if (!collect(collect, loop.getUpperBound()))
     return decline();
   Value step = remap(loop.getStep());

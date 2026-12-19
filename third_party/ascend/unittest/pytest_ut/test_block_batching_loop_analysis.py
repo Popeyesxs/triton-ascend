@@ -1,6 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Loop bounds, step proofs and per-access analysis budgets."""
 
+import re
+
 import pytest
 from triton._C.libtriton import ascend
 from block_batching_test_utils import parse, pointwise
@@ -96,21 +98,36 @@ def test_loop_bounds_keep_original_access_diagnostics(tmp_path, capped, reason, 
     assert str(module) == before
 
 
-@pytest.mark.parametrize('cyclic', [True, False])
-def test_retile_all_program_queries_on_selected_axis(tmp_path, cyclic):
+@pytest.mark.parametrize('mode', ['cyclic', 'literal', 'swapped', 'computed'])
+def test_retile_all_program_queries_on_selected_axis(tmp_path, mode):
     from block_batching_test_utils import recurrent_ir
     # The first query remains live after the loop. Only the second sets the lower bound.
     source = recurrent_ir().replace('%lo = arith.muli %p, %c',
                                     '%q = tt.get_program_id x : i32\n    %lo = arith.muli %q, %c')
     source = source.replace('%pv = tt.splat %lo', '%post = arith.muli %p, %c : i32\n    %pv = tt.splat %post')
-    if not cyclic:
+    if mode != 'cyclic':
         source = source.replace('step %step', 'step %c')
+    if mode == 'swapped':
+        source = source.replace('%q, %c', '%c, %q')
+    if mode == 'computed':
+        source = source.replace(
+            '%lo = arith.muli %q, %c', '%two = arith.constant 2 : i32\n'
+            '    %width = arith.addi %two, %two : i32\n    %lo = arith.muli %q, %width')
     module = parse(tmp_path, source)
     report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
     assert report['compile_status'] == 'REWRITTEN', report
     assert report['vv_lowering'] == 'vector_lanes_v1'
     assert module.verify()
-    assert str(module).count('tt.get_program_id') == 1
-    # Both need upper-IV. The constant step also needs lower(1)-lower(0).
-    assert str(module).count('arith.subi') == (1 if cyclic else 2)
-    assert 'arith.ceildivsi' in str(module)
+    text = str(module)
+    assert text.count('tt.get_program_id') == 1
+    prefix, body = text.split('scf.for', 1)
+    # Only a computed width needs lower(1)-lower(0). All paths protect
+    # the accumulator of a lane that finished before the last iteration.
+    assert prefix.count('arith.subi') == (mode == 'computed')
+    assert 'arith.ceildivsi' in body
+    previous = re.search(r'iter_args\((%\w+) = ', body).group(1)
+    assert re.search(rf'arith.select %\w+, %\w+, {previous} :', body)
+    if mode in ('literal', 'swapped'):
+        width = re.search(r'(%\w+) = arith.constant 4 : i32', prefix).group(1)
+        assert f'arith.maxsi {width},' in body
+        assert f'tt.splat {width} : i32 -> tensor<2xi32>' in body
