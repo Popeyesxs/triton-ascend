@@ -880,3 +880,64 @@ class TestPreparedFallback(unittest.TestCase):
         self.dispatch()
         self.assertIsNone(self.bundle.candidate)
         self.assertEqual(self.events, [("f1", "f1")])
+
+
+@pytest.mark.parametrize('depth,extend,ok', [(509, True, True), (510, False, True), (510, True, False)])
+def test_deep_guard_snapshot_and_budget(bundle_environment, depth, extend, ok):
+    env = bundle_environment
+    node = ['arg', 1, 32]
+    for _ in range(depth):
+        node = ['addi', 32, node, ['arg', 1, 32]]
+    if extend:
+        node = ['extsi', 64, node, 32]
+    bits = 64 if extend else 32
+    access = dict(root=0, bytes=4, write=False, offset=['const', 0, 64], shape=[], loops=[], pointer_checks=[],
+                  mask=['slt', node, ['const', 1000, bits], bits], volatile=False, device_address=False)
+    spec = _guard_spec(3, [access])
+    guard_module.bind_plan(spec, 'deep-guard')
+    assert guard_module.validate_plan_binding(spec)
+    report = dict(env.report, guard=spec, lane_width=2, cv_mode='disabled')
+    wrapper = batching.BatchKernel(env.base, env.candidate, batching.BatchRequest(2, 0), report, [0, 1],
+                                   publish_manifest=False)
+    args, grid = [4096, 1], (2, 1, 1)
+    expected = (True, 'PROVEN_AT_RUNTIME') if ok else (False, 'ANALYSIS_BUDGET_EXCEEDED')
+    assert guard_module.check_guard(spec, args, grid, 2) == expected
+    spec.clear()
+    assert guard_module.validate_plan_binding(wrapper.block_batching['guard'])
+    wrapper.block_batching['guard'].clear()
+    assert wrapper._contract.guard(args, grid) == expected
+
+
+def test_typed_loop_proofs_and_guard_error_order():
+    zero = ['const', 0, 32]
+    loop = dict(id=0, bits=32, lower=zero, upper=['arg', 1, 32], step=['const', 1, 32])
+    access = dict(root=0, bytes=4, write=False, offset=zero, mask=None, shape=[], pointer_checks=[], loops=[loop],
+                  volatile=False, device_address=False)
+    spec = _guard_spec(3, [access])
+    layout = dict(version=1, access_id=0, axis=0, factor=2, root=0, bytes=4, shape=[2], loops=[loop],
+                  positive=[['const', 1, 32]], checks=[zero], pointer_checks=[zero, zero])
+    args, grid = [4096, 8], (2, 1, 1)
+
+    def check(reason):
+        cached = guard_module.RuntimeGuard(spec, 2)
+        assert cached([], (0, 1, 1)) == (False, 'EMPTY_GRID')
+        assert guard_module.check_guard(spec, args, grid, 2) == cached(args, grid) == (False, reason)
+
+    for bad in (dict(loop, id=False), dict(loop, upper=['arg', 1.0, 32])):
+        spec['layout_checks'] = [dict(layout, loops=[bad])]
+        check('INVALID_LAYOUT_GUARD')
+        spec.pop('layout_checks')
+        spec['loop_schedule'] = dict(version=1, kind='sequential_iterations_v1', grid_policy='preserve', factor=2,
+                                     loop=bad)
+        check('INVALID_LOOP_SCHEDULE')
+        spec.pop('loop_schedule')
+    for index in (-1, True, 1.0):
+        spec['layout_checks'] = [dict(layout, positive=[['arg', index, 32]])]
+        check('INVALID_ARGUMENT_INDEX')
+    spec['layout_checks'] = [dict(layout, access_id=-1, positive=[['arg', 99, 32]])]
+    check('INVALID_LAYOUT_GUARD')
+    spec['layout_checks'] = []
+    access['offset'] = ['addi', 32, None, zero]
+    access['offset'][2] = access['offset']
+    assert not guard_module.validate_plan_binding(spec)
+    check('ANALYSIS_BUDGET_EXCEEDED')

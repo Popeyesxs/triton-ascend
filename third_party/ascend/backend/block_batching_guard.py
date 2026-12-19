@@ -149,6 +149,8 @@ class _Expressions:
             raise GuardFailure("INVALID_GUARD_EXPRESSION")
         name = node[0]
         if name in ("arg", "const"):
+            if name == "arg" and (type(node[1]) is not int or node[1] < 0):
+                raise GuardFailure("INVALID_ARGUMENT_INDEX")
             value = self.arguments[node[1]] if name == "arg" else node[1]
             if name == "arg" or not self.element_units:
                 value = integer(value)
@@ -272,14 +274,31 @@ def _cv_reduction_incomplete(shape, active, axes):
 
 
 def _same_expression(a, b):
-    # Python list equality alone would equate a malformed bool/float to an integer.
-    if a is b:
-        return True
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, list):
-        return len(a) == len(b) and all(map(_same_expression, a, b))
-    return a == b
+    # Python container equality treats bool, float and int as interchangeable.
+    pending = [(a, b)]
+    seen = set()
+    while pending:
+        x, y = pending.pop()
+        if x is y:
+            continue
+        if type(x) is not type(y):
+            return False
+        if isinstance(x, (list, dict)):
+            key = id(x), id(y)
+            if key in seen:
+                continue
+            seen.add(key)
+            if len(x) != len(y):
+                return False
+            if isinstance(x, dict):
+                if x.keys() != y.keys():
+                    return False
+                pending.extend((x[k], y[k]) for k in x)
+            else:
+                pending.extend(zip(x, y))
+        elif x != y:
+            return False
+    return True
 
 
 def _loop_values(loop, arguments, grid, bounds, grouped=False):
@@ -723,7 +742,7 @@ def check_layout_guards(guard, arguments, grid, factor, bounds=None):
         # A layout may remap coordinates but may not invent a loop or
         # introduce loop arguments outside the source proof's dependencies.
         source = guard["accesses"][identity]
-        if layout["loops"] != source.get("loops", []):
+        if not _same_expression(layout["loops"], source.get("loops", [])):
             raise GuardFailure("INVALID_LAYOUT_GUARD")
         if guard["version"] == 3 and source["device_address"]:
             raise GuardFailure("INVALID_LAYOUT_PROOF")
@@ -819,7 +838,8 @@ def iteration_schedule(guard, factor):
         raise GuardFailure('INVALID_LOOP_SCHEDULE')
     loop = schedule['loop']
     if (type(loop) is not dict or set(loop) != {'id', 'bits', 'lower', 'upper', 'step'}
-            or not any(loop == fact for access in guard.get('accesses', []) for fact in access.get('loops', []))
+            or not any(_same_expression(loop, fact) for access in guard.get('accesses', [])
+                       for fact in access.get('loops', []))
             or guard.get('layout_checks')):
         raise GuardFailure('INVALID_LOOP_SCHEDULE')
     return loop
@@ -977,7 +997,9 @@ def check_guard(guard, arguments, grid, factor):
             check_layout_guards(guard, arguments, grid, factor, bounds)
         check_write_alias(ranges)
         return True, "PROVEN_AT_RUNTIME"
-    except (GuardFailure, KeyError, IndexError, TypeError, OverflowError) as error:
+    except RecursionError:
+        return False, "ANALYSIS_BUDGET_EXCEEDED"
+    except (GuardFailure, KeyError, IndexError, TypeError, OverflowError, AttributeError) as error:
         return False, str(error)
 
 
@@ -1009,8 +1031,35 @@ def validate_plan_binding(guard):
                 and isinstance(guard.get('terminal_read_ids'), list) and 'ordered_effects' not in guard
                 and 'noninterference_pairs' not in guard and isinstance(guard.get('source_fingerprint'), str)
                 and len(guard['source_fingerprint']) == 64 and guard.get('plan_fingerprint') == plan_digest(guard))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False
+
+
+def copy_report(root, dependencies=None):
+    """Copy nested proof containers without spending two stack frames per operand."""
+    from copy import deepcopy
+    memo, pending = {}, []
+
+    def copy(value):
+        if type(value) not in (list, dict):
+            return value if value is None or type(value) in (str, int, bool, float) else deepcopy(value, memo)
+        if id(value) not in memo:
+            memo[id(value)] = [] if type(value) is list else {}
+            pending.append(value)
+        return memo[id(value)]
+
+    result = copy(root)
+    while pending:
+        node = pending.pop()
+        target = memo[id(node)]
+        if type(node) is list:
+            if (dependencies is not None and len(node) >= 2 and node[0] == "arg" and type(node[1]) is int
+                    and node[1] >= 0):
+                dependencies.add(node[1])
+            target.extend(map(copy, node))
+        else:
+            target.update((k, copy(v)) for k, v in node.items())
+    return result
 
 
 class RuntimeGuard:
@@ -1022,30 +1071,12 @@ class RuntimeGuard:
     """
 
     def __init__(self, guard, factor):
-        from copy import deepcopy
         from functools import lru_cache
-        specification = deepcopy(guard)
-        self._roots = frozenset(access["root"] for access in specification["accesses"])
+        self._roots = frozenset(a["root"] for a in guard["accesses"]
+                                if isinstance(a, dict) and type(a.get("root")) is int and a["root"] >= 0)
         dependencies = set(self._roots)
-
-        def visit(node):
-            # Source loops cover schedule and layout loops. Leave malformed
-            # layouts to check_layout_guards after grid and effect validation.
-            if isinstance(node, dict):
-                for name in ("offset", "mask", "pointer_checks", "positive", "checks", "lower", "upper", "step"):
-                    if name in node:
-                        visit(node[name])
-            elif isinstance(node, (list, tuple)):
-                if len(node) >= 2 and node[0] == "arg" and type(node[1]) is int:
-                    dependencies.add(node[1])
-                for operand in node:
-                    if isinstance(operand, (list, tuple, dict)):
-                        visit(operand)
-
-        for access in specification["accesses"]:
-            visit(access)
-            visit(access.get("loops"))
-        visit(specification.get("layout_checks"))
+        specification = copy_report(guard, dependencies)
+        self._unbound = lambda args, grid: check_guard(specification, args, grid, factor)
         self._indices = indices = tuple(sorted(dependencies))
 
         @lru_cache(maxsize=64)
@@ -1066,5 +1097,7 @@ class RuntimeGuard:
                     value = value.data_ptr()
                 values.append(integer(value))
             return self._prove(tuple(values), grid)
-        except (GuardFailure, IndexError, KeyError, TypeError, OverflowError) as error:
-            return False, str(error)
+        except (GuardFailure, IndexError, KeyError, TypeError, OverflowError):
+            # Dependency collection can encounter a missing argument before
+            # the first invalid effect or layout. Use the normal check order.
+            return self._unbound(arguments, grid)

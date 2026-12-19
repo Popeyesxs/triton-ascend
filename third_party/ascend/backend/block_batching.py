@@ -524,7 +524,8 @@ class BatchKernel:
         self.baseline, self.candidate = baseline, candidate
         self._vv_mode = report.get("cv_mode") == "disabled"
         if self._vv_mode:
-            report = deepcopy(report)
+            from .block_batching_guard import copy_report
+            report = copy_report(report)
         self.request, self.block_batching = request, report
         self.positions = positions
         # validated_candidate_report already checked this schedule against the exported grid.
