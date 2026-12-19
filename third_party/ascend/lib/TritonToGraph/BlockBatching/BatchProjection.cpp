@@ -19,7 +19,7 @@ void BatchUses::merge(const BatchUses &o) {
 Value BatchProjection::input(BatchInput::Kind kind, int64_t id, unsigned bits,
                              int64_t extent) {
   auto [it, fresh] =
-      bindings.try_emplace(std::make_tuple(unsigned(kind), id, bits, extent));
+      bindings.try_emplace(std::make_tuple(kind, id, bits, extent));
   if (!fresh)
     return it->second;
   Value v =

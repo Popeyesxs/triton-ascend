@@ -12,7 +12,9 @@ namespace mlir::triton::cfg {
 // A projected scalar is an ordinary MLIR SSA value. Only block arguments
 // need a binding. The same coordinate in different shapes is a distinct input.
 struct BatchInput {
-  enum Kind {
+  // DenseMapInfo uses the two highest underlying values for spare keys.
+  // A fixed underlying type makes both representable enum values.
+  enum Kind : unsigned {
     Program,
     Quotient,
     Remainder,
@@ -55,7 +57,8 @@ class BatchProjection {
   Block block;
   graph::BlockValueBuilder builder;
   SmallVector<BatchInput> inputs;
-  DenseMap<std::tuple<unsigned, int64_t, unsigned, int64_t>, Value> bindings;
+  DenseMap<std::tuple<BatchInput::Kind, int64_t, unsigned, int64_t>, Value>
+      bindings;
   DenseMap<Value, BatchUses> occurrences;
   mutable DenseMap<Value, BatchIntegerFacts> integers;
   Value record(Operation *op);

@@ -868,7 +868,8 @@ def test_checked_batching_values_under_ubsan(tmp_path, target):
              f'-DCMAKE_CXX_COMPILER={compiler}', f'-DLLVM_DIR={llvm_dir}', f'-DMLIR_DIR={llvm_dir.parent / "mlir"}']
     subprocess.run(cmake, check=True)
     subprocess.run(['cmake', '--build', str(tmp_path), '--target', target, '--parallel', '4'], check=True)
-    result = subprocess.run([str(tmp_path / target)], capture_output=True, text=True, check=True)
+    result = subprocess.run([str(tmp_path / target)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
     if target == 'TestAscendBatchEffectProjection':
         assert 'owned effect projection regressions passed' in result.stdout
     assert not result.stderr
