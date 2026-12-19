@@ -106,6 +106,7 @@ def _independent_rows(rows, operations):
     """Source proof only. The memory lowering and runtime guard are checked separately."""
     return bool(rows) and not (operations.get("scf.for") or operations.get("scf.if")) and all(
         rank == 1 and a.get("control_flow_independent") is True and a.get("proof_scope") == "existing_guard_no_wrap"
+        and not a.get("requires_layout_guard") and not a.get("symbolic_layout", a.get("symbolic_stride"))
         and a.get("action") == "Keep" and a.get("rewritten") is False and a.get("reason") == "ALREADY_STRUCTURED"
         and a.get("mask_class") == "independent_axes" for a, rank in rows)
 

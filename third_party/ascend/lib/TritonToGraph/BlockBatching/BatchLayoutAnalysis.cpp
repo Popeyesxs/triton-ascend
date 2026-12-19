@@ -395,12 +395,15 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
          : plan.symbolicBridge == Bridge::Unsupported ? "unsupported"
          : plan.symbolicBridge == Bridge::Unknown     ? "unknown"
                                                       : "not_required"},
-        {"symbolic_stride", plan.symbolic},
+        {"symbolic_layout", plan.symbolic},
+        {"symbolic_stride",
+         plan.elementStride && !plan.elementStride->parameters.empty()},
+        {"requires_layout_guard",
+         plan.action != BatchLayoutPlan::Keep && plan.linearMemoryView},
         {"element_stride", guardJSON(reportStride(plan, result))},
         // A materialized view also needs absolute pointer bounds.
-        {"proof_scope", plan.symbolic || result.projection
-                            ? "original_and_layout_runtime_guard"
-                            : "existing_guard_no_wrap"}});
+        {"proof_scope", result.projection ? "original_and_layout_runtime_guard"
+                                          : "existing_guard_no_wrap"}});
   }
   return llvm::formatv("{0}",
                        llvm::json::Value(llvm::json::Object{

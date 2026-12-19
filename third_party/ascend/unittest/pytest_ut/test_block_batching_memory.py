@@ -746,3 +746,22 @@ def test_unavailable_symbolic_column_bridge(tmp_path, op, expected):
     %xo = arith.addi %xm, %shift"""
     s = symbolic_columns_ir().replace('%xo = arith.addi %xm, %cols', pitch)
     assert analyze(tmp_path, s, factor=2, axis=1)[0]['symbolic_bridge'] == expected
+
+
+@pytest.mark.parametrize('policy', ['auto', 'semantic_only'])
+def test_layout_proof_scope_follows_materialized_access_ids(tmp_path, policy):
+    source = symbolic_columns_ir()
+    planned = analyze(tmp_path, source, factor=2, axis=1)
+    report = ascend.passes.ttir.rewrite_block_batching(parse(tmp_path, source), 2, 1, policy)
+    assert report['compile_status'] == 'REWRITTEN', report
+    actual = json.loads(report['layout_json'])['accesses']
+    checked = [x['access_id'] for x in json.loads(report['guard_json']).get('layout_checks', [])]
+    assert checked == ([0, 1] if policy == 'auto' else [])
+    assert all(a['proof_scope'] == 'existing_guard_no_wrap' for a in planned)
+    for a in planned + actual:
+        assert a['symbolic_layout'] and not a['symbolic_stride']
+        assert a['element_stride'] == ['const', 1, 64] and a['requires_layout_guard']
+    for a in actual:
+        emitted = a['access_id'] in checked
+        assert a['rewritten'] == emitted
+        assert a['proof_scope'] == ('original_and_layout_runtime_guard' if emitted else 'existing_guard_no_wrap')

@@ -645,7 +645,8 @@ def test_proved_top_level_rows_reach_backend_memory_validation(shape):
 
 
 @pytest.mark.parametrize('field,bad', [('reason', 'UNKNOWN'), ('control_flow_independent', False),
-                                       ('proof_scope', None)])
+                                       ('proof_scope', None), ('requires_layout_guard', True),
+                                       ('symbolic_layout', True)])
 def test_partial_row_evidence_retains_structural_refusal(field, bad):
     value = structured_rows()
     value['layout']['accesses'][0][field] = bad
