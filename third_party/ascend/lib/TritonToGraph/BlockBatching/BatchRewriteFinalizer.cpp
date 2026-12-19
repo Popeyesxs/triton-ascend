@@ -6,7 +6,8 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 namespace mlir::triton::cfg {
 static constexpr llvm::StringLiteral effectID = "__vv_effect_id";
-bool matchesBatchMemoryPolicy(Operation *op, const BatchFacts::Access &source) {
+static bool matchesBatchMemoryPolicy(Operation *op,
+                                     const BatchFacts::Access &source) {
   if (auto load = dyn_cast<triton::LoadOp>(op))
     return !source.write && load.getIsVolatile() == source.isVolatile &&
            static_cast<int64_t>(load.getCache()) == source.cache &&
@@ -16,11 +17,15 @@ bool matchesBatchMemoryPolicy(Operation *op, const BatchFacts::Access &source) {
          static_cast<int64_t>(store.getCache()) == source.cache &&
          static_cast<int64_t>(store.getEvict()) == source.evict;
 }
-LogicalResult markBatchEffects(ArrayRef<Operation *> effects) {
+LogicalResult verifyBatchEffects(const BatchPlan &plan,
+                                 ArrayRef<Operation *> effects) {
+  if (effects.size() != plan.facts().accesses().size())
+    return failure();
   for (auto [id, op] : llvm::enumerate(effects)) {
-    if (!op)
+    if (!op || !matchesBatchMemoryPolicy(op, plan.facts().access(id)))
       return failure();
-    op->setAttr(effectID, Builder(op->getContext()).getI64IntegerAttr(id));
+    if (!plan.isMatrix())
+      op->setAttr(effectID, Builder(op->getContext()).getI64IntegerAttr(id));
   }
   return success();
 }
@@ -81,12 +86,11 @@ LogicalResult BatchRewriteFinalizer::publish(
     auto matched = function.walk([&](Operation *op) -> WalkResult {
       if (!isa<triton::LoadOp, triton::StoreOp>(op))
         return WalkResult::advance();
-      auto id = op->getAttrOfType<IntegerAttr>(effectID);
+      auto id = dyn_cast_or_null<IntegerAttr>(op->removeAttr(effectID));
       if (!id || id.getInt() < 0 ||
           static_cast<size_t>(id.getInt()) >= counts.size() ||
           !matchesBatchMemoryPolicy(op, facts.access(id.getInt())))
         return WalkResult::interrupt();
-      op->removeAttr(effectID);
       ++counts[id.getInt()];
       return WalkResult::advance();
     });

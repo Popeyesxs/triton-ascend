@@ -90,28 +90,21 @@ bool byteOperationSupported(Operation *op, bool cv) {
              triton::SplitOp, triton::AddPtrOp, triton::LoadOp,
              triton::StoreOp>(op);
 }
-bool attrsSupported(Operation *op) {
-  const auto *descriptor = lookupBatchOp(op->getName().getStringRef());
-  return descriptor && succeeded(verifyBatchAttributes(op, *descriptor));
-}
 
 // axis=None reductions flatten even rank-one inputs with allow_reorder.
 // Choosing identity is legal; carrying that permission into the lifted type
 // would instead permit permutations across independent program lanes.
-void normalizeIdentityReductionReshapes(triton::FuncOp function) {
-  function.walk([&](triton::ReshapeOp reshape) {
-    auto type = dyn_cast<RankedTensorType>(reshape.getType());
-    if (!type || type.getRank() != 1 || type.getEncoding() ||
-        !type.hasStaticShape() || type != reshape.getSrc().getType() ||
-        !reshape.getAllowReorder() || reshape->hasAttr("efficient_layout") ||
-        !attrsSupported(reshape) || !reshape->hasOneUse())
-      return;
-    auto reduce = dyn_cast<triton::ReduceOp>(*reshape->getUsers().begin());
-    if (reduce && reduce.getAxis() == 0) {
-      reshape.getResult().replaceAllUsesWith(reshape.getSrc());
-      reshape.erase();
-    }
-  });
+bool isIdentityReductionReshape(triton::ReshapeOp reshape) {
+  auto type = reshape.getType();
+  if (!reshape.getAllowReorder() || !reshape->hasOneUse() ||
+      type.getRank() != 1 || type.getEncoding() || !type.hasStaticShape() ||
+      type != reshape.getSrc().getType() ||
+      reshape->hasAttr("efficient_layout"))
+    return false;
+  auto reduce = dyn_cast<triton::ReduceOp>(*reshape->getUsers().begin());
+  const auto *model = lookupBatchOp(reshape.getOperationName());
+  return reduce && reduce.getAxis() == 0 && model &&
+         succeeded(verifyBatchAttributes(reshape, *model));
 }
 
 // Every read must belong to the same bounded DFS prefix of the terminal
@@ -240,7 +233,6 @@ std::string BatchRewrite::validateSource(unsigned indexBits) {
   std::string normalizationReason;
   if (failed(normalizeBatchMemory(module, diagnosticOp, normalizationReason)))
     return normalizationReason;
-  normalizeIdentityReductionReshapes(function);
   originalArgCount = function.getNumArguments();
   bool valid = collect();
   describeComputation();
@@ -260,23 +252,29 @@ bool BatchRewrite::collect() {
   Operation *opaque = nullptr;
   function.walk([&](Operation *op, const WalkStage &stage) {
     if (op == function)
-      return;
+      return WalkResult::advance();
+    if (auto reshape = dyn_cast<triton::ReshapeOp>(op);
+        reshape && isIdentityReductionReshape(reshape)) {
+      reshape.getResult().replaceAllUsesWith(reshape.getSrc());
+      reshape.erase();
+      return WalkResult::skip();
+    }
     if (stage.isAfterAllRegions())
       workspace.recordSource(op);
     // Combiners have their own checks. Keep the full aggregation report
     // even for a rejected nested operation.
     if (!valid)
-      return;
+      return WalkResult::advance();
     if (opaque) {
       if (op == opaque && stage.isAfterAllRegions())
         opaque = nullptr;
-      return;
+      return WalkResult::advance();
     }
     if (stage.isBeforeAllRegions()) {
       if (&op->getBlock()->front() == op &&
           (depth > 8 || validated.size() > 8192)) {
         valid = false;
-        return;
+        return WalkResult::advance();
       }
       validated.push_back(op);
       if (auto loop = dyn_cast<scf::ForOp>(op))
@@ -288,6 +286,7 @@ bool BatchRewrite::collect() {
         opaque = op;
     } else if (stage.isAfterAllRegions())
       --depth;
+    return WalkResult::advance();
   });
   return valid;
 }
@@ -645,12 +644,12 @@ BatchRewrite::Result BatchRewrite::rewriteSequential(scf::ForOp scheduledLoop) {
   report.vvLowering = "sequential_iterations_v1";
   report.selectedAxis = plan->axis();
   report.laneWidth = plan->factor();
-  if (failed(markBatchEffects(workspace.sourceAccesses())))
+  if (failed(verifyBatchEffects(*plan, workspace.sourceAccesses())))
     return module.emitError("missing source VV effect"), failure();
   workspace.invalidateSource();
   if (failed(groupBatchLoopIterations(scheduledLoop, plan->factor())))
     return failure();
-  if (failed(finalizeComputation(true)) || failed(setGridMapping()))
+  if (failed(verifyEmission()) || failed(setGridMapping()))
     return failure();
   return publish(BatchSchedule::SequentialIterations);
 }
@@ -673,9 +672,6 @@ LogicalResult BatchRewrite::setGridMapping() {
 
 BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
                                                  bool maskedBatch) {
-  Builder builder(module.getContext());
-  if (!request.cv && failed(finalizeComputation(false)))
-    return failure();
   if (failed(setGridMapping()))
     return module.emitError(
                "block batching generated an invalid grid contract"),
@@ -684,24 +680,8 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
   // the finalizer verifies this same generation after consuming its markers.
   if (!request.semanticOnly && failed(verify(module)))
     return module.emitError("block batching generated invalid TTIR"), failure();
-  auto closure = module.walk([&](Operation *op) {
-    auto name = op->getName().getStringRef();
-    const auto *descriptor = lookupBatchOp(name);
-    if (!descriptor || !descriptor->implemented ||
-        (descriptor->model != BatchModel::Structural &&
-         failed(verifyBatchAttributes(op, *descriptor)))) {
-      op->emitError("GENERATED_OP_CLOSURE_INVALID");
-      return WalkResult::interrupt();
-    }
-    // Install compiler-only markers after checking each dot's attributes.
-    if (maskedBatch && isa<triton::DotOp>(op))
-      op->setAttr("tt.cv_batch_full_mkn", builder.getUnitAttr());
-    return WalkResult::advance();
-  });
-  if (closure.wasInterrupted())
+  if (failed(verifyEmission(maskedBatch)))
     return failure();
-  if (!request.cv && failed(markBatchEffects(workspace.semanticAccesses)))
-    return module.emitError("missing generated VV effect"), failure();
   SmallVector<BatchLayoutResult, 0> layoutResults(plan->layouts().size());
   if (!request.semanticOnly &&
       failed(BatchMemoryRewriter::rewriteViews(

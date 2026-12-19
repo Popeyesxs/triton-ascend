@@ -6,8 +6,8 @@
 #include "llvm/Support/JSON.h"
 namespace mlir::triton::cfg {
 struct BatchRewriteReport;
-LogicalResult markBatchEffects(ArrayRef<Operation *> effects);
-bool matchesBatchMemoryPolicy(Operation *op, const BatchFacts::Access &source);
+LogicalResult verifyBatchEffects(const BatchPlan &plan,
+                                 ArrayRef<Operation *> effects);
 // A successful contract can only be serialized after local verification.
 // The finalizer borrows the plan and outcomes for the duration of publish().
 class BatchRewriteFinalizer {

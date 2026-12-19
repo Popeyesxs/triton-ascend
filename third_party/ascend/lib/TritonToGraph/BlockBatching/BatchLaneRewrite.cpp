@@ -66,12 +66,6 @@ public:
         return rejection ? BatchResult<Value>::decline(std::move(*rejection))
                          : BatchResult<Value>::error({});
     }
-    for (auto [fact, op] :
-         llvm::zip_equal(plan.facts().accesses(), workspace.semanticAccesses))
-      if (!op || !matchesBatchMemoryPolicy(op, fact)) {
-        function.emitError("missing or invalid planned memory effect");
-        return BatchResult<Value>::error({});
-      }
     generated =
         {}; // Release value, block and operation bindings before erasure.
     workspace.invalidateSource();

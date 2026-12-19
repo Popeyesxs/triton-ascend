@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
+#include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -40,34 +41,58 @@ void BatchRewrite::markAggregations() {
     op->setAttr(vvAggregationId, builder.getI64IntegerAttr(id));
 }
 
-LogicalResult BatchRewrite::finalizeComputation(bool sequential) {
+// Consume correspondence markers in the same postorder traversal that
+// verifies lane op closure. Sequential groups instead use the SCF unroller.
+LogicalResult BatchRewrite::verifyEmission(bool maskedBatch) {
+  const bool sequential = plan->preservesGrid();
   unsigned generated = 0;
-  auto walk = function.walk([&](Operation *op) -> WalkResult {
-    if (!isa<triton::ReduceOp, triton::ScanOp>(op))
+  auto checked = module.walk([&](Operation *op) -> WalkResult {
+    bool aggregation = !request.cv && isa<triton::ReduceOp, triton::ScanOp>(op);
+    auto id =
+        aggregation
+            ? dyn_cast_or_null<IntegerAttr>(op->removeAttr(vvAggregationId))
+            : IntegerAttr{};
+    if (!sequential) {
+      const auto *model = lookupBatchOp(op->getName().getStringRef());
+      if (!model || !model->implemented ||
+          (model->model != BatchModel::Structural &&
+           failed(verifyBatchAttributes(op, *model))))
+        return op->emitError("GENERATED_OP_CLOSURE_INVALID");
+      // Install compiler-only markers after checking each dot's attributes.
+      if (maskedBatch && isa<triton::DotOp>(op))
+        op->setAttr("tt.cv_batch_full_mkn", UnitAttr::get(op->getContext()));
+    }
+    if (!aggregation)
       return WalkResult::advance();
-    auto id = dyn_cast_or_null<IntegerAttr>(op->removeAttr(vvAggregationId));
+    auto invalid = [&] {
+      return op->emitError("invalid VV aggregation correspondence");
+    };
     if (!id || id.getInt() < 0 ||
         static_cast<size_t>(id.getInt()) >= aggregations->size() ||
         !op->getNumOperands())
-      return WalkResult::interrupt();
+      return invalid();
     auto &a = (*aggregations)[id.getInt()];
     auto type = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
     auto axis = op->getAttrOfType<IntegerAttr>("axis");
     if (!a.valid() || !type || !axis || a.scan != isa<triton::ScanOp>(op) ||
         a.inputs.size() != op->getNumOperands())
-      return WalkResult::interrupt();
+      return invalid();
     // A uniform operation can retain its domain in either schedule.
     bool prefix = !sequential && type.getRank() == a.type.getRank() + 1;
     if (type.getShape().drop_front(prefix) != a.type.getShape() ||
         (prefix && type.getDimSize(0) != request.factor) ||
         axis.getInt() != a.axis + prefix)
-      return WalkResult::interrupt();
+      return invalid();
     a.targets.push_back({generated++, type, prefix});
     return WalkResult::advance();
   });
-  if (walk.wasInterrupted())
-    return function.emitError("invalid VV aggregation correspondence"),
-           failure();
+  if (checked.wasInterrupted())
+    return failure();
+  if (!sequential &&
+      failed(verifyBatchEffects(*plan, workspace.semanticAccesses)))
+    return function.emitError("missing or invalid planned memory effect");
+  if (request.cv)
+    return success();
   for (const auto &a : *aggregations)
     if (a.targets.empty() || (!sequential && a.targets.size() != 1))
       return function.emitError("missing VV aggregation correspondence"),

@@ -941,3 +941,24 @@ def test_cv_spatial_control_commit_or_retry(tmp_path, factor, initializer):
         assert report['cv_lowering'] == 'm_concat_matmul_uniform_control'
         assert 'cv_loop_fusion_rejection' not in guard
         assert guard['cv_control_flow_contract']['lane_semantics'] == 'spatial_concatenation'
+
+
+@pytest.mark.parametrize("kind,extra,accepted", [("sum", "", True), ("sum", " efficient_layout", False),
+                                                 ("scan", "", False)])
+def test_collect_normalizes_only_safe_reduction_reshapes(tmp_path, kind, extra, accepted):
+    aggregate = 'tt.reduce' if kind == 'sum' else 'tt.scan'
+    source = reduction_ir(kind).replace(
+        f'%reduced = "{aggregate}"(%v)',
+        f'%flat = tt.reshape %v allow_reorder{extra} : tensor<4xf32> -> tensor<4xf32>\n'
+        f'    %reduced = "{aggregate}"(%flat)')
+    module = parse(tmp_path, source)
+    before = str(module)
+    assert 'allow_reorder' in before
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0)
+    assert module.verify()
+    if accepted:
+        assert report["compile_status"] == "REWRITTEN", report
+        assert "allow_reorder" not in str(module) and "__vv_aggregation_id" not in str(module)
+        assert json.loads(report["computation_json"])["aggregations"][0]["lifted_axis"] == 1
+    else:
+        assert report["compile_status"] == "REJECTED" and str(module) == before

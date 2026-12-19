@@ -78,7 +78,7 @@ private:
   std::optional<BatchDiagnostic> analyzeVariation(int candidate);
   llvm::json::Value computationJSON() const;
   void markAggregations();
-  LogicalResult finalizeComputation(bool sequential);
+  LogicalResult verifyEmission(bool maskedBatch = false);
   Result reject(StringRef reason);
   std::string validateSource(unsigned indexBits);
   bool collect();
