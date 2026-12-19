@@ -21,11 +21,11 @@ Value BatchAffineForm::emit(BatchProjection &ir, const Coefficient &row) const {
 std::optional<BatchCoefficient> BatchCoefficient::divide(int64_t d) const {
   if (d <= 0 || constant % d)
     return {};
-  BatchCoefficient result{constant / d, {}};
-  for (int64_t value : parameters) {
+  BatchCoefficient result{constant / d, parameters};
+  for (int64_t &value : result.parameters) {
     if (value % d)
       return {};
-    result.parameters.push_back(value / d);
+    value /= d;
   }
   return result;
 }
@@ -155,39 +155,36 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
     if (bound > INT64_MAX) {
       // Cancellation can make the sum of absolute weights pessimistic.
       // Flatten the separately bounded children before any reassociation.
-      SmallVector<int64_t> lhs, rhs;
-      auto flatten = [&](const Term &t, SmallVector<int64_t> &row) {
-        return t.bound <= INT64_MAX && t.value.isPureAffine() &&
-               succeeded(getFlattenedAffineExpr(t.value, dims.size(),
-                                                symbols.size(), &row)) &&
-               row.size() == dims.size() + symbols.size() + 1;
-      };
-      if (!parameter || !flatten(*x, lhs) || !flatten(*y, rhs))
+      if (!parameter || x->bound > INT64_MAX || y->bound > INT64_MAX ||
+          !x->value.isPureAffine() || !y->value.isPureAffine())
         return {};
-      auto compact = [&](Term &t, ArrayRef<int64_t> row) {
-        t.bound = 0;
-        for (int64_t v : row)
-          t.bound += v < 0 ? -__int128(v) : v;
-        if (t.bound > INT64_MAX)
-          return false;
-        t.value = getAffineExprFromFlatForm(row, dims.size(), symbols.size(),
-                                            {}, ctx);
-        return true;
-      };
+      auto map = AffineMap::get(dims.size(), symbols.size(),
+                                {x->value, y->value}, ctx);
+      std::vector<SmallVector<int64_t, 8>> rows;
+      if (failed(getFlattenedAffineExprs(map, &rows)))
+        return {};
       if (!mul) {
-        for (auto [a, b] : llvm::zip_equal(lhs, rhs))
+        for (auto [a, b] : llvm::zip_equal(rows.front(), rows.back()))
           if (sub ? llvm::SubOverflow(a, b, a) : llvm::AddOverflow(a, b, a))
             return {};
-        if (!compact(*x, lhs))
+        rows.pop_back();
+        y->value = getAffineConstantExpr(0, ctx);
+      }
+      // One combined row for a sum, two independently reduced factors for
+      // a product. Keep the syntactic dependencies until the result is known.
+      bound = 1;
+      for (auto [i, row] : llvm::enumerate(rows)) {
+        __int128 norm = 0;
+        for (int64_t value : row)
+          norm += value < 0 ? -__int128(value) : value;
+        if (norm > INT64_MAX)
           return {};
-        x->dimension |= y->dimension;
-        x->symbol |= y->symbol;
-        *y = literal(0);
-      } else if (!compact(*x, lhs) || !compact(*y, rhs))
-        return {};
-      bound = mul ? x->bound * y->bound : x->bound;
-      if (bound > INT64_MAX)
-        return {};
+        bound *= norm;
+        if (bound > INT64_MAX)
+          return {};
+        (i ? y : x)->value = getAffineExprFromFlatForm(row, dims.size(),
+                                                       symbols.size(), {}, ctx);
+      }
     }
     AffineExpr v = mul   ? x->value * y->value
                    : sub ? x->value - y->value

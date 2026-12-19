@@ -291,6 +291,19 @@ int main() {
          reduced->lookup({K::Program, 0, 0}).parameters.front() == 2);
   assert(!prove(ir.combine<arith::AddIOp>(large, small), Profile::Parameter));
   assert(!prove(mul(reducedPitch, arg), Profile::Parameter));
+  // Each child fits, but the uncompressed product of the bounds does not.
+  // Normalize both orientations and reject true overflow after compression.
+  auto part = mul(arg, value(int64_t{1} << 61));
+  auto one =
+      ir.combine<arith::SubIOp>(ir.combine<arith::AddIOp>(part, arg), part);
+  auto negativeStride = mul(pid, value(-3));
+  for (Value product : {mul(one, negativeStride), mul(negativeStride, one)}) {
+    auto row = prove(product, Profile::Parameter);
+    assert(row && row->lookup({K::Program, 0, 0}).parameters.front() == -3);
+  }
+  assert(!prove(mul(part, mul(pid, value(4))), Profile::Parameter));
+  assert(!prove(ir.combine<arith::SubIOp>(value(-1), value(INT64_MAX)),
+                Profile::Parameter));
   auto mixedSum = ir.combine<arith::AddIOp>(pid, arg);
   auto cancel = [&](Value a, Value b) {
     return prove(mul(ir.combine<arith::SubIOp>(mixedSum, a), b),
