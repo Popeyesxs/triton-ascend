@@ -546,6 +546,21 @@ def test_view_index_induction_requires_proven_layout(tmp_path, layout, mask_only
     assert all(view['rewritten'] for view in json.loads(report['layout_json'])['accesses'])
 
 
+def test_static_view_checks_padded_addresses(tmp_path):
+    from triton.backends.ascend.block_batching_guard import check_guard
+    module = parse(tmp_path, pointwise(0))
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0)
+    assert module.verify() and report['compile_status'] == 'REWRITTEN'
+    guard = json.loads(report['guard_json'])
+    assert len(guard['layout_checks']) == 2
+    prove = RuntimeGuard(guard, 2)
+    # Three original rows of four f32 values are widened to two rows of eight.
+    for distance in (64, 60, 52, 44, 64):
+        args = [2**64 - distance, 2**30, 12]
+        expected = (True, 'PROVEN_AT_RUNTIME') if distance >= 64 else (False, 'INDEX_OVERFLOW')
+        assert check_guard(guard, args, (3, 1, 1), 2) == prove(args, (3, 1, 1)) == expected
+
+
 def test_semantic_loop_keeps_source_mask_proof(tmp_path):
     from block_batching_test_utils import recurrent_ir
     source = recurrent_ir()

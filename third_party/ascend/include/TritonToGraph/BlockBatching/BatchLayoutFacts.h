@@ -36,12 +36,6 @@ struct BatchLayoutPlan {
   std::string location;
   BatchExprRef coordinate, upper;
   bool controlFlowIndependent = false;
-  bool needsLayoutGuard() const {
-    return symbolic || !maskInductions.empty() ||
-           llvm::any_of(restTerms, [](const BatchLayoutTerm &term) {
-             return term.kind == BatchExpr::Induction;
-           });
-  }
 };
 // The accepted plan owns its proof. An attempt records only its outcome.
 struct BatchLayoutResult {

@@ -489,14 +489,13 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
     Value value;
     E proof;
   };
-  bool guarded = plan.needsLayoutGuard();
   auto literal = [&](int64_t n) {
-    return Term{constant(n), guarded ? K::leaf(K::Constant, n, 64) : nullptr};
+    return Term{constant(n), K::leaf(K::Constant, n, 64)};
   };
   auto term = [&](E e) { return Term{expression(e), e}; };
   auto combine = [&](K::Kind kind, Term a, Term b) {
     return Term{binary(kind, a.value, b.value),
-                guarded ? K::node(kind, 64, a.proof, b.proof) : nullptr};
+                K::node(kind, 64, a.proof, b.proof)};
   };
   auto add = [&](Term a, Term b) { return combine(K::Add, a, b); };
   auto mul = [&](Term a, Term b) { return combine(K::Mul, a, b); };
@@ -512,9 +511,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
     return Term{inductionVars.lookup(id), e};
   };
   auto coordinate = [&](unsigned d) {
-    return Term{range(d), guarded
-                              ? K::leaf(K::Coordinate, d, 32, targetShape[d])
-                              : nullptr};
+    return Term{range(d), K::leaf(K::Coordinate, d, 32, targetShape[d])};
   };
   auto origin = [&](Term v) {
     return plan.origin ? add(v, literal(plan.origin)) : v;
@@ -579,25 +576,25 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   if (failed(pointer) ||
       failed(replaceAccess(op, *pointer, mask, plan, batch.factor())))
     return failure();
-  if (guarded) {
-    auto &proof = result.projection.emplace();
-    proof.shape = std::move(targetShape);
-    auto sum = [](Term x, Term y) {
-      return K::node(K::Add, 64, x.proof, y.proof);
-    };
-    auto bytes = [&](E x) {
-      return K::node(K::Mul, 64, x, K::leaf(K::Constant, fact.bytes, 64));
-    };
-    proof.byteBase = bytes(base.proof);
-    proof.byteOffset = bytes(sum(base, offset));
-    proof.checks = {
-        logical.proof,  sum(logical, local),
-        endpoint.proof, K::node(K::MinSI, 64, upper.proof, endpoint.proof),
-        base.proof,     offset.proof,
-        proof.byteBase, proof.byteOffset};
-    if (moves)
-      proof.checks.push_back(sum(shifted, local));
-  }
+  // Even a constant stride can carry a padded lane past the runtime base's
+  // address space. Check both addptr steps over the full physical tile.
+  auto &proof = result.projection.emplace();
+  proof.shape = std::move(targetShape);
+  auto sum = [](Term x, Term y) {
+    return K::node(K::Add, 64, x.proof, y.proof);
+  };
+  auto bytes = [&](E x) {
+    return K::node(K::Mul, 64, x, K::leaf(K::Constant, fact.bytes, 64));
+  };
+  proof.byteBase = bytes(base.proof);
+  proof.byteOffset = bytes(sum(base, offset));
+  proof.checks = {
+      logical.proof,  sum(logical, local),
+      endpoint.proof, K::node(K::MinSI, 64, upper.proof, endpoint.proof),
+      base.proof,     offset.proof,
+      proof.byteBase, proof.byteOffset};
+  if (moves)
+    proof.checks.push_back(sum(shifted, local));
   result.rewritten = true;
   return success();
 }

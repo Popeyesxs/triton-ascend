@@ -347,8 +347,7 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
          result.rewritten ? "strided_block_candidate" : "semantic"},
         {"symbolic_stride", plan.symbolic},
         {"element_stride", batchExprJSON(plan.elementStride)},
-        // Symbolic strides always require a proof. A shifted mask adds
-        // one only if the physical view was actually materialized.
+        // A materialized view also needs absolute pointer bounds.
         {"proof_scope", plan.symbolic || result.projection
                             ? "original_and_layout_runtime_guard"
                             : "existing_guard_no_wrap"}});

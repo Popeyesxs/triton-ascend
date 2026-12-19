@@ -9,7 +9,7 @@
 #include <cstdint>
 
 namespace mlir::triton::cfg {
-inline constexpr unsigned kBatchImplementationVersion = 63;
+inline constexpr unsigned kBatchImplementationVersion = 64;
 enum class BatchModel {
   Domain,
   Constant,

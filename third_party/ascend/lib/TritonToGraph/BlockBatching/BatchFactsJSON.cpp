@@ -114,8 +114,7 @@ BatchResult<std::string> encodeBatchGuard(const BatchAppliedRewrite &applied) {
   llvm::json::Array layoutChecks;
   for (const auto &layout : applied.layouts()) {
     const auto &planned = plan.layouts()[layout.accessID];
-    if (layout.projection.has_value() !=
-        (planned.needsLayoutGuard() && layout.rewritten))
+    if (layout.projection.has_value() != layout.rewritten)
       return Result::error({"invalid finalized layout projection",
                             "encode",
                             {},
