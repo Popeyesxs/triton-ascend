@@ -66,16 +66,17 @@ def admit_batch_rewrite(report, opt, layout_policy, batch_source):
     report["layout"].update(requested_policy=opt.block_batching_layout, selected_policy=layout_policy)
     report["guard"] = json.loads(report.pop("guard_json"))
     # Check the native mapping before signing it, without overwriting its axis.
-    if (report["guard"].get("axis") != report["selected_axis"]
-            or report["guard"].get("factor") != opt.block_batching_factor):
+    from .block_batching_guard import bind_plan, static_cv_mask_refusal, valid_plan_header
+    if (not valid_plan_header(report["guard"], opt.block_batching_factor)
+            or type(report["selected_axis"]) is not int or report["guard"]["axis"] != report["selected_axis"]):
         raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
     if report.get("cv_lowering") in CV_MASKED_BATCH_LOWERINGS:
         report["guard"]["require_same_fractal_bounds"] = True
-        from .block_batching_guard import static_cv_mask_refusal
         reason = static_cv_mask_refusal(report["guard"])
+        if reason == "CV_BATCH_DOT_CONTRACT_NOT_PROVEN":
+            raise BatchCompileError("CV_MASKED_BATCH_DOT_CONTRACT_MISSING", kind="InvalidArtifact", stage="ttir")
         if reason:
             return BatchDecline(reason, "ttir")
-    from .block_batching_guard import bind_plan
     bind_plan(report["guard"], batch_source)
     report["owner"] = "block_batching"
     refusal = vv_computation_refusal(report)

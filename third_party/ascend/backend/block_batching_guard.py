@@ -976,9 +976,16 @@ def _valid_header(guard, factor):
         return False
     if version < 3:
         return bool(guard["accesses"])
-    return (guard.get("plan_kind") == "unified" and guard.get("semantic_contract_version") == 4
-            and guard.get("memory_policy") == "disjoint_or_terminal_store" and "ordered_effects" not in guard
-            and "noninterference_pairs" not in guard and type(guard.get("factor")) is int and guard["factor"] == factor)
+    return (guard.get("plan_kind") == "unified" and type(guard.get("semantic_contract_version")) is int
+            and guard["semantic_contract_version"] == 4 and guard.get("memory_policy") == "disjoint_or_terminal_store"
+            and "ordered_effects" not in guard and "noninterference_pairs" not in guard
+            and type(guard.get("factor")) is int and guard["factor"] == factor)
+
+
+def valid_plan_header(guard, factor):
+    return (type(factor) is int and 2 <= factor <= 64 and _valid_header(guard, factor) and guard["version"] == 3
+            and type(guard.get("axis")) is int and guard["axis"] in (0, 1, 2)
+            and isinstance(guard.get("terminal_read_ids"), list))
 
 
 def check_guard(guard, arguments, grid, factor):
@@ -1022,13 +1029,10 @@ def bind_plan(guard, source):
 
 def validate_plan_binding(guard):
     from .block_batching import IMPLEMENTATION_VERSION
-    if not isinstance(guard, dict):
-        return False
     try:
-        return (type(guard.get('version')) is int and guard['version'] == 3
+        return (isinstance(guard, dict) and valid_plan_header(guard, guard.get('factor'))
                 and type(guard.get('implementation_version')) is int
                 and guard['implementation_version'] == IMPLEMENTATION_VERSION
-                and _valid_header(guard, guard.get('factor')) and isinstance(guard.get('terminal_read_ids'), list)
                 and isinstance(guard.get('source_fingerprint'), str) and len(guard['source_fingerprint']) == 64
                 and guard.get('plan_fingerprint') == plan_digest(guard))
     except (TypeError, ValueError, RecursionError):

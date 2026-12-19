@@ -1108,3 +1108,21 @@ def test_static_cv_mask_reuses_only_proved_constant_operands():
     assert guard_module.static_cv_mask_refusal(spec) is None
     access['mask'] = ['and', ['slt', row, limit, 32], access['mask']]
     assert guard_module.static_cv_mask_refusal(spec) == 'CV_BATCH_PADDING_NOT_PROVEN'
+
+
+@pytest.mark.parametrize("field,value", [("axis", False), ("axis", 0.0), ("factor", 2.0),
+                                         ("semantic_contract_version", 4.0), ("cv_mask_contract", {})])
+def test_invalid_native_guard_is_never_signed(field, value):
+    import json
+    reports = importlib.import_module(PACKAGE + ".block_batching_report")
+    opt = SimpleNamespace(block_batching_implementation=batching.IMPLEMENTATION_VERSION, block_batching_layout="auto",
+                          block_batching_factor=2)
+    spec = _guard_spec(3, [])
+    spec[field] = value
+    report = dict(implementation_version=opt.block_batching_implementation, compile_status="REWRITTEN", lane_width=2,
+                  selected_axis=0, layout_json="{}", guard_json=json.dumps(spec), cv_lowering="rank3_masked_batch_v1")
+    reason = "CV_MASKED_BATCH_DOT_CONTRACT_MISSING" if field == "cv_mask_contract" else "CANDIDATE_LAYOUT_MISMATCH"
+    with pytest.raises(worker_module.BatchCompileError, match=reason) as error:
+        reports.admit_batch_rewrite(report, opt, "auto", "source")
+    assert (error.value.kind, error.value.stage) == ("InvalidArtifact", "ttir")
+    assert 'plan_fingerprint' not in report['guard']
