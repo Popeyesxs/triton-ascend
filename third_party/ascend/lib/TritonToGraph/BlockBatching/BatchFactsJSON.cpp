@@ -20,12 +20,12 @@ llvm::json::Value effectsJSON(const BatchFacts &facts,
   };
   llvm::json::Array accesses, obligations;
   using A = llvm::json::Array;
-  for (auto [id, slot] : llvm::enumerate(facts.effects())) {
-    const auto &fact = facts.access(id);
+  for (auto [id, fact] : llvm::enumerate(facts.accesses())) {
+    const auto &slot = fact.joint;
     accesses.push_back(llvm::json::Object{
         {"root", fact.root},
         {"offset", encode(slot.offset ? slot.offset : fact.byteOffset)},
-        {"shape", slot.jointWidth ? A{slot.jointWidth} : A(fact.shape)},
+        {"shape", slot.width ? A{slot.width} : A(fact.shape)},
         {"mask", encode(slot.mask ? slot.mask : fact.mask)},
         {"write", fact.write},
         {"bytes", fact.bytes},

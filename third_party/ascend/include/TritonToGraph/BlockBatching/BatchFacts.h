@@ -22,34 +22,41 @@ public:
     llvm::SmallVector<unsigned, 0> loopIDs;
     bool isVolatile = false, deviceAddress = false, normalizedPointer = false;
     int64_t cache = 0, evict = 0;
-  };
-  struct EffectSlot {
-    Value offset, mask;
-    int64_t jointWidth = 0;
+    // Coalescing adjacent scalar stores affects only the alias proof, never
+    // the source pointer checks or the layout candidate.
+    struct {
+      Value offset, mask;
+      int64_t width = 0;
+    } joint{};
   };
   static std::optional<BatchFacts>
   createChecked(llvm::SmallVector<Access, 0> accesses,
-                llvm::SmallVector<EffectSlot, 0> slots,
                 llvm::SmallVector<BatchLoopFact, 0> loops,
                 std::shared_ptr<BatchProjection> projection) {
-    if (!projection || accesses.size() != slots.size())
+    if (!projection)
       return std::nullopt;
-    BatchFacts facts(std::move(accesses), std::move(slots), std::move(loops));
-    facts.storage = std::move(projection);
+    llvm::sort(loops, [](const auto &a, const auto &b) { return a.id < b.id; });
+    BatchFacts facts(std::move(accesses), std::move(loops),
+                     std::move(projection));
     for (auto [i, loop] : llvm::enumerate(facts.loopFacts))
       if (loop.projection != facts.storage ||
           (i && facts.loopFacts[i - 1].id == loop.id))
         return std::nullopt;
-    for (const auto &access : facts.accessFacts)
+    for (const auto &access : facts.accessFacts) {
+      const auto &joint = access.joint;
+      if ((joint.offset ? joint.width < 2 || joint.width > 64 || joint.mask
+                        : joint.width != 0) ||
+          (joint.mask && literal(joint.mask) != 0))
+        return std::nullopt;
       for (unsigned id : access.loopIDs)
         if (!facts.findLoop(id))
           return std::nullopt;
+    }
     return facts;
   }
   BatchProjection &projection() const { return *storage; }
   llvm::ArrayRef<Access> accesses() const { return accessFacts; }
   const Access &access(unsigned id) const { return accessFacts[id]; }
-  llvm::ArrayRef<EffectSlot> effects() const { return effectSlots; }
   llvm::ArrayRef<BatchLoopFact> loops() const { return loopFacts; }
   const BatchLoopFact *findLoop(unsigned id) const {
     auto it =
@@ -61,16 +68,12 @@ public:
 
 private:
   BatchFacts(llvm::SmallVector<Access, 0> accesses,
-             llvm::SmallVector<EffectSlot, 0> slots,
-             llvm::SmallVector<BatchLoopFact, 0> loops)
-      : accessFacts(std::move(accesses)), effectSlots(std::move(slots)),
-        loopFacts(std::move(loops)) {
-    llvm::sort(loopFacts,
-               [](const auto &a, const auto &b) { return a.id < b.id; });
-  }
+             llvm::SmallVector<BatchLoopFact, 0> loops,
+             std::shared_ptr<BatchProjection> projection)
+      : storage(std::move(projection)), accessFacts(std::move(accesses)),
+        loopFacts(std::move(loops)) {}
   std::shared_ptr<BatchProjection> storage;
   llvm::SmallVector<Access, 0> accessFacts;
-  llvm::SmallVector<EffectSlot, 0> effectSlots;
   llvm::SmallVector<BatchLoopFact, 0> loopFacts;
 };
 } // namespace mlir::triton::cfg

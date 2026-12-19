@@ -31,7 +31,7 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   EXPECT_TRUE(workspace.validSourceMapping(1));
   EXPECT_FALSE(workspace.sourceFact(op));
   auto facts = BatchFacts::createChecked(
-      {{}}, {{}}, {}, std::make_shared<BatchProjection>(&context));
+      {{}}, {}, std::make_shared<BatchProjection>(&context));
   ASSERT_TRUE(facts);
   workspace.facts = std::make_shared<const BatchFacts>(std::move(*facts));
   EXPECT_EQ(workspace.sourceFact(op), &workspace.facts->access(0));
@@ -87,7 +87,7 @@ TEST(BatchRewriteWorkspaceTest, ReindexRequiresFreshFacts) {
   BatchRewriteWorkspace workspace;
   workspace.recordAccess(a->getOperation());
   auto facts = BatchFacts::createChecked(
-      {{}}, {{}}, {}, std::make_shared<BatchProjection>(&context));
+      {{}}, {}, std::make_shared<BatchProjection>(&context));
   ASSERT_TRUE(facts);
   auto frozen = std::make_shared<const BatchFacts>(std::move(*facts));
   workspace.facts = frozen;

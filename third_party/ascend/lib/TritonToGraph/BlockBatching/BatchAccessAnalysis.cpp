@@ -29,26 +29,22 @@ E scale(BatchProjection &ir, E value, int64_t factor) {
 // One convex hull per scalar column falsely aliases interleaved row fields.
 // Group only unconditional, adjacent fields of the same scalar SSA pointer.
 // The IR and layout access IDs remain unchanged; only the proof is normalized.
-SmallVector<BatchFacts::EffectSlot, 0>
-jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
-                        ArrayRef<BatchFacts::Access> accesses,
-                        ArrayRef<Operation *> sources) {
-  SmallVector<BatchFacts::EffectSlot, 0> effects(accesses.size());
+void jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
+                             MutableArrayRef<BatchFacts::Access> accesses,
+                             ArrayRef<Operation *> sources) {
   llvm::DenseMap<Value, SmallVector<std::pair<int64_t, unsigned>>> groups;
   for (auto [id, fact] : llvm::enumerate(accesses)) {
     auto store = dyn_cast<triton::StoreOp>(sources[id]);
-    if (!store || store->getParentOp() != function.getOperation() ||
-        store.getMask() || !fact.shape.empty() || !fact.loopIDs.empty() ||
-        fact.isVolatile)
+    if (!store || store->getParentOp() != function || store.getMask() ||
+        !fact.shape.empty())
       continue;
     Value base = store.getPtr();
     int64_t column = 0;
-    if (auto addptr = base.getDefiningOp<triton::AddPtrOp>()) {
-      IntegerAttr attr;
-      if (matchPattern(addptr.getOffset(), m_Constant(&attr))) {
-        column = attr.getInt();
-        base = addptr.getPtr();
-      }
+    auto addptr = base.getDefiningOp<triton::AddPtrOp>();
+    IntegerAttr attr;
+    if (addptr && matchPattern(addptr.getOffset(), m_Constant(&attr))) {
+      column = attr.getInt();
+      base = addptr.getPtr();
     }
     groups[base].push_back({column, static_cast<unsigned>(id)});
   }
@@ -57,30 +53,26 @@ jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
     if (members.size() < 2 || members.size() > 64)
       continue;
     llvm::sort(members);
-    unsigned first = members.front().second;
-    const auto &leader = accesses[first];
-    bool contiguous = true;
-    for (auto [column, member] : llvm::enumerate(members)) {
-      const auto &fact = accesses[member.second];
-      contiguous &= member.first == static_cast<int64_t>(column) &&
-                    fact.root == leader.root && fact.bytes == leader.bytes;
-    }
-    if (!contiguous)
+    auto &leader = accesses[members.front().second];
+    if (!llvm::all_of(llvm::enumerate(members), [&](auto item) {
+          auto [column, id] = item.value();
+          return column == static_cast<int64_t>(item.index()) &&
+                 accesses[id].root == leader.root &&
+                 accesses[id].bytes == leader.bytes;
+        }))
       continue;
     // Existing ByteDomain joint injectivity still rejects short row strides,
     // repeated grid axes and aliases with all other read/write effects.
-    auto &joint = effects[first];
     int64_t count = members.size();
-    joint.jointWidth = count;
-    joint.offset = ir.combine<arith::AddIOp>(
+    leader.joint.width = count;
+    leader.joint.offset = ir.combine<arith::AddIOp>(
         leader.byteOffset,
         scale(ir, ir.input(K::Coordinate, 0, 32, count), leader.bytes));
     // Keep member slots and original address/pointer checks. False suppresses
     // only redundant alias hulls, after the guard checks their arithmetic.
     for (auto member : llvm::drop_begin(members))
-      effects[member.second].mask = ir.constant(0, 1);
+      accesses[member.second].joint.mask = ir.constant(0, 1);
   }
-  return effects;
 }
 } // namespace
 
@@ -688,13 +680,11 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
   for (auto &entry : workspace.integerAddresses)
     if (!entry.second.base)
       addressInteger(entry.first, nullptr);
-  auto slots = jointScalarStoreEffects(function, ir, accesses,
-                                       workspace.sourceAccesses());
-  SmallVector<BatchLoopFact, 0> table;
-  for (auto &entry : loopsByID)
-    table.push_back(std::move(entry.second.fact));
-  auto frozen = BatchFacts::createChecked(std::move(accesses), std::move(slots),
-                                          std::move(table), storage);
+  jointScalarStoreEffects(function, ir, accesses, workspace.sourceAccesses());
+  SmallVector<BatchLoopFact, 0> table(llvm::map_range(
+      loopsByID, [](auto &entry) { return std::move(entry.second.fact); }));
+  auto frozen =
+      BatchFacts::createChecked(std::move(accesses), std::move(table), storage);
   if (!frozen) {
     workspace.invalidateSource();
     return Result::error(

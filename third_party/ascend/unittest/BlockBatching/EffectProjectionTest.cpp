@@ -57,11 +57,10 @@ int main() {
     inner.step = outer.step = ir.constant(1, 32);
     source.loopIDs = {inner.id, outer.id};
     llvm::SmallVector<BatchFacts::Access, 0> accesses{source, source};
-    llvm::SmallVector<BatchFacts::EffectSlot, 0> overrides(2);
-    overrides[1].mask = ir.constant(0, 1);
+    accesses[1].joint.mask = ir.constant(0, 1);
     vv = BatchFacts::createChecked(
-        std::move(accesses), std::move(overrides),
-        llvm::SmallVector<BatchLoopFact, 0>{inner, outer}, storage);
+        std::move(accesses), llvm::SmallVector<BatchLoopFact, 0>{inner, outer},
+        storage);
   }
   check(vv.has_value(), "sparse valid loop IDs must freeze");
   auto wire = batchEffectsJSON(*vv);
@@ -89,17 +88,18 @@ int main() {
             vv->accesses()[1].loopIDs[1] == 2 &&
             vv->projection().binding(vv->findLoop(7)->upper).id == 4,
         "stable sparse IDs must survive source destruction");
-  check(!vv->accesses()[1].mask && literal(vv->effects()[1].mask) == 0,
+  check(!vv->accesses()[1].mask && literal(vv->access(1).joint.mask) == 0,
         "guard normalization must not modify original facts");
   check(vv->loops()[0].id == 2 && vv->loops()[1].id == 7,
         "loop table order is independent of the access nesting order");
   BatchFacts::Access dangling;
+  auto owner = std::make_shared<BatchProjection>(&context);
+  dangling.joint.width = 2;
+  check(!BatchFacts::createChecked({dangling}, {}, owner),
+        "a joint store must carry its replacement byte offset");
+  dangling.joint = {};
   dangling.loopIDs.push_back(9);
-  check(!BatchFacts::createChecked({dangling}, {}, {},
-                                   std::make_shared<BatchProjection>(&context)),
-        "missing effect slot must fail");
-  check(!BatchFacts::createChecked({dangling}, {{}}, {},
-                                   std::make_shared<BatchProjection>(&context)),
+  check(!BatchFacts::createChecked({dangling}, {}, owner),
         "unknown loop ID must fail");
   auto facts = std::make_shared<const BatchFacts>(*vv);
   llvm::SmallVector<BatchLayoutPlan, 0> layouts(2);

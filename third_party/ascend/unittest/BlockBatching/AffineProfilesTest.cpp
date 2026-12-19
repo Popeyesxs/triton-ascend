@@ -126,9 +126,7 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   group[4].mask = ir.make<arith::AndIOp>(source.mask, source.mask);
   group[5].mask =
       bound(add(scale(pid, 8), add(scale(ir.range(0, x), 4), ir.range(0, y))));
-  auto facts = BatchFacts::createChecked(
-      std::move(group), llvm::SmallVector<BatchFacts::EffectSlot, 0>(6), {},
-      storage);
+  auto facts = BatchFacts::createChecked(std::move(group), {}, storage);
   assert(facts);
   BatchLayoutPlanner planner(*facts);
   auto plans = planner.plan(0, 2);
