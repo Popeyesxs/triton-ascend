@@ -98,7 +98,7 @@ def _grid(grid):
     return grid
 
 
-def _check_request(guard, arguments, grid, factor):
+def _check_request(guard, arguments, grid, factor, bounds):
     axis = guard["axis"]
     unified = guard["version"] == 3
     if (type(axis) is not int or axis not in (0, 1, 2) or type(factor) is not int or factor < 2
@@ -106,7 +106,7 @@ def _check_request(guard, arguments, grid, factor):
         raise GuardFailure("INVALID_BATCH_REQUEST")
     loop = iteration_schedule(guard, factor) if unified else None
     if loop is not None:
-        check_iteration_arithmetic(loop, arguments, grid, factor)
+        check_iteration_arithmetic(loop, arguments, grid, factor, bounds)
     tasks = 1
     for d, n in enumerate(grid):
         tasks *= (n + factor - 1) // factor if d == axis and loop is None else n
@@ -242,18 +242,49 @@ def _cv_reduction_incomplete(shape, active, axes):
     return any(active[axis] < shape[axis] for axis in axes)
 
 
+def _same_expression(a, b):
+    # Python list equality alone would equate a malformed bool/float to an integer.
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(_same_expression, a, b))
+    return a == b
+
+
+def _loop_values(loop, arguments, grid, bounds, grouped=False):
+    # Loop expressions use the original grid even for a physical layout.
+    # A shared ID alone does not prove that all three bounds are identical.
+    nodes = [loop[key] for key in ("lower", "upper", "step")]
+    identity = loop["id"]
+    if bounds and identity in bounds and _same_expression(nodes, bounds[identity][0]):
+        return bounds[identity][1]
+    domain = ByteDomain(arguments, grid, {} if grouped else {"pointer_checks": nodes})
+    lower, upper, step = map(domain.expression, nodes)
+    if grouped and (not upper.uniform or not step.uniform or step.offset <= 0):
+        raise GuardFailure("INVALID_LOOP_SCHEDULE")
+    if not step.uniform:
+        raise GuardFailure("NON_UNIFORM_LOOP_DOMAIN")
+    domain.validate()
+    result = lower, upper, step.offset, domain.full
+    # The source split scan charges two extra roots (offset and mask).
+    if bounds is not None and (not grouped or domain.budget >= 2):
+        bounds[identity] = nodes, result
+    return result
+
+
 class ByteDomain:
 
-    def __init__(self, arguments, grid, access):
+    def __init__(self, arguments, grid, access, bounds=None, *, projected=False):
         self.arguments, self.grid, self.access = arguments, grid, access
         self.shape = tuple(integer(n) for n in access.get("shape", ()))
         if len(self.shape) > 8 or any(n <= 0 for n in self.shape):
             raise GuardFailure("UNSUPPORTED_ACCESS_RANK")
         self.checks = []
+        self.addresses = []
         self.budget = 1024
         self.loop_axes = {}
-        # Program axes that a loop reparameterized away; see the lower-bound
-        # handling below.
         self.absorbed = {}
         loops = access.get("loops", ())
         if not isinstance(loops, (tuple, list)) or len(loops) > 8:
@@ -263,26 +294,8 @@ class ByteDomain:
             identity = integer(loop["id"])
             if identity < 0 or identity in self.loop_axes:
                 raise GuardFailure("INVALID_LOOP_DOMAIN")
-            # Bounds may mention a quotient/remainder of an unmerged program
-            # axis. Register its split BEFORE evaluating those expressions.
-            # No nested IV is invented: unsupported outer captures still fail.
-            domain = ByteDomain(arguments, grid, {
-                "shape": [],
-                "pointer_checks": [loop[name] for name in ("lower", "upper", "step")],
-            })
-            # A program-axis loop starts at pid*R by definition, so its lower
-            # bound is not a scalar. The VV absorbed-axis rule below still
-            # requires a uniform upper bound; ordinary CV loops may instead
-            # use an affine upper envelope over all original programs.
-            lower = domain.expression(loop["lower"])
-            upper_expr = domain.expression(loop["upper"])
-            step_expr = domain.expression(loop["step"])
-            if not step_expr.uniform:
-                raise GuardFailure("NON_UNIFORM_LOOP_DOMAIN")
-            for value, bits in domain.checks:
-                checked(*value.bounds(domain.full), bits)
-            upper_lo, upper = upper_expr.bounds(domain.full)
-            step = step_expr.offset
+            lower, upper_expr, step, full = _loop_values(loop, arguments, grid, bounds)
+            upper_lo, upper = upper_expr.bounds(full)
             bits = self.bits(loop["bits"])
             if step <= 0:
                 raise GuardFailure("UNPROVEN_POSITIVE_LOOP_STEP")
@@ -341,7 +354,10 @@ class ByteDomain:
                     collect(operand)
 
         loop_bounds = [loop[name] for loop in loops for name in ("lower", "upper", "step")]
-        for node in (access.get("offset"), access.get("mask"), *access.get("pointer_checks", ()), *loop_bounds):
+        checks = access.get("pointer_checks", ())
+        if projected:
+            checks = access["positive"] + access["checks"] + checks
+        for node in (access.get("offset"), access.get("mask"), *checks, *loop_bounds):
             collect(node)
         full = [*grid, *self.shape, *counts]
         for axis, divisor in sorted(splits.items()):
@@ -350,6 +366,12 @@ class ByteDomain:
             self.program_splits[axis] = (divisor, len(full))
             full[axis] //= divisor
             full.append(divisor)
+        if projected:
+            # Only PID counts change. Grid leaves and loop bounds retain original extents.
+            axis, factor = access["axis"], access["factor"]
+            if axis in splits:
+                raise GuardFailure("INVALID_LAYOUT_PROGRAM_SPLIT")
+            full[axis] = (grid[axis] + factor - 1) // factor
         self.full = tuple(full)
 
     def constant(self, value):
@@ -438,10 +460,34 @@ class ByteDomain:
             return result
         raise GuardFailure("UNSUPPORTED_GUARD_EXPRESSION")
 
+    def validate(self):
+        for value, bits in self.checks:
+            checked(*value.bounds(self.full), bits)
+        self.checks.clear()
+
+    def address(self, node, remember=True):
+        # Retain only the source offset or the bounded layout checks. Replay
+        # short budgets to preserve the first failure at the original operand.
+        for expr, value, cost in self.addresses:
+            if self.budget >= cost and _same_expression(node, expr):
+                self.budget -= cost
+                return value
+        before = self.budget
+        value = self.expression(node)
+        if remember:
+            self.addresses.append((node, value, before - self.budget))
+        return value
+
+    def check_pointers(self, pointer, nodes, last_byte=0):
+        steps = [self.address(node, remember=False) for node in nodes]
+        self.validate()
+        pointer = _pointer(pointer)
+        for step in steps:
+            lo, hi = step.bounds(self.full)
+            checked(pointer + lo, pointer + hi + last_byte, 64, unsigned=True)
+
     def predicates(self, mask):
-        if mask is None or mask == ["unknown"]:
-            return []
-        if mask == ["true"]:
+        if mask is None or mask in (["unknown"], ["true"]):
             return []
         if mask == ["false"]:
             return [("false", None, None, 0)]
@@ -471,8 +517,7 @@ class ByteDomain:
             raise GuardFailure("CV_FULL_TILE_MASK_NOT_PROVEN")
         lhs, rhs = self.expression(mask[1]), self.expression(mask[2])
         bits = self.bits(mask[3])
-        for value, width in self.checks:
-            checked(*value.bounds(self.full), width)
+        self.validate()
         if mask[0] == "ult":
             for value in (lhs, rhs):
                 checked(*value.bounds(self.full), bits, unsigned=True)
@@ -500,7 +545,7 @@ class ByteDomain:
             except GuardFailure:
                 raise GuardFailure(reason)
             return
-        address = self.expression(self.access["offset"])
+        address = self.address(self.access["offset"])
         strides = address.coefficients[3:5]
         if any(s <= 0 for s in strides) or sum(s == width for s in strides) != 1:
             raise GuardFailure(reason)
@@ -556,8 +601,7 @@ class ByteDomain:
                 raise GuardFailure(reason)
 
         prefix(mask)
-        for value, bits in self.checks:
-            checked(*value.bounds(self.full), bits)
+        self.validate()
         return active
 
     def require_full_axes(self, axes, prefix=None):
@@ -591,27 +635,13 @@ class ByteDomain:
         overlap_reason = "OVERLAPPING_VOLATILE_READS" if volatile else "OVERLAPPING_BLOCK_WRITES"
         if type(width) is not int or width not in (1, 2, 4, 8):
             raise GuardFailure("INVALID_MEMORY_ARGUMENT")
-        address = self.expression(self.access["offset"])
+        address = self.address(self.access["offset"])
         predicates = self.predicates(self.access.get("mask"))
-        steps = [self.expression(node) for node in self.access.get("pointer_checks", ())]
-        # Validate all source arithmetic before a mask is allowed to trim it.
-        for expression, bits in self.checks:
-            lo, hi = expression.bounds(self.full)
-            checked(lo, hi, bits)
-        for step in steps:
-            lo, hi = step.bounds(self.full)
-            checked(pointer + lo, pointer + hi, 64, unsigned=True)
-        # Unit column stride is a layout preference, not a requirement of a
-        # byte-domain proof. Positive strided/gapped accesses are enclosed by
-        # the same interval below. For writes/volatile reads the sorted-stride
-        # test proves disjoint element-byte sets (stride > prior span); gaps
-        # stay in the conservative alias interval. Retain all integer/pointer
-        # overflow, negative-stride and cross-access alias checks.
+        self.check_pointers(pointer, self.access.get("pointer_checks", ()))
+        # Only trim the domain after checking all source intermediates and
+        # pointers. Keep stride gaps in the conservative alias interval.
         counts = list(self.full)
-        # An absorbed program axis has been folded into its loop's single
-        # stride. Using it again in the same address would mean the address
-        # depends on p and m independently, and the reparameterization no
-        # longer describes what is touched.
+        # An absorbed program axis cannot also vary independently in the address.
         for program in self.absorbed:
             if address.coefficients[program]:
                 raise GuardFailure("LOOP_AXIS_REUSES_PROGRAM")
@@ -692,7 +722,7 @@ class ByteDomain:
         return start, end, self.access["write"]
 
 
-def check_layout_guards(guard, arguments, grid, factor):
+def check_layout_guards(guard, arguments, grid, factor, bounds=None):
     """Check emitted wide arithmetic before masks trim any padded batch lane.
 
     Program coordinates use the physical grid; `grid` leaves still denote the
@@ -707,8 +737,6 @@ def check_layout_guards(guard, arguments, grid, factor):
         "pointer_checks"
     }
     seen = set()
-    physical = list(grid)
-    physical[guard["axis"]] = (grid[guard["axis"]] + factor - 1) // factor
     for layout in layouts:
         if (not isinstance(layout, dict) or set(layout) != fields or type(layout["version"]) is not int
                 or layout["version"] != 1 or type(layout["axis"]) is not int or layout["axis"] != guard["axis"]
@@ -733,36 +761,14 @@ def check_layout_guards(guard, arguments, grid, factor):
                 raise GuardFailure("INVALID_LAYOUT_GUARD")
         if not isinstance(layout["shape"], list) or not layout["shape"]:
             raise GuardFailure("INVALID_LAYOUT_GUARD")
-        # The bridged address carries the in-loop offset, so the loop domain
-        # belongs here too; it is read by the same constructor as the original
-        # access guard. Program coordinates then range over the physical grid.
-        domain = ByteDomain(
-            arguments, grid, {
-                "shape": layout["shape"],
-                "loops": layout["loops"],
-                "pointer_checks": layout["positive"] + layout["checks"] + layout["pointer_checks"],
-            })
-        # Register shared program quotient/remainder expressions before
-        # evaluating them. Preserve their extra axes and the original grid
-        # used by scalar bounds; only the batched program count changes.
-        if guard["axis"] in domain.program_splits:
-            raise GuardFailure("INVALID_LAYOUT_PROGRAM_SPLIT")
-        counts = list(domain.full)
-        counts[guard["axis"]] = physical[guard["axis"]]
-        domain.full = tuple(counts)
+        domain = ByteDomain(arguments, grid, layout, bounds, projected=True)
         for expr in layout["positive"]:
             value = domain.expression(expr)
             if not value.uniform or value.offset <= 0:
                 raise GuardFailure("NON_POSITIVE_LAYOUT_STRIDE")
         for expr in layout["checks"]:
-            domain.expression(expr)
-        pointers = [domain.expression(expr) for expr in layout["pointer_checks"]]
-        for value, bits in domain.checks:
-            checked(*value.bounds(domain.full), bits)
-        pointer = _pointer(arguments[root])
-        for expr in pointers:
-            lo, hi = expr.bounds(domain.full)
-            checked(pointer + lo, pointer + hi + layout["bytes"] - 1, 64, unsigned=True)
+            domain.address(expr)
+        domain.check_pointers(arguments[root], layout["pointer_checks"], layout["bytes"] - 1)
 
 
 def _cv_reduction_axes(inputs):
@@ -817,8 +823,7 @@ def static_cv_mask_refusal(guard):
             try:
                 domain = ByteDomain([], (1, 1, 1), {"shape": shape})
                 lhs, rhs = domain.expression(mask[1]), domain.expression(mask[2])
-                for value, bits in domain.checks:
-                    checked(*value.bounds(domain.full), bits)
+                domain.validate()
                 axis, limit = domain._cv_limit(mask, lhs, rhs, "CV_BATCH_PADDING_NOT_PROVEN")
                 active[axis] = min(active[axis], limit)
             except (GuardFailure, KeyError, IndexError, TypeError, OverflowError):
@@ -848,19 +853,10 @@ def iteration_schedule(guard, factor):
     return loop
 
 
-def check_iteration_arithmetic(loop, arguments, grid, factor):
-    # Reuse the original expression evaluator, including intermediate-width
-    # checks and the same scalar dependencies used by RuntimeGuard's cache.
-    domain = ByteDomain(arguments, grid, {'shape': []})
-    lower = domain.expression(loop['lower'])
-    upper = domain.expression(loop['upper'])
-    step = domain.expression(loop['step'])
-    if not upper.uniform or not step.uniform or step.offset <= 0:
-        raise GuardFailure('INVALID_LOOP_SCHEDULE')
-    for value, bits in domain.checks:
-        checked(*value.bounds(domain.full), bits)
-    lo, hi = lower.bounds(domain.full)
-    ub, stride, bits = upper.offset, step.offset, domain.bits(loop['bits'])
+def check_iteration_arithmetic(loop, arguments, grid, factor, bounds=None):
+    lower, upper, stride, full = _loop_values(loop, arguments, grid, bounds, grouped=True)
+    lo, hi = lower.bounds(full)
+    ub, bits = upper.offset, ByteDomain.bits(loop['bits'])
     # SCF's dynamic unroller uses positive ceil-div for (ub-lb)/step.
     # Require a complete group for every original program. Short/empty loops
     # retain baseline, just as a singleton program grid does for program lanes.
@@ -936,7 +932,7 @@ def _effect_needs_interval(access, proof, identity, has_writes):
     return True
 
 
-def _check_byte_accesses(guard, arguments, grid):
+def _check_byte_accesses(guard, arguments, grid, bounds):
     accesses = guard["accesses"]
     unified = guard["version"] == 3
     cv_required = any(key in guard for key in ("require_full_masks", "require_same_fractal_bounds", "cv_mask_contract"))
@@ -964,7 +960,7 @@ def _check_byte_accesses(guard, arguments, grid):
         # CV constraints and the interval proof share one fresh domain and its
         # expression budget. Effect correspondence alone cannot prove padding
         # or reduction safety, even for a read-only replicated access.
-        domain = ByteDomain(arguments, grid, access)
+        domain = ByteDomain(arguments, grid, access, bounds)
         if full_masks:
             domain.require_full_mask(access.get("mask"))
         if same_bounds:
@@ -1000,12 +996,13 @@ def check_guard(guard, arguments, grid, factor):
         grid = _grid(grid)
         if any(n == 0 for n in grid):
             return False, "EMPTY_GRID"
-        _check_request(guard, arguments, grid, factor)
+        bounds = {}
+        _check_request(guard, arguments, grid, factor, bounds)
         if version == 1:
             ranges = _check_element_accesses(guard, arguments, grid)
         else:
-            ranges = _check_byte_accesses(guard, arguments, grid)
-            check_layout_guards(guard, arguments, grid, factor)
+            ranges = _check_byte_accesses(guard, arguments, grid, bounds)
+            check_layout_guards(guard, arguments, grid, factor, bounds)
         check_write_alias(ranges)
         return True, "PROVEN_AT_RUNTIME"
     except (GuardFailure, KeyError, IndexError, TypeError, OverflowError) as error:

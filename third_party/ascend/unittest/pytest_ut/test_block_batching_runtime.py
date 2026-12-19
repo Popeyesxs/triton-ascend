@@ -306,6 +306,75 @@ def test_layout_guard_uses_source_loops_and_bound_arguments(version):
         assert cached([], (0, 1, 1)) == (False, 'EMPTY_GRID')
 
 
+@pytest.mark.parametrize('remaining', [5, 6, 7])
+def test_shared_offset_still_counts_towards_expression_budget(remaining):
+    offset = ['addi', 32, ['const', 0, 32], ['const', 1, 32]]
+    access = dict(bytes=1, write=False, offset=offset, pointer_checks=[offset.copy()])
+    domain = guard_module.ByteDomain([], (1, 1, 1), access)
+    domain.budget = remaining
+    if remaining < 6:
+        with pytest.raises(guard_module.GuardFailure, match='ANALYSIS_BUDGET_EXCEEDED'):
+            domain.interval(4096)
+    else:
+        assert domain.interval(4096) == (4097, 4098, False)
+        assert domain.budget == remaining - 6
+
+
+def test_shared_checks_preserve_pointer_steps_types_and_domain(monkeypatch):
+    zero, one = ['const', 0, 64], ['const', 1, 64]
+    offset = ['muli', 64, ['pid', 0, 32], ['const', 4, 64]]
+    access = dict(root=0, bytes=4, write=False, shape=[1], mask=['false'], offset=offset,
+                  pointer_checks=[offset.copy()])
+    spec = _guard_spec(2, [access])
+    layout = dict(version=1, access_id=0, axis=0, factor=2, root=0, bytes=4, shape=[2], loops=[], positive=[one],
+                  checks=[offset], pointer_checks=[zero, offset.copy()])
+    spec['layout_checks'] = [layout]
+    seen = []
+    evaluate = guard_module.ByteDomain.expression
+
+    def record(domain, node):
+        if node == offset:
+            seen.append(domain.full[0])
+        return evaluate(domain, node)
+
+    monkeypatch.setattr(guard_module.ByteDomain, 'expression', record)
+    grid = (3, 1, 1)
+    assert guard_module.check_guard(spec, [4096], grid, 2) == (True, 'PROVEN_AT_RUNTIME')
+    assert seen == [3, 2]  # Each domain executes its own root once.
+    # A false mask must not hide overflow in the last pointer step.
+    assert guard_module.check_guard(spec, [(1 << 64) - 8], grid, 2) == (False, 'INDEX_OVERFLOW')
+    layout.update(checks=[one], pointer_checks=[zero, ['const', True, 64]])
+    assert guard_module.check_guard(spec, [4096], grid, 2) == (False, 'BOOLEAN_INDEX')
+
+
+def test_loop_values_scoped_to_one_call_and_identical_bounds(monkeypatch):
+    lower = ['const', 0, 32]
+    loop = dict(id=0, bits=32, lower=lower, upper=['arg', 2, 32], step=['const', 1, 32])
+    accesses = [
+        dict(root=i, bytes=4, write=False, offset=lower, mask=None, pointer_checks=[], loops=[loop.copy()], shape=[],
+             volatile=False, device_address=False) for i in range(2)
+    ]
+    spec = _guard_spec(3, accesses)
+    spec['loop_schedule'] = dict(version=1, kind='sequential_iterations_v1', grid_policy='preserve', factor=2,
+                                 loop=loop)
+    calls = []
+    evaluate = guard_module.ByteDomain.expression
+
+    def record(domain, node):
+        if node == loop['upper']:
+            calls.append(domain.arguments[2])
+        return evaluate(domain, node)
+
+    monkeypatch.setattr(guard_module.ByteDomain, 'expression', record)
+    cached = guard_module.RuntimeGuard(spec, 2)
+    grid = (2, 1, 1)
+    assert cached([4096, 8192, 8], grid) == (True, 'PROVEN_AT_RUNTIME')
+    assert cached([4096, 8192, 1], grid) == (False, 'LOOP_GROUP_NOT_FORMED')
+    assert calls == [8, 1]
+    accesses[1]['loops'][0]['step'] = lower
+    assert guard_module.check_guard(spec, [4096, 8192, 8], grid, 2) == (False, 'UNPROVEN_POSITIVE_LOOP_STEP')
+
+
 def _candidate_grid(kind, requested):
     grouped, cv = kind == 'iterations', kind == 'cv'
     guard = _guard_spec(3, [dict(root=0, offset=['const', 0, 64], mask=None, loops=[])])

@@ -608,9 +608,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
                   endpoint.proof,
                   guard::arithmetic("minsi", 64, upper.proof, endpoint.proof),
                   base.proof,
-                  offset.proof,
-                  proof.byteBase,
-                  proof.byteOffset};
+                  offset.proof};
   if (moves)
     proof.checks.push_back(sum(shifted, local));
   result.rewritten = true;

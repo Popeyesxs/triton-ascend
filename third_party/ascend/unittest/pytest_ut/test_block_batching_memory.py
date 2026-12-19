@@ -560,7 +560,11 @@ def test_view_widens_iv_before_subtracting_negative_origin(tmp_path):
     guard = json.loads(report['guard_json'])
     load, store = guard['layout_checks']
     assert load['root'] != store['root'] and load['checks'] == store['checks']
-    assert load['pointer_checks'] == load['checks'][-2:]
+    base, offset = load['checks'][4:6]
+    pointers = [['muli', 64, x, ['const', 4, 64]] for x in (base, ['addi', 64, base, offset])]
+    for layout in (load, store):
+        assert layout['pointer_checks'] == pointers
+        assert not any(node in layout['checks'] for node in pointers)
     assert load['checks'][4][-1] == ['subi', 64, ['iv', 0, 32], ['const', -2147483648, 32]]
     assert check_guard(guard, [1 << 36, 1 << 45, 8], (2, 1, 1), 2) == (True, 'PROVEN_AT_RUNTIME')
 
