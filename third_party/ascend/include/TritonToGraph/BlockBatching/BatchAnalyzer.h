@@ -29,7 +29,6 @@ class BatchAnalyzer {
   std::optional<unsigned> sourceLoopID(Operation *loop);
   Operation *missingLoop = nullptr;
   unsigned bits(Value);
-  unsigned width(Value, bool normalizedBool = false);
   std::optional<Axes> sourceAxes(Operation *, const Axes &);
   struct Summary {
     Axes axes;

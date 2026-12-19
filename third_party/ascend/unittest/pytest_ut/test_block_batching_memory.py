@@ -659,3 +659,51 @@ def test_division_repeated_slots_and_sibling_captures(tmp_path):
     (dividend, divisor), = divisions
     assert selects[dividend][:2] == selects[divisor][:2]
     assert selects[dividend][2] != selects[divisor][2]
+
+
+def _bool_pointer_ir(root):
+    return '''module {
+  tt.func public @mixed_bool_root(%x: !tt.ptr<ROOT>, %y: !tt.ptr<f32>, %n: i32) {
+    %p = tt.get_program_id x : i32
+    %b = arith.constant 4 : i32
+    %base = arith.muli %p, %b : i32
+    %range = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
+    %basev = tt.splat %base : i32 -> tensor<4xi32>
+    %idx = arith.addi %basev, %range : tensor<4xi32>
+    %nv = tt.splat %n : i32 -> tensor<4xi32>
+    %mask = arith.cmpi slt, %idx, %nv : tensor<4xi32>
+    %xb = tt.bitcast %x : !tt.ptr<ROOT> -> !tt.ptr<i1>
+    %xp = tt.splat %xb : !tt.ptr<i1> -> tensor<4x!tt.ptr<i1>>
+    %yp = tt.splat %y : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+    %xa = tt.addptr %xp, %idx : tensor<4x!tt.ptr<i1>>, tensor<4xi32>
+    %ya = tt.addptr %yp, %idx : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
+    %xbp = tt.bitcast %xa : tensor<4x!tt.ptr<i1>> -> tensor<4x!tt.ptr<i8>>
+    %zero = arith.constant dense<0> : tensor<4xi8>
+    %v = tt.load %xbp, %mask, %zero {was_bool_to_int8 = true} : tensor<4x!tt.ptr<i8>>
+    %flag = arith.cmpi ne, %v, %zero : tensor<4xi8>
+    %one = arith.constant dense<1.0> : tensor<4xf32>
+    %other = arith.constant dense<0.0> : tensor<4xf32>
+    %result = arith.select %flag, %one, %other : tensor<4xi1>, tensor<4xf32>
+    tt.store %ya, %result, %mask : tensor<4x!tt.ptr<f32>>
+    tt.return
+  }
+}'''.replace('ROOT', root)
+
+
+@pytest.mark.parametrize('root', ['f32', 'f16', 'bf16', 'i1'])
+def test_bool_view_steps_use_byte_units(tmp_path, root):
+    module = parse(tmp_path, _bool_pointer_ir(root))
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'auto')
+    assert report['compile_status'] == 'REWRITTEN' and module.verify(), report
+    ops = [line for line in str(module).splitlines() if 'tt.addptr' in line]
+    assert sum(': !tt.ptr<i1>, i64' in line for line in ops) == 1
+    assert sum(': tensor<8x!tt.ptr<i1>>, tensor<8xi64>' in line for line in ops) == 1
+    assert 'tensor<8x!tt.ptr<i1>> -> tensor<8x!tt.ptr<i8>>' in str(module)
+
+
+@pytest.mark.parametrize('marker', ['', ' {was_bool_to_int8 = false}'])
+def test_bool_view_requires_valid_marker(tmp_path, marker):
+    module = parse(tmp_path, _bool_pointer_ir('f32').replace(' {was_bool_to_int8 = true}', marker))
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'auto')
+    assert report['compile_status'] == 'REJECTED' and module.verify() and str(module) == before

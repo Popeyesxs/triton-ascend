@@ -59,7 +59,7 @@ private:
                          const BatchLayoutPlan &plan, BatchLayoutResult &result,
                          Value group, unsigned fusedTarget);
   FailureOr<Value> buildPointer(Operation *op, Value root, Value base,
-                                Value offset);
+                                Value offset, unsigned bytes);
   Value binary(StringRef kind, Value a, Value b);
   LogicalResult replaceAccess(Operation *op, Value pointer, Value mask,
                               const BatchLayoutPlan &plan, int64_t factor);

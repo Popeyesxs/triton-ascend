@@ -123,15 +123,6 @@ unsigned BatchAnalyzer::bits(Value value) {
     return integer.getWidth();
   return type.isIndex() ? indexBits : 0;
 }
-unsigned BatchAnalyzer::width(Value pointer, bool normalizedBool) {
-  auto type = dyn_cast<triton::PointerType>(getElementTypeOrSelf(pointer));
-  if (!type || !type.getPointeeType().isIntOrFloat())
-    return 0;
-  unsigned n = type.getPointeeType().getIntOrFloatBitWidth();
-  if (n == 1 && normalizedBool)
-    return 1;
-  return n == 8 || n == 16 || n == 32 || n == 64 ? n / 8 : 0;
-}
 std::optional<Axes> BatchAnalyzer::sourceAxes(Operation *op, const Axes &axes) {
   if (isa<triton::SplatOp>(op))
     return Axes{};
@@ -351,7 +342,7 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
       if (!base || !recurrence->second)
         return base;
       auto loop = cast<scf::ForOp>(arg.getOwner()->getParentOp());
-      unsigned bytes = width(arg, normalizedBool);
+      unsigned bytes = batchElementBytes(arg, normalizedBool);
       if (!bytes)
         return {};
       auto id = sourceLoopID(loop);
@@ -380,7 +371,7 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
     Pointer base = pointer(offset.getPtr(), axes, normalizedBool);
     if (!base)
       return {};
-    unsigned bytes = width(offset.getPtr(), normalizedBool);
+    unsigned bytes = batchElementBytes(offset.getPtr(), normalizedBool);
     if (!bytes) {
       fail(value, "UNSUPPORTED_POINTER_TYPE");
       return {};
@@ -628,7 +619,7 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     }
     if (!base && reason.empty())
       fail(ptr, "UNKNOWN_POINTER_ROOT");
-    unsigned bytes = width(ptr);
+    unsigned bytes = batchElementBytes(ptr);
     if (!bytes && reason.empty())
       fail(ptr, "UNSUPPORTED_POINTER_TYPE");
     if (!reason.empty())

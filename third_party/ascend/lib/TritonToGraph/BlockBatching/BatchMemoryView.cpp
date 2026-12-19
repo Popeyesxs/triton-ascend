@@ -10,6 +10,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
@@ -584,7 +585,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   if (!base.value || !offset.value || !mask)
     return function.emitError("invalid projected memory access");
   auto pointer = buildPointer(op, function.getArgument(fact.root), base.value,
-                              offset.value);
+                              offset.value, fact.bytes);
   if (failed(pointer) ||
       failed(replaceAccess(op, *pointer, mask, plan, batch.factor())))
     return failure();
@@ -616,7 +617,8 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
 }
 
 FailureOr<Value> BatchMemoryRewriter::buildPointer(Operation *op, Value root,
-                                                   Value base, Value offset) {
+                                                   Value base, Value offset,
+                                                   unsigned bytes) {
   auto load = dyn_cast<triton::LoadOp>(op);
   Value oldPointer = load ? load.getPtr() : cast<triton::StoreOp>(op).getPtr();
   auto tensorPointer = dyn_cast<RankedTensorType>(oldPointer.getType());
@@ -624,15 +626,26 @@ FailureOr<Value> BatchMemoryRewriter::buildPointer(Operation *op, Value root,
     return function.emitError("invalid semantic pointer type"), failure();
   auto targetPointer = tensorPointer.getElementType();
   bool normalizedBool = op->hasAttr("was_bool_to_int8");
-  // Preserve the frontend bool->byte contract and its direct load marker.
-  if (!normalizedBool && root.getType() != targetPointer)
-    root = r.create<triton::BitcastOp>(loc, targetPointer, root);
+  // The byte load's marker belongs to the final cast. Its source defines
+  // the units of both addptr steps, even when the argument is ptr<f32>.
+  Type stepPointer = targetPointer;
+  if (normalizedBool) {
+    if (!isBatchNormalizedBoolLoad(op))
+      return function.emitError("invalid normalized bool load"), failure();
+    auto cast = oldPointer.getDefiningOp<triton::BitcastOp>();
+    stepPointer = getElementTypeOrSelf(cast.getSrc());
+  }
+  if (root.getType() != stepPointer)
+    root = r.create<triton::BitcastOp>(loc, stepPointer, root);
   // Keep the uniform address base scalar as well. This exposes a normal
   // strided tensor offset to the existing structured pointer analysis.
   root = r.create<triton::AddPtrOp>(loc, root.getType(), root, base);
   auto pointerType = RankedTensorType::get(targetShape, root.getType());
   Value pointer =
       r.create<triton::AddPtrOp>(loc, pointerType, splat(root), offset);
+  if (!bytes || batchElementBytes(root, normalizedBool) != bytes ||
+      batchElementBytes(pointer, normalizedBool) != bytes)
+    return function.emitError("inconsistent memory view stride"), failure();
   if (normalizedBool)
     pointer = r.create<triton::BitcastOp>(loc, pointerType.clone(targetPointer),
                                           pointer);

@@ -21,6 +21,16 @@ Value castBatchAddressI64(OpBuilder &builder, Location loc, Value value) {
   return builder.create<arith::ExtSIOp>(loc, builder.getI64Type(), value);
 }
 
+unsigned batchElementBytes(Value pointer, bool normalizedBool) {
+  auto type = dyn_cast<triton::PointerType>(getElementTypeOrSelf(pointer));
+  if (!type || !type.getPointeeType().isIntOrFloat())
+    return 0;
+  unsigned n = type.getPointeeType().getIntOrFloatBitWidth();
+  if (n == 1 && normalizedBool)
+    return 1;
+  return n == 8 || n == 16 || n == 32 || n == 64 ? n / 8 : 0;
+}
+
 bool isBatchBoolToByteCast(Operation *op) {
   auto cast = dyn_cast_or_null<triton::BitcastOp>(op);
   if (!cast)

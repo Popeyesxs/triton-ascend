@@ -11,6 +11,7 @@ namespace mlir::triton::cfg {
 // Candidate-only normalization; discard the clone on rejection.
 LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
                                    std::string &reason);
+unsigned batchElementBytes(Value pointer, bool normalizedBool = false);
 bool isBatchBoolToByteCast(Operation *op);
 bool isBatchNormalizedBoolLoad(Operation *op);
 // Signed scalar address arithmetic. Source validation requires 64-bit index.

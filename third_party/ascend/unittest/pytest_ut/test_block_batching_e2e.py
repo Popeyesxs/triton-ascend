@@ -1224,3 +1224,27 @@ class TestMemoryViews:
             torch.testing.assert_close(x.cpu(), xc, rtol=0, atol=0)
             torch.testing.assert_close(y.cpu(), yc, rtol=0, atol=0)
         assert all(len(v) == (2 if axis == -1 else 1) for v in hashes.values())
+
+
+@triton.jit(do_not_specialize=['N'])
+def read_bool_view(X, Y, N, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    flags = X.to(tl.pointer_type(tl.int1))
+    v = tl.load(flags + i, i < N, 0)
+    tl.store(Y + i, tl.where(v.to(tl.int1), 1.0, 0.0), i < N)
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bool])
+@pytest.mark.parametrize('n', [1003, 1024])
+def test_bool_view_mixed_root_stride(monkeypatch, dtype, n):
+    require_batching_target(monkeypatch)
+    raw = torch.randint(0, 2, (16384,), dtype=torch.uint8, generator=torch.Generator().manual_seed(802))
+    src = raw.view(dtype).npu()
+    dst = torch.full((4096,), -9., dtype=torch.float32, device='npu')
+    kernel = read_bool_view[(8,)](src, dst[256:], n, 128, block_batching_factor=2, block_batching_axis=0,
+                                   block_batching_layout='auto')
+    assert_applied(kernel, 2)
+    expected = torch.full_like(dst.cpu(), -9.)
+    expected[256:256 + n] = raw[:n].float()
+    assert torch.equal(dst.cpu(), expected)
+    assert torch.equal(src.cpu().view(torch.uint8), raw)
