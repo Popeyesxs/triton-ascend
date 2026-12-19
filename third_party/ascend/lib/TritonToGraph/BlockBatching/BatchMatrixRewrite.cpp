@@ -29,8 +29,8 @@ bool isSelectedProgramDivision(Operation *op, int axis) {
 
 auto coordinateProjection(const BatchProjection &ir, Value expr, unsigned rank,
                           unsigned &budget) {
-  return BatchAffineForm::fromExpr(ir, expr, budget, kAddressLeaves,
-                                   BatchAffineForm::Profile::Coordinates, rank);
+  return BatchAffineForm::project(ir, expr, budget, kAddressLeaves,
+                                  BatchAffineForm::Profile::Coordinates, rank);
 }
 
 // Reindex a pure address/predicate DAG, not a tensor-of-pointers transpose sent
@@ -390,7 +390,8 @@ FailureOr<StringRef> MatrixLanes::transposeLoad(triton::LoadOp load, Value ptr,
   unsigned budget = 4096;
   auto projection = coordinateProjection(workspace.facts->projection(),
                                          fact.byteOffset, 1, budget);
-  if (!projection || !projection->lookup({"coord", 0, 0}).is(fact.bytes))
+  if (!projection ||
+      !projection->lookup({BatchInput::Coordinate, 0, 0}).is(fact.bytes))
     return StringRef{};
   Location loc = load.getLoc();
   if (load.getIsVolatile())

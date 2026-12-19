@@ -317,7 +317,7 @@ bool BatchMemoryRewriter::probeColumnRegion(
     llvm::function_ref<bool()> analyzeVariation) {
   if (plans.empty() || llvm::any_of(plans, [](const BatchLayoutPlan &plan) {
         return plan.action != BatchLayoutPlan::PointwiseRegion ||
-               !plan.elementStride->is(1);
+               cfg::literal(plan.elementStride) != 1;
       }))
     return false;
   int axis = plans.front().gridAxis;
@@ -420,9 +420,10 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
     return success();
   }
   for (const auto &term : plan.restTerms)
-    if (term.kind == "iv" && ((!plan.elementStride->is(1) &&
-                               !(term.coefficient == *plan.elementStride)) ||
-                              !plan.elementOrigin.is(0))) {
+    if (term.kind == BatchInput::Induction &&
+        ((cfg::literal(plan.elementStride) != 1 &&
+          term.coefficient != plan.elementStride) ||
+         cfg::literal(plan.elementOrigin) != 0)) {
       result.action = BatchLayoutPlan::Keep;
       result.reason = "LOOP_MASK_UNIT_MISMATCH";
       return success();
@@ -466,15 +467,6 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
                 : kind == "muli"
                     ? ir.combine<arith::MulIOp>(a.proof, b.proof)
                     : ir.combine<arith::MinSIOp>(a.proof, b.proof)};
-  };
-  auto coefficient = [&](const BatchCoefficient &c) {
-    return c.emit(
-        literal,
-        [&](int64_t id, unsigned bits) {
-          return Term{wide(function.getArgument(id)),
-                      ir.castWidth(ir.input(K::Argument, id, bits), 64)};
-        },
-        combine);
   };
   auto add = [&](Term a, Term b) { return combine("addi", a, b); };
   auto mul = [&](Term a, Term b) { return combine("muli", a, b); };
@@ -525,16 +517,16 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
 
   E strideProof = ir.constant(1);
   Term offset = local;
-  if (!plan.elementStride->is(1)) {
-    Term stride = coefficient(*plan.elementStride);
+  if (cfg::literal(plan.elementStride) != 1) {
+    Term stride = term(plan.elementStride);
     strideProof = stride.proof;
     base = mul(base, stride);
     offset = mul(offset, stride);
   }
-  if (!plan.elementOrigin.is(0))
-    base = add(base, coefficient(plan.elementOrigin));
+  if (cfg::literal(plan.elementOrigin) != 0)
+    base = add(base, term(plan.elementOrigin));
   for (const auto &t : plan.restTerms) {
-    bool tensor = t.kind == "coord";
+    bool tensor = t.kind == K::Coordinate;
     Term value;
     if (tensor) {
       auto axis = mappedAxis(t.id);
@@ -542,15 +534,11 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
         return function.emitError("invalid projected axis");
       value = coordinate(*axis);
     } else
-      value = t.kind == "iv"
+      value = t.kind == K::Induction
                   ? iv(t.id)
-                  : term(ir.input(t.kind == "grid"      ? K::Grid
-                                  : t.kind == "pid_div" ? K::Quotient
-                                  : t.kind == "pid_rem" ? K::Remainder
-                                                        : K::Program,
-                                  t.id, 32, t.divisor));
-    if (!t.coefficient.is(1))
-      value = mul(value, coefficient(t.coefficient));
+                  : term(ir.input(t.kind, t.id, 32, t.divisor));
+    if (cfg::literal(t.coefficient) != 1)
+      value = mul(value, term(t.coefficient));
     Term &part = tensor ? offset : base;
     part = add(part, value);
   }

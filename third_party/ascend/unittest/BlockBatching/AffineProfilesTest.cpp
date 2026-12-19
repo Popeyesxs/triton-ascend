@@ -11,18 +11,16 @@ using K = BatchInput;
 namespace arith = mlir::arith;
 using Profile = BatchAffineForm::Profile;
 
-static void checkCoefficients() {
-  BatchCoefficient stride{6, {{{7, 32}, -4}}};
-  BatchCoefficient half{3, {{{7, 32}, -2}}};
-  auto value = stride.emit([](int64_t n) { return n; },
-                           [](int64_t id, unsigned bits) -> int64_t {
-                             assert(id == 7 && bits == 32);
-                             return 5;
-                           },
-                           [](llvm::StringRef name, int64_t x, int64_t y) {
-                             return name == "muli" ? x * y : x + y;
-                           });
-  assert(value == -14);
+static void checkCoefficients(BatchProjection &ir) {
+  auto arg = ir.input(K::Argument, 7, 32);
+  BatchAffineForm form;
+  form.columns.emplace_back(0, arg);
+  BatchCoefficient stride{6, {-4}};
+  BatchCoefficient half{3, {-2}};
+  auto scaled =
+      ir.combine<arith::MulIOp>(ir.castWidth(arg, 64), ir.constant(-4));
+  assert(form.emit(ir, stride) ==
+         ir.combine<arith::AddIOp>(ir.constant(6), scaled));
   assert(stride.divide(2) == half && !stride.divide(3) && !stride.divide(0));
 }
 
@@ -105,7 +103,7 @@ int main() {
   auto storage = std::make_shared<BatchProjection>(&context);
   auto &ir = *storage;
   checkLoopArithmetic(storage);
-  checkCoefficients();
+  checkCoefficients(ir);
   checkLoopDistributions(storage);
   auto value = [&](int64_t n) { return ir.constant(n, 64); };
   auto arg = ir.input(K::Argument, 1, 32);
@@ -130,7 +128,7 @@ int main() {
   assert(!normalizeBatchAccessOnLogicalAxis(iv, loop));
   auto prove = [&](Value expr, Profile profile) {
     unsigned budget = 256;
-    return BatchAffineForm::fromExpr(ir, expr, budget, kAddressLeaves, profile);
+    return BatchAffineForm::project(ir, expr, budget, kAddressLeaves, profile);
   };
   // At zero weight, integer loop proofs still observe the key. Parameter
   // layout proofs cancel it before multiplying sparse coordinate expressions.
@@ -147,18 +145,29 @@ int main() {
   auto coord = ir.input(K::Coordinate, 0, 32, 16);
   auto project = [&](Value x) {
     unsigned budget = 4096;
-    return BatchAffineForm::fromExpr(ir, x, budget, kAddressLeaves,
-                                     Profile::Coordinates, 1);
+    return BatchAffineForm::project(ir, x, budget, kAddressLeaves,
+                                    Profile::Coordinates, 1);
   };
   auto mul = [&](Value a, Value b) { return ir.combine<arith::MulIOp>(a, b); };
   assert(project(mul(arg, arg))->terms.empty());
-  assert(project(mul(coord, value(4)))->lookup({"coord", 0, 0}).is(4));
+  assert(project(mul(coord, value(4)))->lookup({K::Coordinate, 0, 0}).is(4));
   assert(!project(mul(coord, ir.combine<arith::AddIOp>(value(2), value(2)))));
   assert(!project(mul(coord, arg)));
   assert(project(mul(ir.combine<arith::SubIOp>(coord, coord), arg))
              ->terms.empty());
   assert(project(mul(ir.input(K::Coordinate, 1, 32, 8), arg))->terms.empty());
   auto scaled = ir.combine<arith::MulIOp>(pid, arg);
+  auto sorted =
+      prove(ir.combine<arith::AddIOp>(ir.input(K::Argument, 7, 32), arg),
+            Profile::Parameter);
+  assert(sorted && sorted->columns.front().second == arg);
+  auto other = ir.input(K::Argument, 7, 32);
+  auto mixedRow =
+      prove(ir.combine<arith::AddIOp>(other, scaled), Profile::Parameter);
+  assert(mixedRow &&
+         mixedRow->emit(ir, mixedRow->offset) == ir.castWidth(other, 64));
+  assert(mixedRow->emit(ir, mixedRow->lookup({K::Program, 0, 0})) ==
+         ir.castWidth(arg, 64));
   auto symbolic = prove(scaled, Profile::Parameter);
   assert(symbolic && symbolic->symbolic() && symbolic->terms.size() == 1);
   assert(!prove(scaled, Profile::Integer));
@@ -167,7 +176,8 @@ int main() {
   auto small = mul(arg, huge);
   auto reducedPitch = ir.combine<arith::SubIOp>(large, small);
   auto reduced = prove(mul(pid, reducedPitch), Profile::Parameter);
-  assert(reduced && reduced->lookup({"pid", 0, 0}).parameters.at({1, 32}) == 2);
+  assert(reduced &&
+         reduced->lookup({K::Program, 0, 0}).parameters.front() == 2);
   assert(!prove(ir.combine<arith::AddIOp>(large, small), Profile::Parameter));
   assert(!prove(mul(reducedPitch, arg), Profile::Parameter));
   auto mixedSum = ir.combine<arith::AddIOp>(pid, arg);
@@ -177,7 +187,8 @@ int main() {
   };
   for (auto reduced : {cancel(pid, pid), cancel(arg, arg)}) {
     assert(reduced && reduced->offset.is(0) && reduced->terms.size() == 1);
-    assert(reduced->lookup({"pid", 0, 0}) == symbolic->lookup({"pid", 0, 0}));
+    assert(reduced->lookup({K::Program, 0, 0}) ==
+           symbolic->lookup({K::Program, 0, 0}));
   }
   assert(!cancel(pid, arg) && !cancel(arg, pid));
   auto biased = ir.combine<arith::AddIOp>(scaled, arg);
@@ -189,13 +200,12 @@ int main() {
   assert(!prove(ir.input(K::Argument, 1, 16), Profile::Parameter));
   assert(prove(ir.input(K::Argument, 1, 16), Profile::Integer));
   auto quotient = ir.input(K::Quotient, 1, 32, 4);
-  assert(prove(quotient, Profile::Parameter)->terms.count({"pid_div", 1, 4}) ==
-         1);
+  assert(
+      prove(quotient, Profile::Parameter)->lookup({K::Quotient, 1, 4}).is(1));
   // Integer callers specify the complete allowed-leaf set. Production loop
   // masks exclude divisions, while the generic decomposition retains its
   // contract.
-  assert(prove(quotient, Profile::Integer)->terms.count({"pid_div", 1, 0}) ==
-         1);
+  assert(prove(quotient, Profile::Integer)->lookup({K::Quotient, 1, 0}).is(1));
   // Axis legality belongs to the planner, before mathematical cancellation.
   auto split = ir.input(K::Quotient, 0, 32, 4);
   auto cancelled = ir.make<arith::SubIOp>(split, split);
@@ -206,14 +216,14 @@ int main() {
       pitch, ir.combine<arith::AddIOp>(pid, value(4)));
   auto affine = prove(product, Profile::Parameter);
   assert(affine && affine->offset.constant == 12);
-  assert(affine->offset.parameters.at({1, 32}) == 4);
-  auto &coefficient = affine->lookup({"pid", 0, 0});
-  assert(coefficient.constant == 3 && coefficient.parameters.at({1, 32}) == 1);
+  assert(affine->offset.parameters.front() == 4);
+  auto &coefficient = affine->lookup({K::Program, 0, 0});
+  assert(coefficient.constant == 3 && coefficient.parameters.front() == 1);
   assert(!prove(ir.input(K::Remainder, 1, 32, 0), Profile::Parameter));
   for (auto profile : {Profile::Integer, Profile::Parameter}) {
     unsigned budget = 2;
     assert(
-        !BatchAffineForm::fromExpr(ir, sub, budget, kBatchLoopLeaves, profile));
+        !BatchAffineForm::project(ir, sub, budget, kBatchLoopLeaves, profile));
     assert(budget == 0);
     assert(!prove(ir.combine<arith::SubIOp>(value(-1), value(INT64_MIN)),
                   profile));

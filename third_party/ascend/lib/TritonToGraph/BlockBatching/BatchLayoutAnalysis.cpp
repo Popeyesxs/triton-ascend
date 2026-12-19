@@ -19,15 +19,16 @@ const BatchAffineForm *lookup(const BatchProjection &ir, Forms &forms, Value e,
   if (fresh) {
     bool address = profile == BatchAffineForm::Profile::Parameter;
     unsigned budget = address ? 512 : 256;
-    it->second = BatchAffineForm::fromExpr(
+    it->second = BatchAffineForm::project(
         ir, e, budget,
-        address ? ArrayRef<StringLiteral>(kAddressLeaves)
-                : ArrayRef<StringLiteral>(kBatchLoopLeaves),
+        address ? ArrayRef<BatchInput::Kind>(kAddressLeaves)
+                : ArrayRef<BatchInput::Kind>(kBatchLoopLeaves),
         profile);
   }
   return it->second ? &*it->second : nullptr;
 }
 using E = Value;
+using K = BatchInput;
 using Key = BatchAffineForm::Key;
 using Bridge = BatchLayoutPlan::Bridge;
 bool leadingAxes(ArrayRef<int64_t> axes) {
@@ -46,9 +47,9 @@ bool redundantNonnegativeBound(const BatchProjection &ir, E predicate) {
       literal(cmp.getLhs()) != -1)
     return false;
   unsigned budget = 256;
-  auto form = BatchAffineForm::fromExpr(ir, cmp.getRhs(), budget,
-                                        {"pid", "coord", "grid"},
-                                        BatchAffineForm::Profile::Integer);
+  auto form = BatchAffineForm::project(ir, cmp.getRhs(), budget,
+                                       {K::Program, K::Coordinate, K::Grid},
+                                       BatchAffineForm::Profile::Integer);
   return form && form->offset.constant >= 0 &&
          llvm::all_of(form->terms, [](const auto &term) {
            return term.second.constant >= 0;
@@ -85,13 +86,13 @@ bool bindProgramDirection(Forms &directions, E predicate,
     int64_t value = coefficient.constant;
     if (!value)
       continue;
-    if (std::get<0>(key) == "coord" && value > 0)
+    if (std::get<0>(key) == K::Coordinate && value > 0)
       axes.push_back(std::get<1>(key));
     // The mask may advance independently of the pointer (e.g. a fixed
     // column bound shared by successive rows).
-    else if (std::get<0>(key) == "iv")
+    else if (std::get<0>(key) == K::Induction)
       plan.maskInductions.emplace_back(std::get<1>(key), value);
-    else if (key != Key{"pid", plan.gridAxis, 0})
+    else if (key != Key{K::Program, plan.gridAxis, 0})
       return false;
   }
   if (axes.empty())
@@ -108,9 +109,9 @@ bool bindProgramDirection(Forms &directions, E predicate,
   auto strides = mlir::computeStrides(shape);
   weights.assign(strides.begin(), strides.end());
   for (auto [axis, weight] : llvm::zip_equal(axes, weights))
-    if (form->lookup({"coord", axis, 0}).constant != weight)
+    if (form->lookup({K::Coordinate, axis, 0}).constant != weight)
       return false;
-  if (form->lookup({"pid", plan.gridAxis, 0}).constant != extent)
+  if (form->lookup({K::Program, plan.gridAxis, 0}).constant != extent)
     return false;
   plan.localAxes = std::move(axes);
   plan.tileExtent = extent;
@@ -122,16 +123,17 @@ bool bindProgramDirection(Forms &directions, E predicate,
 // dimension and the grid axis must continue that same mixed-radix chain.
 bool hasStrideChain(const BatchAffineForm &address, const BatchLayoutPlan &plan,
                     ArrayRef<int64_t> weights) {
-  const auto &stride = address.lookup({"coord", plan.localAxes.back(), 0});
+  const auto &stride =
+      address.lookup({K::Coordinate, plan.localAxes.back(), 0});
   if (stride.parameters.empty() && stride.constant <= 0)
     return false;
   auto matches = [&](Key key, int64_t weight) {
     return address.lookup(key).divide(weight) == stride;
   };
   for (auto [local, weight] : llvm::zip_equal(plan.localAxes, weights))
-    if (!matches({"coord", local, 0}, weight))
+    if (!matches({K::Coordinate, local, 0}, weight))
       return false;
-  return matches({"pid", plan.gridAxis, 0}, plan.tileExtent);
+  return matches({K::Program, plan.gridAxis, 0}, plan.tileExtent);
 }
 
 // Only after the direction and stride checks can byte coefficients become
@@ -142,8 +144,8 @@ const char *planElementLayout(const BatchFacts::Access &fact,
                               BatchLayoutPlan &plan) {
   plan.maskClass = "linear_prefix";
   auto origin = address.offset.divide(fact.bytes);
-  auto stride =
-      address.lookup({"coord", plan.localAxes.back(), 0}).divide(fact.bytes);
+  auto stride = address.lookup({K::Coordinate, plan.localAxes.back(), 0})
+                    .divide(fact.bytes);
   if (!origin || !stride)
     return "NON_ELEMENT_ALIGNED_LAYOUT";
   plan.symbolic = address.symbolic();
@@ -156,11 +158,12 @@ const char *planElementLayout(const BatchFacts::Access &fact,
       plan.localAxes == SmallVector<int64_t>{0} &&
       llvm::any_of(address.terms, [&](const auto &term) {
         auto [kind, id, divisor] = term.first;
-        return kind == "pid" && id != plan.gridAxis && !term.second.is(0);
+        return kind == K::Program && id != plan.gridAxis && !term.second.is(0);
       });
-  plan.elementOrigin = std::move(*origin);
-  plan.elementStride = std::move(stride);
-  bool contiguous = (column || rowVector) && plan.elementStride->is(1);
+  auto &ir = *plan.projection;
+  plan.elementOrigin = address.emit(ir, *origin);
+  plan.elementStride = address.emit(ir, *stride);
+  bool contiguous = (column || rowVector) && stride->is(1);
   auto unsupported = [&]() {
     plan.symbolicBridge = Bridge::Unsupported;
     return "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
@@ -173,13 +176,13 @@ const char *planElementLayout(const BatchFacts::Access &fact,
     return n < 0 ? -__int128(n) : __int128(n);
   };
   __int128 maxCoordinate = (__int128(INT32_MAX) + factor) * plan.tileExtent;
-  __int128 magnitude = maxCoordinate * plan.elementStride->constant +
-                       magnitudeOf(plan.elementOrigin.constant);
+  __int128 magnitude =
+      maxCoordinate * stride->constant + magnitudeOf(origin->constant);
   bool simple = (leading || column) && fact.shape.size() <= 3;
   for (const auto &[key, coefficient] : address.terms) {
     auto [kind, id, divisor] = key;
-    if (coefficient.is(0) || key == Key{"pid", plan.gridAxis, 0} ||
-        (kind == "coord" && llvm::is_contained(plan.localAxes, id)))
+    if (coefficient.is(0) || key == Key{K::Program, plan.gridAxis, 0} ||
+        (kind == K::Coordinate && llvm::is_contained(plan.localAxes, id)))
       continue;
     auto scaled = coefficient.divide(fact.bytes);
     if (!scaled) {
@@ -188,22 +191,16 @@ const char *planElementLayout(const BatchFacts::Access &fact,
     }
     // A closed unit-column region may retain dynamic pitches. Loop induction
     // offsets and uniform program splits carry their own runtime proofs.
-    bool division = kind == "pid_div" || kind == "pid_rem";
-    if (kind != "iv" && !division &&
-        ((kind != "coord" && kind != "pid" && kind != "grid") ||
+    bool division = kind == K::Quotient || kind == K::Remainder;
+    if (kind != K::Induction && !division &&
+        ((kind != K::Coordinate && kind != K::Program && kind != K::Grid) ||
          (!contiguous && !scaled->parameters.empty())))
       simple = false;
     plan.symbolic |= division;
     magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
-    plan.restTerms.push_back({kind, id, std::move(*scaled), divisor});
+    plan.restTerms.push_back({kind, id, address.emit(ir, *scaled), divisor});
   }
-  // Preserve the original emission order independently of tag spelling.
-  // The map already orders equal kinds by axis and divisor.
-  constexpr StringLiteral order[] = {"pid",  "pid_div", "pid_rem",
-                                     "grid", "coord",   "iv"};
-  llvm::stable_sort(plan.restTerms, [&](const auto &a, const auto &b) {
-    return llvm::find(order, a.kind) < llvm::find(order, b.kind);
-  });
+  // BatchInput order fixes the ABI order, then axis and divisor.
   plan.residualMasks = std::move(masks);
   __int128 maxIndex = maxCoordinate + plan.origin;
   if ((!plan.symbolic && magnitude * fact.bytes > INT64_MAX) ||
@@ -215,7 +212,6 @@ const char *planElementLayout(const BatchFacts::Access &fact,
     plan.symbolicBridge = Bridge::Proven;
   }
   plan.linearMemoryView = simple;
-  auto &ir = *plan.projection;
   plan.canMaterialize = simple && ir.uses(plan.upper).upper &&
                         llvm::all_of(plan.residualMasks, [&](Value mask) {
                           auto u = ir.uses(mask);
@@ -335,25 +331,6 @@ initialBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans) {
     results.push_back({plan.accessID, plan.action, plan.reason, false, {}});
   return results;
 }
-// Unmaterialized plans still report their candidate stride.
-static Value reportStride(const BatchLayoutPlan &plan,
-                          const BatchLayoutResult &result) {
-  if (result.projection)
-    return result.projection->stride;
-  if (!plan.elementStride)
-    return {};
-  auto &ir = *plan.projection;
-  return plan.elementStride->emit(
-      [&](int64_t n) { return ir.constant(n); },
-      [&](int64_t id, unsigned bits) {
-        return ir.castWidth(ir.input(BatchInput::Argument, id, bits), 64);
-      },
-      [&](StringRef name, E a, E b) {
-        return name == "muli" ? ir.combine<arith::MulIOp>(a, b)
-                              : ir.combine<arith::AddIOp>(a, b);
-      });
-}
-
 std::string serializeBatchLayouts(ArrayRef<BatchLayoutPlan> plans) {
   return serializeBatchLayoutResults(plans, initialBatchLayoutResults(plans));
 }
@@ -394,11 +371,10 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
                                                       : "not_required"},
         {"symbolic_layout", plan.symbolic},
         {"symbolic_stride",
-         plan.elementStride && !plan.elementStride->parameters.empty()},
+         plan.projection->uses(plan.elementStride).parameter},
         {"requires_layout_guard",
          plan.action != BatchLayoutPlan::Keep && plan.linearMemoryView},
-        {"element_stride",
-         guardJSON(*plan.projection, reportStride(plan, result))},
+        {"element_stride", guardJSON(*plan.projection, plan.elementStride)},
         // A materialized view also needs absolute pointer bounds.
         {"proof_scope", result.projection ? "original_and_layout_runtime_guard"
                                           : "existing_guard_no_wrap"}});

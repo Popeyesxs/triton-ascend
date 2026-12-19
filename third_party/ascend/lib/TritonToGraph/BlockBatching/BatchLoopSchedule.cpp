@@ -97,10 +97,10 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
   // Charge both expressions to the same budget, including rejected terms.
   unsigned budget = kBudget;
   auto soleCoefficient = [&](Value e,
-                             StringRef kind) -> std::optional<int64_t> {
+                             BatchInput::Kind kind) -> std::optional<int64_t> {
     auto form =
-        BatchAffineForm::fromExpr(*loop.projection, e, budget, kBatchLoopLeaves,
-                                  BatchAffineForm::Profile::Integer);
+        BatchAffineForm::project(*loop.projection, e, budget, kBatchLoopLeaves,
+                                 BatchAffineForm::Profile::Integer);
     if (!form || !form->offset.is(0) || form->terms.size() != 1)
       return std::nullopt;
     const auto &[key, coefficient] = *form->terms.begin();
@@ -108,8 +108,8 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
       return std::nullopt;
     return coefficient.constant;
   };
-  auto perProgram = soleCoefficient(loop.lower, "pid");
-  auto perStep = soleCoefficient(loop.step, "grid");
+  auto perProgram = soleCoefficient(loop.lower, BatchInput::Program);
+  auto perStep = soleCoefficient(loop.step, BatchInput::Grid);
   if (!perProgram || !perStep || *perProgram != *perStep)
     return reject("UNPROVEN_LOOP_COALESCING");
 
