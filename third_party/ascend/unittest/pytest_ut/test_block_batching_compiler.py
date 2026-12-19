@@ -885,3 +885,28 @@ def test_v3_symbolic_bridge_admission_is_independent_of_diagnostics(status):
     for access in value['layout']['accesses']:
         access.update(reason='SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED', symbolic_bridge='proven', action='MemoryView')
     assert reports.vv_layout_refusal(value) is None
+
+
+@pytest.mark.parametrize('factor', [2, 4])
+def test_cv_static_clones_resolve_nested_program_queries(tmp_path, factor):
+    path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/cv.mlir'
+    source = path.read_text().split('//--- cv-batch-loop.mlir\n')[1]
+    source = source.replace(
+        '%bound = tt.splat %limit', """%inner_pid = tt.get_program_id x : i32
+      %inner_grid = tt.get_num_programs y : i32
+      %tail = arith.subi %inner_grid, %inner_pid : i32
+      %bound = tt.splat %tail""")
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, factor, 0, 'semantic_only', True, None)
+    assert report['compile_status'] == 'REWRITTEN' and module.verify(), report
+    assert report['cv_lowering'] == 'static_uniform_control_lanes_v1'
+    assert str(module).count('tt.get_program_id') == 1 and 'tt.get_num_programs' not in str(module)
+    pairs = []
+
+    def collect(op):
+        if op.get_name() == 'arith.subi':
+            pairs.append((op.get_operand(0).id(), op.get_operand(1).id()))
+
+    module.walk(collect)
+    assert len(pairs) == factor and len({grid for grid, _ in pairs}) == 1
+    assert len({pid for _, pid in pairs}) == factor

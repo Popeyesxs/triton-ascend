@@ -249,17 +249,30 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
 // with p = group * F + lane. The dispatcher proves full groups, and the
 // original access guard proves bounds, no overflow and disjoint effects.
 LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
-                                  ArrayRef<Operation *> originals, int axis,
-                                  int64_t factor, Operation *pidSource) {
+                                  int axis, int64_t factor,
+                                  Operation *pidSource) {
   const unsigned originalArgCount = function.getNumArguments();
   if (failed(addProgramGridHiddenExtentArguments(function, 3)))
     return failure();
   IRRewriter rewriter(module.getContext());
-  rewriter.setInsertionPointToStart(&function.getBody().front());
+  auto &entry = function.getBody().front();
+  Block *source = rewriter.splitBlock(&entry, entry.begin());
+  rewriter.setInsertionPointToEnd(&entry);
   auto loc = function.getLoc();
   if (!pidSource)
     return module.emitError("missing validated CV program axis"), failure();
   Value group = rewriter.clone(*pidSource)->getResult(0);
+  // Bind all nested and top-level queries once in the isolated source block.
+  // Cloning remaps the selected program in every region through IRMapping.
+  source->walk([&](Operation *op) {
+    if (auto pid = dyn_cast<triton::GetProgramIdOp>(op);
+        pid && pid.getAxisAsInt() == axis)
+      rewriter.replaceOp(op, group);
+    else if (auto count = dyn_cast<triton::GetNumProgramsOp>(op))
+      rewriter.replaceOp(
+          op, function.getArgument(originalArgCount +
+                                   static_cast<unsigned>(count.getAxis())));
+  });
   Value group64 =
       rewriter.create<arith::ExtSIOp>(loc, rewriter.getI64Type(), group);
   Value f = rewriter.create<arith::ConstantIntOp>(loc, factor, 64);
@@ -269,37 +282,12 @@ LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
     Value p64 = rewriter.create<arith::AddIOp>(loc, base, l);
     Value p = rewriter.create<arith::TruncIOp>(loc, rewriter.getI32Type(), p64);
     IRMapping mapping;
-    // Resolve both top-level and nested queries to the original program
-    // coordinate. IDs on other axes are unchanged.
-    auto remapQuery = [&](Operation *op) -> Value {
-      if (auto pid = dyn_cast<triton::GetProgramIdOp>(op);
-          pid && static_cast<int>(pid.getAxis()) == axis)
-        return p;
-      if (auto count = dyn_cast<triton::GetNumProgramsOp>(op))
-        return function.getArgument(originalArgCount +
-                                    static_cast<int>(count.getAxis()));
-      return {};
-    };
-    for (Operation *op : originals) {
-      if (isa<triton::ReturnOp>(op))
-        continue;
-      if (Value replacement = remapQuery(op)) {
-        mapping.map(op->getResult(0), replacement);
-        continue;
-      }
-      Operation *copy = rewriter.clone(*op, mapping);
-      if (!copy->getNumRegions())
-        continue;
-      // The default post-order walk permits replacing each leaf in place.
-      copy->walk([&](Operation *nested) {
-        if (Value replacement = remapQuery(nested))
-          rewriter.replaceOp(nested, replacement);
-      });
-    }
+    mapping.map(group, p);
+    for (Operation &op : source->without_terminator())
+      rewriter.clone(op, mapping);
   }
-  rewriter.clone(*originals.back()); // single original void return
-  for (Operation *op : llvm::reverse(originals))
-    rewriter.eraseOp(op);
+  rewriter.clone(*source->getTerminator());
+  rewriter.eraseBlock(source);
   return success();
 }
 
@@ -510,8 +498,8 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
       extendGuard("original_program_clone", 2, key, std::move(value));
     report.cvLowering = lowering.str();
     if (!acceptPlan(BatchStrategy::MatrixStaticLanes, logicalAxis) ||
-        failed(rewriteStructuredCV(module, function, originals, axis,
-                                   request.factor, pidSources[axis])))
+        failed(rewriteStructuredCV(module, function, axis, request.factor,
+                                   pidSources[axis])))
       return failure();
     return finishRankTwo();
   };

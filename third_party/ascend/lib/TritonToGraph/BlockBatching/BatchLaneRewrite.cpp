@@ -53,12 +53,13 @@ public:
         i32(rewriter.getI32Type()), i64(rewriter.getI64Type()),
         lane32(RankedTensorType::get({lanes}, i32)) {}
 
-  BatchResult<Value> emit(ArrayRef<Operation *> originals) {
+  BatchResult<Value> emit() {
+    auto &entry = function.getBody().front();
+    Block *source = rewriter.splitBlock(&entry, entry.begin());
     workspace.semanticAccesses.resize(plan.facts().accesses().size(), nullptr);
     Value group = emitGrid();
-    for (Operation *op : originals) {
-      rewriter.setInsertionPoint(op);
-      if (failed(emitOp(op, {})))
+    for (Operation &op : *source) {
+      if (failed(emitOp(&op, {})))
         return rejection ? BatchResult<Value>::decline(std::move(*rejection))
                          : BatchResult<Value>::error({});
     }
@@ -71,8 +72,7 @@ public:
     generated =
         {}; // Release value, block and operation bindings before erasure.
     workspace.invalidateSource();
-    for (Operation *op : llvm::reverse(originals))
-      rewriter.eraseOp(op);
+    rewriter.eraseBlock(source);
     return BatchResult<Value>::success(group);
   }
 
@@ -552,7 +552,7 @@ BatchRewrite::Result BatchRewrite::lowerLanes(const MatrixLanes *matrix) {
 
   auto group = LaneEmitter(function, workspace, *plan, pidSources[axis],
                            programLoopOp, originalArgCount, matrix)
-                   .emit(originals);
+                   .emit();
   if (!group.hasValue()) {
     if (group.status() == decltype(group)::Status::InternalError)
       return failure();

@@ -65,7 +65,7 @@ private:
   Operation *diagnosticOp;
   int axis;
   unsigned originalArgCount = 0;
-  SmallVector<Operation *> validated, originals;
+  SmallVector<Operation *> validated;
   SmallVector<scf::ForOp> loops;
   Operation *pidSources[3] = {};
   bool cvControlFlow = false;

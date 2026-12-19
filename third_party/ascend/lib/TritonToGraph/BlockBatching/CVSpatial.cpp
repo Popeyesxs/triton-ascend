@@ -30,7 +30,6 @@ class SpatialBuilder {
   int64_t factor;
   IRRewriter rw;
   IRMapping mapped;
-  SmallVector<Operation *> originals;
   SmallVector<Operation *> nested;
   llvm::DenseMap<Value, int> expanded;
   llvm::DenseMap<Block *, llvm::DenseMap<std::pair<Value, int>, Value>>
@@ -416,8 +415,6 @@ public:
       : function(function), axis(axis), factor(factor), rw(module.getContext()),
         reason(reason), lowering(lowering) {}
   LogicalResult run() {
-    for (Operation &op : function.getBody().front())
-      originals.push_back(&op);
     function.walk([&](Operation *op) {
       if (op != function.getOperation())
         nested.push_back(op);
@@ -426,14 +423,14 @@ public:
       return failure();
     if (failed(addProgramGridHiddenExtentArguments(function, 3)))
       return reject("HIDDEN_ARGUMENT_CONFLICT");
-    for (Value arg : function.getArguments())
-      mapped.map(arg, arg);
-    rw.setInsertionPointToStart(&function.getBody().front());
-    for (Operation *op : originals)
-      if (failed(rewrite(op)))
+    mapped.map(function.getArguments(), function.getArguments());
+    auto &entry = function.getBody().front();
+    Block *source = rw.splitBlock(&entry, entry.begin());
+    rw.setInsertionPointToEnd(&entry);
+    for (Operation &op : *source)
+      if (failed(rewrite(&op)))
         return failure();
-    for (Operation *op : llvm::reverse(originals))
-      rw.eraseOp(op);
+    rw.eraseBlock(source);
     return success();
   }
 };

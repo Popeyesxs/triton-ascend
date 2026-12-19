@@ -279,8 +279,6 @@ bool BatchRewrite::collect() {
         valid = false;
         return;
       }
-      if (!depth)
-        originals.push_back(op);
       validated.push_back(op);
       if (auto loop = dyn_cast<scf::ForOp>(op))
         loops.push_back(loop);
