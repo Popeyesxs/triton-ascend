@@ -3,7 +3,6 @@
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_BATCHREWRITEWORKSPACE_H
 #include "TritonToGraph/BlockBatching/BatchFacts.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
-#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
@@ -11,7 +10,7 @@
 namespace mlir::triton::cfg {
 class BatchRewriteWorkspace {
   // These tables have different lifetimes. A new axis invalidates variation,
-  // while reduction provenance and generated SSA bindings remain unchanged.
+  // while the reduction provenance of the source stays unchanged.
   DenseMap<Value, bool> variation;
   using Domain = std::pair<llvm::SmallBitVector, bool>;
   DenseMap<Value, Domain> domains;
@@ -22,7 +21,6 @@ class BatchRewriteWorkspace {
 
 public:
   std::shared_ptr<const BatchFacts> facts;
-  IRMapping generated;
   SmallVector<Operation *> semanticAccesses, aggregations;
   llvm::DenseMap<Value, BatchPointerPlan> integerAddresses;
   void indexSource(
@@ -79,19 +77,6 @@ public:
     auto it = domains.find(v);
     return it == domains.end() ? std::nullopt : std::optional(it->second);
   }
-  // An omitted entry would leave the original SSA value in the clone.
-  std::optional<IRMapping>
-  cloneOperands(ValueRange inputs,
-                llvm::function_ref<Value(Value)> remap = nullptr) const {
-    IRMapping mapped;
-    for (Value input : inputs) {
-      Value value = remap ? remap(input) : generated.lookupOrNull(input);
-      if (!value)
-        return std::nullopt;
-      mapped.map(input, value);
-    }
-    return mapped;
-  }
   void invalidateSource() {
     indexedRoot = nullptr;
     sources.clear();
@@ -102,12 +87,10 @@ public:
     loopIDs.clear();
     variation.clear();
     domains.clear();
-    generated.clear();
   }
   void invalidateGenerated() {
     semanticAccesses.clear();
     iterationLanes = {};
-    generated.clear();
   }
 };
 } // namespace mlir::triton::cfg
