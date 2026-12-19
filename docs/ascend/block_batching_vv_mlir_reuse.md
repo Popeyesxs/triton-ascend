@@ -5,12 +5,12 @@
 | 环节 | 当前实现及边界 |
 | --- | --- |
 | 候选与启动 | [block_auto.py](../../third_party/ascend/backend/block_auto.py) 统一候选选项和拒绝缓存。[block_batching_report.py](../../third_party/ascend/backend/block_batching_report.py) 消费原生证明。[ExecutionContract](../../third_party/ascend/backend/block_batching.py) 检查网格、核数、捕获状态与运行时 guard |
-| 通用分析 | [SCFValueFlow.h](../../third_party/ascend/include/TritonToGraph/Analysis/SCFValueFlow.h) 处理传值槽和单调布尔属性的循环不动点。[AffineCoefficient.h](../../third_party/ascend/include/TritonToGraph/Analysis/AffineCoefficient.h) 处理符号系数、稀疏形式和溢出。两者均不依赖 BlockBatching |
+| 通用分析 | [SCFValueFlow.h](../../third_party/ascend/include/TritonToGraph/Analysis/SCFValueFlow.h) 处理传值槽和单调布尔属性的循环不动点。[AffineCoefficient.h](../../third_party/ascend/include/TritonToGraph/Analysis/AffineCoefficient.h) 用 MLIR 提取常量与动态系数。两者均不依赖 BlockBatching |
 | 计划 | 每个候选在私有克隆中创建 [BatchRewrite](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.h)，保存分析、效果证明、计划和报告。变化性、步长准入、地址规则、调度和拒绝原因由优化侧决定。保留 `batchLoopCarriesValues` 及现有循环辅助接口 |
 | 生成 | [rewriteVV](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp#L544) 选择按迭代分组或按 program 扩展。[LaneEmitter](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLaneRewrite.cpp#L153) 消费已接受的计划。[rewriteCV](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchMatrixRewrite.cpp) 单独选择矩阵策略。只有矩阵批处理与 VV 的向量路径共用 lane 生成器 |
 | 物理布局与发布 | [内存视图](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchMemoryView.cpp) 先证明子图闭合，再构造掩码、指针和访存。归约对应关系保留为对象，退出时序列化一次。只有已验证的重写能发布可执行 guard |
 
-生产代码累计净减 **346 行**，含测试及测试配置净减 **17 行**，文档另计。保留 TTIR 入口、报告字段和运行时策略。第 1 至 8 节的分批计划用于追溯原始约束。
+第 9 节对应的首轮完整改写生产代码净减 **346 行**，含测试及测试配置净减 **17 行**，文档另计。R36 至 R46a 在 R35 的基础上再净减 **202 行**生产代码，累计比上述主干基线少 **771 行**。保留 TTIR 入口、报告字段和运行时策略。第 1 至 8 节的分批计划用于追溯原始约束。
 
 ## 1. 从原设计保留什么
 
@@ -36,21 +36,21 @@ flowchart TD
     R --> S["Analysis/SCFValueFlow.h"]
     R --> M["MLIR · SCF / SSA / RegionUtils"]
     S --> M
-    L --> E["BatchAffine / BatchExpr · 解释 TTIR 坐标与参数"]
+    L --> E["BatchAffine / BatchGuard · 绑定坐标、参数与原位宽"]
     E --> F["Analysis/AffineCoefficient.h"]
-    F --> A["LLVM Support / C++ 标准库"]
+    F --> A["MLIR AffineExpr、AffineMap 和 LLVM Support"]
     E --> A
 ```
 
 | 边界 | 输入与输出 | 禁止引入的依赖 |
 | --- | --- | --- |
 | SCF 值转发 | 一次 `OpOperand` 使用 → 按顺序给出直接目标 `Value`，或报告无法解释 | 行域、变化性、轴、factor、TTIR 访存、CV/VV 开关、诊断字符串、IR 修改 |
-| 仿射系数算术 | 有界的符号系数与常量 → 乘法、加权相加、精确除法的结果或失败 | `BatchExpr` 枚举、PID、grid、MLIR、布局、guard、调度 |
+| 仿射系数算术 | 受检的 MLIR 仿射表达式、维度与符号数 → 偏置和逐维系数或失败 | PID、grid、布局、guard、调度 |
 | BlockBatching 的表达式适配 | 将坐标、循环变量、标量参数和位宽映射成符号。按调用方的叶子集合和 profile 选取允许的表达式 | 反向依赖 `BatchPlan`、Python、代码生成器或 launcher |
 | VV 合法性与调度 | 行域、访问事实、变化性和算术证明 → 接受、拒绝或需要运行时检查 | 在基础查询中回调 `BatchAnalyzer`、读取 workspace 或写入候选计划 |
 | 生成与最终检查 | 消费已验证的计划、原值和新值绑定，生成并验证 IR | 反过来影响已完成的基础分析，跨克隆使用借用值 |
 
-验收时单独编译两个基础头文件。SCF 用只含 `func/scf/arith` 的例子验证，不加载 Triton 或 Ascend 方言。仿射系数用整数或自定义符号键验证，不构造 MLIR 上下文。两者均不得包含 `BlockBatching/`、`Passes.h`、BlockAuto 或 backend 头文件，也不通过模板参数或回调传入整个优化对象。变更因子策略不改基础文件，改变 SCF 槽位解释不改 VV 的行域合并规则。
+验收时单独编译两个基础头文件。SCF 用只含 `func/scf/arith` 的例子验证，不加载 Triton 或 Ascend 方言。仿射系数测试只需通用 MLIR 上下文和数学表达式。两者均不得包含 `BlockBatching/`、`Passes.h`、BlockAuto 或 backend 头文件，也不通过模板参数或回调传入整个优化对象。变更因子策略不改基础文件，改变 SCF 槽位解释不改 VV 的行域合并规则。
 
 ### 1.2 循环、仿射和复杂控制流的分界
 
@@ -60,17 +60,14 @@ flowchart TD
 
 将结构转发、路径可达性和特性语义分别测试。例如嵌套 if 的两条分支将同一个 SSA 值传给两个不同结果时，基础查询按每条 use 给出相应目标。即使条件为常真，结构边仍然存在。是否剪掉不可达路径要由独立的可达性分析证明，VV 本次沿用保守合并。没有 else 且没有结果的 if 仍需检查分支内的效果。循环边的迭代次数、行域和变化性各有自己的状态，不能复用某一分析的 visited 集合来判断另一分析已收敛。
 
-**仿射算术。** [BatchAffine.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchAffine.cpp#L10) 重构前同时处理系数运算、把结果转回 `BatchExpr`、识别哪些叶子可参与分解。拆分后的依赖关系保证只有优化侧知道 program 和 lane。
+**仿射算术与地址证明。** R36 至 R46a 把数学等价、原位宽求值和实际发射的地址分开验证。
 
-1. 将 `Coefficient` 中的 `constant`、`parameters`、`addScaled`、`multiply`、`divide`、相等与零值判定迁为 [`graph::AffineCoefficient<Atom, MaxParameters>`](../../third_party/ascend/include/TritonToGraph/Analysis/AffineCoefficient.h)。符号使用可复制、可比较相等的有序键。使用 `llvm::AddOverflow/MulOverflow`，两个含参系数相乘、非正除数、无法整除、超限均返回失败。`addScaled` 处理自引用时先复制输入，失败后调用方丢弃部分结果。
-2. [BatchAffine.h](../../third_party/ascend/include/TritonToGraph/BlockBatching/BatchAffine.h#L31) 在特性侧选择 `Atom = std::tuple<BatchExpr::Kind, int64_t, unsigned>` 和上限 32。`fromExpr` 适配不可变 DAG，决定叶子白名单、参数位宽、商余除数、预算和零系数处理。`Integer` 中 `pid-pid` 留下零系数键，`Parameter` 中消去该键。在允许这些叶子的前提下，`pid*arg` 只允许后者。已选轴上的商余不能按其他轴的常量处理。
-3. 将 `Coefficient::expression()` 改成 [BatchLayoutAnalysis.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLayoutAnalysis.cpp#L18) 内部的 `toBatchExpr(const Coefficient &)`。现有三个调用点集中在此文件。沿用原位宽、符号扩展和表达式构造顺序。基础头文件中不出现 `BatchExprRef`。
-4. 通用的范围、整除、静态迭代次数运算只接受数值、位宽和边界。现有 [BatchRangeAnalysis.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRangeAnalysis.cpp#L279) 先保留从 `BatchLoopFact` 读取表达式的适配，纯算术继续使用 LLVM `APInt`，在 128 位上先做差再向上取整。后续需要复用数值算法时以三个整数边界作为输入提取，不能把 `BatchLoopFact` 作为公共接口。涉及分组后步长、端点和动态 guard 的 `batchLoopIterationArithmetic(loop, factor)` 留在特性侧。未知动态值与已证明溢出必须区分。
-5. [BatchLoopSchedule.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopSchedule.cpp#L121) 负责解释 `lower = pid × R`、`step = grid × R` 是否满足 Cyclic，或是否满足 Blocked 分段。基础层只给出系数，不决定选轴或调度。取 `R=4` 时，两边系数都为 4 仍需正步长、上界一致性和效果证明。若步长系数为 8，算术分解仍然成功，由策略拒绝不一致的分布。
-
-[AffineProfilesTest.cpp](../../third_party/ascend/unittest/BlockBatching/AffineProfilesTest.cpp) 当前只需 LLVM Support，保留这一构建边界。不要把 MLIR `AffineExpr` 的规范化、`getStaticTripCount()` 或别的优化模块的私有分析直接当成上述证明。既要保留源 IR 删除后仍然有效的值事实，也要保留现有参数、除数与溢出语义。
-
-**后续扩展边界。** 首轮实现独立了系数运算，`fromExpr` 仍然包含表达式递归和线性项的合并。需要复用完整仿射形式时，继续将常数项、按坐标键索引的项表与它们的加减、常数缩放放在同一份基础实现中，输入只包含已分类的符号、数值、零项保留约定和项数上限。两边都含坐标项的乘法返回不可表示。调用方将 `Integer/Parameter` 翻译成数值约束，承担 TTIR 解码、叶子选择、递归预算和错误定位。迁移时直接删除 `fromExpr` 中被替换的算术分支，不额外建一棵表达式树。这个扩展未纳入首轮实现，须独立满足减量和等价要求。
+1. [源访问分析](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchAccessAnalysis.cpp) 读取类型化 TTIR 算子，记录指针根和有序字节增量。传给改写器的 SSA 值仅在源代际内有效。[BatchGuard.h](../../third_party/ascend/include/TritonToGraph/BlockBatching/BatchGuard.h) 用 MLIR 上下文持有的 `ArrayAttr` 保留运行时需要的有序操作数、符号扩展和位宽。源 IR 删除后仍可读取这些属性，不能跨上下文使用。
+2. [BatchAffine.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchAffine.cpp) 区分整数、参数和坐标投影。整数证明保留抵消后的键。参数证明允许坐标乘动态步长，限制实时项数，遇到乘法次数冲突时先验证是否存在部分抵消。CV 坐标导数只允许原始字面常量缩放变化项。构造数学表达式之前检查系数绝对值之和，无法安全重排时保守退出。
+3. [extractLinearCoefficients](../../third_party/ascend/include/TritonToGraph/Analysis/AffineCoefficient.h) 对纯仿射表达式直接调用 `getFlattenedAffineExpr`。对于已证明分别关于坐标和符号线性的表达式，用 `replaceDims` 求零点和各单位向量上的值，再用 `getFlattenedAffineExprs` 提取偏置与系数。该接口不决定调度、候选轴或失败原因。取样的前提由调用方证明。
+4. [布局规划](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLayoutAnalysis.cpp) 分别缓存方向和地址投影，包括失败结果。选轴合法性仍检查原始商余节点。[内存视图](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchMemoryView.cpp) 直接发射系数，同时记录物理网格上两次指针加法的字节证明。静态和符号步长都覆盖填充车道。最终检查只发布已落地的布局。
+5. [范围查询](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRangeAnalysis.cpp) 按 MLIR 属性后序遍历合并常量和整除性查询。循环边界差、迭代次数和分组仍做宽整数检查。[循环调度](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopSchedule.cpp) 独立判断正步长、上界和 Cyclic 或 Blocked 分布。
+6. [运行时 guard](../../third_party/ascend/backend/block_batching_guard.py) 在一次调用内复用原网格上的相同循环边界。地址求值只在同一字节域内复用，并保留原预算和每个指针步骤的检查。v1 保留元素单位，v2、v3 使用字节单位。实现版本升至 64，旧缓存按版本失效。
 
 ### 1.3 优先删除哪些重复代码
 
@@ -79,7 +76,7 @@ flowchart TD
 | [ControlFlowModels.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ControlFlowModels.cpp#L72) | 用 `thenYield()/elseYield()` 与 `getYieldedValues()` 替代找末尾操作再强转 | 先校验 region 形状，仅对有结果的 if 读取 else 的 yield。原深度、预算、正步长校验、不动点和首拒顺序不变 |
 | [verifyBatchReduction](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ReductionModels.cpp#L316) | 元组归约的返回值用 `value.getParentBlock() != &body` 判断是否来自外部 | 兼顾块参数与操作结果。只检查原有的多结果 reduce 返回值，保留 `UNSUPPORTED_REDUCTION_RETURN_CAPTURE` 的定位 |
 | [getBatchCombinerCaptures](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ReductionModels.cpp#L354) | `llvm::SetVector<Value>` 和 `getUsedValuesDefinedAbove(op->getRegions(), captures)`，按原返回类型交给调用者 | 前置条件为已校验的单 region、单块、无嵌套 region 的 combiner。包括 terminator，去重并保持首次出现顺序。捕获值是否随轴变化、有没有生成绑定仍由调用者判断 |
-| [BatchLoopSchedule.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopSchedule.cpp#L40) | 单值直接用 `BatchExpr::isLaneUniform`，上下界与步长的联合判断复用 `batchLoopBoundsAreLaneUniform` | [现有实现](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRangeAnalysis.cpp#L231) 已处理空值。保留短路顺序、正步长、分段匹配和分组前的溢出判断 |
+| [BatchLoopSchedule.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopSchedule.cpp#L40) | 单值直接用 `guard::isLaneUniform`，上下界与步长的联合判断复用 `batchLoopBoundsAreLaneUniform` | [现有实现](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRangeAnalysis.cpp#L231) 已处理空值。保留短路顺序、正步长、分段匹配和分组前的溢出判断 |
 | [BatchLoopForm.h](../../third_party/ascend/include/TritonToGraph/BlockBatching/BatchLoopForm.h#L25) | 可选删除仅转发 `!loop.getInitArgs().empty()` 的 `batchLoopCarriesValues` | 首选保留接口。仅在核实仓外使用、链接兼容性和原有独立 SCF 测试意图后，才在唯一的仓内调用点展开 |
 
 归约行域的传值查询只在 VV 调用。变化性、归约校验、捕获、仿射与循环事实存在共享调用点。比如 [生成时重绑捕获](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLaneRewrite.cpp#L554) 还存在 `op->getNumRegions()` 分支，要验证它可达的 region 都满足上述前提。对这些共用实现做 VV 和 CV 双向回归，禁止改变 CV 的准入、策略和专用生成。若某个替换不能维持原语义，撤回该项并重新测量整批净变化。
@@ -295,7 +292,7 @@ python -m pytest -q "$T/pytest_ut/test_block_batching_e2e.py::TestVV" \
 | 0 · 基线 | 在现有测试中补齐对照，保存 A 版结果 | 先确认基线行为。发现已有问题时分别记录复现与影响 |
 | 1a · 复用原生查询 | 第 1.3 节前四项，涉及 `ControlFlowModels.cpp`、`ReductionModels.cpp`、`BatchLoopSchedule.cpp` | 上下界、捕获顺序和拒绝定位相同。确认 [TritonToGraph 目标](../../third_party/ascend/lib/TritonToGraph/CMakeLists.txt#L69) 满足 RegionUtils 的链接需求。必要的构建修改计入净额 |
 | 1b · SCF 传值 | `Analysis/SCFValueFlow.h` 和 `ReductionModels.cpp` 的 VV 调用点 | 基础测试只依赖 MLIR。删除旧 for/yield 两段解释，逐槽传播、诊断、调度、IR 和报告相同 |
-| 1c · 仿射系数 | `Analysis/AffineCoefficient.h`、`BatchAffine.h/.cpp`、`BatchLayoutAnalysis.cpp` | 独立算术测试通过。两种 profile、位宽、预算、零项和动态检查一致。核实原有嵌套类型和 `expression()` 的仓外使用，正式变更不得悄悄破坏受支持的 C++ 接口 |
+| 1c · 仿射系数 | `Analysis/AffineCoefficient.h`、`BatchAffine.h/.cpp`、`BatchLayoutAnalysis.cpp` | 验证位宽、预算、零项和动态检查。R44 增加 CV 坐标投影用例 |
 | 1d · 可选清理 | `BatchLoopForm.h/.cpp` 与 `BatchAccessAnalysis.cpp` | 第 1.3 节末项满足兼容性要求后才执行。保留独立 SCF 测试能力。首轮可以在 1c 结束 |
 | 2 · 可选逐元素 | `BatchRewrite.cpp` 和 `ElementwiseModels.cpp` 的普通叶子及 lit | 能删掉现有重复构造，属性、保护输入、绑定和生成结果保持一致。无法隔离 CV 时停在测试对照 |
 | 3 · 可选列布局 | `BatchMemoryView.cpp` 和 `test_block_batching_memory.py` | 源探测和生成图分别核对闭包、自动选轴和布局回退。只有判定等价且确有减量才迁移 |
@@ -322,7 +319,7 @@ python -m pytest -q "$T/pytest_ut/test_block_batching_e2e.py::TestVV" \
 
 `ReductionModels.cpp` 同时出现在 1a 和 1b。所有 13 个实现及测试文件的 SHA-256 均与独立编译目录一致。生产文件物理行从 3,737 降至 3,735，去空行与整行注释后从 3,285 降至 3,276。与保留接口的临时试改预计净减 5 行相比，正式版补了自引用保护、失败契约、符号别名和控制操作数数量的局部变量，并在 [emitLeaf](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLaneRewrite.cpp#L519) 中复用一次捕获结果，减少对同一 combiner 的遍历。
 
-**接口影响。** 保留循环辅助接口、策略、绑定和报告版本。`BatchAffineForm::Coefficient` 改为通用模板的类型别名，保留 `Coefficient::Atom`。原 `expression()` 的三个仓内调用点改用布局文件内的 `toBatchExpr`。仓外直接调用该方法的 C++ 代码需要适配，旧二进制与新头文件不能假定兼容。
+**接口影响。** 保留循环辅助接口。第一阶段的私有表达式与系数转换接口在 R40 至 R44 已移除。仓外直接使用内部类型的 C++ 代码需要适配并重新编译。
 
 **实测环境。** Ascend 950、CANN 9.2.0、Python 3.11.15、Clang 15.0.7、LLVM 22.0.0git，开启 `TRITON_BUILD_UT` 和断言。重新构建 `libtriton.so`、`triton-opt` 和原生测试。独立编译两个新头文件并检查实际包含树，SCF 只依赖 MLIR、LLVM 和标准库，仿射系数不引入 MLIR。两版分别用独立 Python 环境和缓存。设备编译采用基线包的 `bishengir-compile@945424108c74` 与 CANN 的 `ld.lld`。默认毕昇不接受 `Ascend950` 目标，主机 LLVM 链接器不支持 `aicorelinux`。
 
