@@ -979,3 +979,30 @@ def test_runtime_guard_defers_failed_read_without_rereading_pointers():
     assert cached([Pointer(), 0], (0, 1, 1)) == (False, 'EMPTY_GRID')
     assert len(calls) == 2
     assert cached._prove.cache_info().currsize == 0
+
+
+def test_bound_arithmetic_replays_cost_on_its_own_domain():
+    from copy import deepcopy
+    node = ['muli', 64, ['pid', 0, 32], ['const', 8, 64]]
+    expr = guard_module.copy_report(['addi', 64, node, deepcopy(node)], set())
+    for grid in (3, 7):
+        d = guard_module.ByteDomain([], (grid, 1, 1), {})
+        d.budget = 7
+        result = d.expression(expr)
+        assert d.budget == 0 and len(d.checks) == 2
+        assert result.bounds(d.full) == (0, 16 * (grid - 1))
+        d.validate()
+        d.budget = 6
+        with pytest.raises(guard_module.GuardFailure, match='ANALYSIS_BUDGET_EXCEEDED'):
+            d.expression(expr)
+        assert d.budget == -1
+
+
+def test_bound_splits_do_not_cache_rectangularity_or_arguments():
+    node = ['muli', 64, ['pid_rem', 0, 4, 32], ['arg', 1, 64]]
+    access = dict(root=0, bytes=4, write=False, shape=[], mask=None, offset=node, pointer_checks=[node])
+    guard = guard_module.RuntimeGuard(_guard_spec(2, [access]), 2)
+    assert guard([4096, 4], (4, 1, 1)) == (True, 'PROVEN_AT_RUNTIME')
+    assert guard([4096, 4], (5, 1, 1)) == (False, 'NON_RECTANGULAR_PROGRAM_SPLIT')
+    assert guard([4096, 1 << 62], (4, 1, 1)) == (False, 'INDEX_OVERFLOW')
+    assert guard([8192, 8], (8, 1, 1)) == (True, 'PROVEN_AT_RUNTIME')

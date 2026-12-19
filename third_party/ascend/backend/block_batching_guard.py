@@ -142,6 +142,11 @@ class _Expressions:
 
     def expression(self, node):
         if not self.element_units:
+            before = self.budget
+            cached = self.memo.get(id(node))
+            if cached and cached[0] is node and before >= cached[2]:
+                self.budget -= cached[2]
+                return cached[1]
             self.budget -= 1
             if self.budget < 0:
                 raise GuardFailure("ANALYSIS_BUDGET_EXCEEDED")
@@ -186,6 +191,10 @@ class _Expressions:
         else:
             return self.coordinate(node)
         self.checks.append((result, self.bits(node[1])))
+        if not self.element_units:
+            # Checks are pending or already proved on this exact full box.
+            # Charge expanded occurrences even when their arithmetic is shared.
+            self.memo[id(node)] = node, result, before - self.budget
         if self.element_units and name == "extui":
             # Legacy unsigned widening requires an already nonnegative value.
             self.checks.append((result, -node[1]))
@@ -337,7 +346,7 @@ class ByteDomain(_Expressions):
         if len(self.shape) > 8 or any(n <= 0 for n in self.shape):
             raise GuardFailure("UNSUPPORTED_ACCESS_RANK")
         self.checks = []
-        self.addresses = []
+        self.memo = {}
         self.budget = 1024
         self.loop_axes = {}
         self.absorbed = {}
@@ -384,36 +393,13 @@ class ByteDomain(_Expressions):
             counts.append(count)
         self.loop_counts = tuple(counts)
         self.program_splits = {}
-        splits = {}
-        budget = 1024
-
-        def collect(node):
-            nonlocal budget
-            budget -= 1
-            if budget < 0:
-                raise GuardFailure("ANALYSIS_BUDGET_EXCEEDED")
-            if not isinstance(node, list) or not node:
-                return
-            if node[0] in ("pid_div", "pid_rem"):
-                if len(node) != 4 or self.bits(node[3]) != 32:
-                    raise GuardFailure("INVALID_PROGRAM_SPLIT")
-                axis, divisor = integer(node[1]), integer(node[2])
-                if not 0 <= axis < 3 or not 0 < divisor <= I32_MAX:
-                    raise GuardFailure("INVALID_PROGRAM_SPLIT")
-                if axis in splits and splits[axis] != divisor:
-                    raise GuardFailure("INCOMPATIBLE_PROGRAM_SPLITS")
-                splits[axis] = divisor
-                return
-            for operand in node:
-                if isinstance(operand, list):
-                    collect(operand)
-
-        loop_bounds = [loop[name] for loop in loops for name in ("lower", "upper", "step")]
-        checks = access.get("pointer_checks", ())
-        if projected:
-            checks = access["positive"] + access["checks"] + checks
-        for node in (access.get("offset"), access.get("mask"), *checks, *loop_bounds):
-            collect(node)
+        # Only a bound proof owns stable access identities. Temporary loop
+        # domains have no root. Reapply grid divisibility on every new launch.
+        cache = arguments.splits if isinstance(arguments, _BoundArguments) and "root" in access else {}
+        key = id(access), projected
+        splits = cache.get(key)
+        if splits is None:
+            cache[key] = splits = self._scan_splits(access, loops, projected)
         full = [*grid, *self.shape, *counts]
         for axis, divisor in sorted(splits.items()):
             if grid[axis] % divisor:
@@ -428,6 +414,36 @@ class ByteDomain(_Expressions):
                 raise GuardFailure("INVALID_LAYOUT_PROGRAM_SPLIT")
             full[axis] = (grid[axis] + factor - 1) // factor
         self.full = tuple(full)
+
+    def _scan_splits(self, access, loops, projected):
+        loop_bounds = [loop[name] for loop in loops for name in ("lower", "upper", "step")]
+        checks = access.get("pointer_checks", ())
+        if projected:
+            checks = access["positive"] + access["checks"] + checks
+        pending = [access.get("offset"), access.get("mask"), *checks, *loop_bounds]
+        pending.reverse()
+        splits = {}
+        budget = 1024
+        while pending:
+            if not budget:
+                raise GuardFailure("ANALYSIS_BUDGET_EXCEEDED")
+            budget -= 1
+            node = pending.pop()
+            if not isinstance(node, list) or not node:
+                continue
+            if node[0] in ("pid_div", "pid_rem"):
+                if len(node) != 4 or self.bits(node[3]) != 32:
+                    raise GuardFailure("INVALID_PROGRAM_SPLIT")
+                axis, divisor = integer(node[1]), integer(node[2])
+                if not 0 <= axis < 3 or not 0 < divisor <= I32_MAX:
+                    raise GuardFailure("INVALID_PROGRAM_SPLIT")
+                if splits.setdefault(axis, divisor) != divisor:
+                    raise GuardFailure("INCOMPATIBLE_PROGRAM_SPLITS")
+                continue
+            for operand in reversed(node):
+                if isinstance(operand, list):
+                    pending.append(operand)
+        return splits
 
     def coordinate(self, node):
         name = node[0]
@@ -465,21 +481,21 @@ class ByteDomain(_Expressions):
             raise GuardFailure("UNSUPPORTED_GUARD_EXPRESSION")
         return Affine(0, tuple(coefficients))
 
-    def address(self, node, remember=True):
-        # Retain only the source offset or the bounded layout checks. Replay
-        # short budgets to preserve the first failure at the original operand.
-        for expr, value, cost in self.addresses:
-            if self.budget >= cost and _same_expression(node, expr):
-                self.budget -= cost
-                return value
-        before = self.budget
-        value = self.expression(node)
-        if remember:
-            self.addresses.append((node, value, before - self.budget))
-        return value
-
     def check_pointers(self, pointer, nodes, last_byte=0):
-        steps = [self.address(node, remember=False) for node in nodes]
+        # Direct diagnostic calls can pass distinct lists for equal roots.
+        # Bound calls already have canonical children and use only the memo.
+        roots = () if isinstance(self.arguments, _BoundArguments) else self.access.get(
+            "checks", (self.access.get("offset"), ))
+
+        def step(node):
+            for root in roots:
+                hit = self.memo.get(id(root))
+                if hit and self.budget >= hit[2] and _same_expression(node, root):
+                    self.budget -= hit[2]
+                    return hit[1]
+            return self.expression(node)
+
+        steps = [step(node) for node in nodes]
         self.validate()
         pointer = _pointer(pointer)
         for step in steps:
@@ -547,7 +563,7 @@ class ByteDomain(_Expressions):
             except GuardFailure:
                 raise GuardFailure(reason)
             return
-        address = self.address(self.access["offset"])
+        address = self.expression(self.access["offset"])
         strides = address.coefficients[3:5]
         if any(s <= 0 for s in strides) or sum(s == width for s in strides) != 1:
             raise GuardFailure(reason)
@@ -629,7 +645,7 @@ class ByteDomain(_Expressions):
         overlap_reason = "OVERLAPPING_VOLATILE_READS" if volatile else "OVERLAPPING_BLOCK_WRITES"
         if type(width) is not int or width not in (1, 2, 4, 8):
             raise GuardFailure("INVALID_MEMORY_ARGUMENT")
-        address = self.address(self.access["offset"])
+        address = self.expression(self.access["offset"])
         predicates = self.predicates(self.access.get("mask"))
         self.check_pointers(pointer, self.access.get("pointer_checks", ()))
         # Only trim the domain after checking all source intermediates and
@@ -758,7 +774,7 @@ def check_layout_guards(guard, arguments, grid, factor, bounds=None):
             if not value.uniform or value.offset <= 0:
                 raise GuardFailure("NON_POSITIVE_LAYOUT_STRIDE")
         for expr in layout["checks"]:
-            domain.address(expr)
+            domain.expression(expr)
         domain.check_pointers(arguments[root], layout["pointer_checks"], layout["bytes"] - 1)
 
 
@@ -1099,9 +1115,13 @@ class RuntimeGuard:
         specification = copy_report(guard, dependencies)
         self._indices = indices = tuple(sorted(dependencies))
 
+        splits = {}
+
         @lru_cache(maxsize=64)
         def prove(values, grid):
-            return check_guard(specification, _BoundArguments(zip(indices, values)), grid, factor)
+            arguments = _BoundArguments(zip(indices, values))
+            arguments.splits = splits
+            return check_guard(specification, arguments, grid, factor)
 
         self._prove = prove
 
