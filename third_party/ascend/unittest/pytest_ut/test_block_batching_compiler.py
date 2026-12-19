@@ -843,17 +843,11 @@ class TestFrontendSnapshot(unittest.TestCase):
             self.assertIn('llvm.intr.assume', str(restored))
 
 
-@pytest.mark.parametrize('test_name,implementations', [
-    ('EffectProjectionTest', ['BatchProjection.cpp', 'BatchFactsJSON.cpp']),
-    ('AffineProfilesTest',
-     ['BatchProjection.cpp', 'BatchAffine.cpp', 'BatchRangeAnalysis.cpp', 'BatchLoopSchedule.cpp',
-      'BatchLoopLegality.cpp', 'BatchLayoutAnalysis.cpp', 'BatchFactsJSON.cpp']),
-])
-def test_checked_batching_values_under_ubsan(tmp_path, test_name, implementations):
+@pytest.mark.parametrize('target', ['TestAscendBatchEffectProjection', 'TestAscendBatchAffineProfiles'])
+def test_checked_batching_values_under_ubsan(tmp_path, target):
     import os
     from pathlib import Path
     import re
-    import shlex
     import shutil
     import subprocess
     root = Path(__file__).resolve().parents[2]
@@ -869,30 +863,13 @@ def test_checked_batching_values_under_ubsan(tmp_path, test_name, implementation
     compiler = os.getenv('CXX', 'g++')
     if not llvm or not Path(llvm).is_file() or not shutil.which(compiler):
         pytest.skip('owned-fact UBSan test needs a C++ compiler and LLVM development installation')
-    include = subprocess.check_output([llvm, '--includedir'], text=True).strip()
-    libs = shlex.split(subprocess.check_output([llvm, '--ldflags', '--libs', 'support', 'core', '--system-libs'], text=True))
-    # MLIR's static analysis libraries depend on each other. Let the linker
-    # resolve the group in the same LLVM installation used by this build.
-    libraries = ("Analysis IR Support Presburger DialectUtils AffineDialect ArithDialect InferTypeOpInterface "
-                 "InferIntRangeInterface ValueBoundsOpInterface ViewLikeInterface SideEffectInterfaces "
-                 "ControlFlowInterfaces LoopLikeInterface CallInterfaces FunctionInterfaces DataLayoutInterfaces "
-                 "Rewrite BytecodeOpInterface")
-    libs = ['-Wl,--start-group', *('-lMLIR' + name for name in libraries.split()), *libs, '-Wl,--end-group']
-    sources = [root / 'unittest/BlockBatching' / (test_name + '.cpp')]
-    sources += [root / 'lib/TritonToGraph/BlockBatching' / name for name in implementations]
-    exe = tmp_path / test_name
-    command = [
-        compiler, '-std=c++17', '-O1', '-g', '-fsanitize=undefined', '-fno-sanitize-recover=all',
-        '-I' + str(root / 'include'), '-I' + include, *map(str, sources), *libs, '-o',
-        str(exe)
-    ]
-    # Match the linked LLVM build; UBSan vptr instrumentation requires RTTI
-    # symbols which a no-RTTI LLVMSupport intentionally does not export.
-    if subprocess.check_output([llvm, '--has-rtti'], text=True).strip() == 'NO':
-        command.insert(1, '-fno-rtti')
-    subprocess.run(command, check=True)
-    result = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
-    if test_name == 'EffectProjectionTest':
+    llvm_dir = Path(subprocess.check_output([llvm, '--cmakedir'], text=True).strip())
+    cmake = ['cmake', '-S', str(root / 'unittest/BlockBatching'), '-B', str(tmp_path), '-G', 'Ninja',
+             f'-DCMAKE_CXX_COMPILER={compiler}', f'-DLLVM_DIR={llvm_dir}', f'-DMLIR_DIR={llvm_dir.parent / "mlir"}']
+    subprocess.run(cmake, check=True)
+    subprocess.run(['cmake', '--build', str(tmp_path), '--target', target, '--parallel', '4'], check=True)
+    result = subprocess.run([str(tmp_path / target)], capture_output=True, text=True, check=True)
+    if target == 'TestAscendBatchEffectProjection':
         assert 'owned effect projection regressions passed' in result.stdout
     assert not result.stderr
 

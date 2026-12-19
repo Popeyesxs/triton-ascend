@@ -48,34 +48,7 @@ add_triton_ut(
   LIBS MLIRFuncDialect MLIRBufferizationDialect MLIRLinalgDialect MLIRMemRefDialect MLIRParser
 )
 
-add_executable(TestAscendBatchEffectProjection
-  BlockBatching/EffectProjectionTest.cpp
-  ${_BLOCK_BATCHING_LIB}/BatchFactsJSON.cpp
-)
-
-add_executable(TestAscendBatchAffineProfiles
-  BlockBatching/AffineProfilesTest.cpp
-  ${_BLOCK_BATCHING_LIB}/BatchAffine.cpp
-  ${_BLOCK_BATCHING_LIB}/BatchLayoutAnalysis.cpp
-  ${_BLOCK_BATCHING_LIB}/BatchFactsJSON.cpp
-  ${_BLOCK_BATCHING_LIB}/BatchRangeAnalysis.cpp
-  ${_BLOCK_BATCHING_LIB}/BatchLoopSchedule.cpp
-  ${_BLOCK_BATCHING_LIB}/BatchLoopLegality.cpp
-)
-
-target_link_libraries(TestAscendBatchAffineProfiles PRIVATE MLIRDialectUtils)
-
-foreach(_batch_check TestAscendBatchEffectProjection TestAscendBatchAffineProfiles)
-  target_sources(${_batch_check} PRIVATE ${_BLOCK_BATCHING_LIB}/BatchProjection.cpp)
-  target_link_libraries(${_batch_check} PRIVATE MLIRAnalysis MLIRArithDialect MLIRIR)
-  if(NOT MSVC)
-    # AffineProfilesTest states its contract with assert(); a release build
-    # would otherwise define NDEBUG and leave an empty executable passing.
-    target_compile_options(${_batch_check} PRIVATE -fno-rtti -UNDEBUG)
-  endif()
-  add_test(NAME ${_batch_check} COMMAND ${_batch_check})
-  add_dependencies(TritonUnitTests ${_batch_check})
-endforeach()
+add_subdirectory(BlockBatching)
 
 if(TRITON_ASCEND_HAS_INPROC_COSTMODEL)
   add_subdirectory(costmodel_ut)
