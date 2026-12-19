@@ -555,6 +555,7 @@ def test_view_widens_iv_before_subtracting_negative_origin(tmp_path):
 
     module.walk(collect)
     assert widths == ['i64']
+    assert 'batch.range' not in str(module) and 'batch.implicit' not in str(module)
     # Address and mask share one widened local coordinate across both accesses.
     assert str(module).count('tt.make_range {end = 8 : i32, start = 0 : i32}') == 1
     guard = json.loads(report['guard_json'])

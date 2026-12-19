@@ -57,7 +57,7 @@ layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
       {"bytes", fact.bytes},
       {"shape", llvm::json::Array(projection.shape)},
       {"loops", loopsJSON(batch.facts(), fact)},
-      {"positive", llvm::json::Array{encode(projection.stride)}},
+      {"positive", llvm::json::Array{encode(plan.elementStride)}},
       {"checks", llvm::json::Array(llvm::map_range(projection.checks, encode))},
       {"pointer_checks", llvm::json::Array{encode(projection.byteBase),
                                            encode(projection.byteOffset)}}};

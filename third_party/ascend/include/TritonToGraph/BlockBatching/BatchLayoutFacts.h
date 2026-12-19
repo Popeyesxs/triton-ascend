@@ -48,7 +48,7 @@ struct BatchLayoutResult {
   struct Projection {
     SmallVector<int64_t> shape;
     SmallVector<Value, 0> checks;
-    Value stride, byteBase, byteOffset;
+    Value byteBase, byteOffset;
   };
   std::optional<Projection> projection;
 };

@@ -99,6 +99,8 @@ int main() {
         "unknown loop ID must fail");
   auto facts = std::make_shared<const BatchFacts>(*vv);
   llvm::SmallVector<BatchLayoutPlan, 0> layouts(2);
+  for (auto &layout : layouts)
+    layout.projection = &facts->projection();
   layouts[0].accessID = 0;
   layouts[1].accessID = 1;
   using Strategy = BatchStrategy;
@@ -123,6 +125,11 @@ int main() {
     }
     return std::move(result).takeValue();
   };
+  auto foreign = layouts;
+  BatchProjection otherGeneration(&context);
+  foreign[1].projection = &otherGeneration;
+  check(!planFor(Strategy::VectorLanes, 1, 4, loopAxis, foreign, effects),
+        "projected values must belong to the accepted source generation");
   auto program =
       planFor(Strategy::VectorLanes, 1, 4, loopAxis, layouts, effects);
   auto sequential =

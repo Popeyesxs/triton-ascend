@@ -100,10 +100,12 @@ Value BatchProjection::binary(Operation *source, unsigned width, Value x,
                               Value y) {
   if (!x || !y)
     return {};
-  auto *op = builder.cloneWithoutRegions(*source);
-  op->setOperands({x, y});
-  op->getResult(0).setType(builder.getIntegerType(width));
-  return record(op);
+  // The source integer operation may carry tensor-specific metadata or
+  // no-wrap flags. Only the opcode applies to the checked, widened lowering.
+  OperationState state(builder.getUnknownLoc(), source->getName());
+  state.addOperands({x, y});
+  state.addTypes(builder.getIntegerType(width));
+  return record(builder.create(state));
 }
 
 Value BatchProjection::range(int64_t start, Value coordinate) {

@@ -78,7 +78,8 @@ public:
       if (layouts.size() != facts->accesses().size())
         return invalid("INCOMPLETE_BATCH_LAYOUT_MAPPING");
       for (unsigned id = 0; id < layouts.size(); ++id)
-        if (layouts[id].accessID != id)
+        if (layouts[id].accessID != id ||
+            layouts[id].projection != &facts->projection())
           return invalid("INVALID_BATCH_LAYOUT_MAPPING", id);
       break;
     case BatchStrategy::SequentialLoop:
