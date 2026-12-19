@@ -6,7 +6,6 @@
 #include "TritonToGraph/BlockBatching/BatchLoopForm.h"
 #include "TritonToGraph/BlockBatching/BatchLoopLegality.h"
 #include "TritonToGraph/BlockBatching/BatchLoopTransform.h"
-#include "TritonToGraph/BlockBatching/BatchMemoryRewriter.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "TritonToGraph/BlockBatching/BatchRangeAnalysis.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
@@ -442,9 +441,7 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits) {
                                         extents[axis] >= request.factor))))
         continue;
       auto layouts = planner.plan(candidate, request.factor);
-      if (BatchMemoryRewriter::probeColumnRegion(
-              function, workspace, layouts,
-              [&] { return analyze(candidate); })) {
+      if (probeColumnRegion(layouts, [&] { return analyze(candidate); })) {
         axis = candidate;
         sourceLayouts = std::move(layouts);
         return checkLoops();
@@ -683,9 +680,7 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
   if (failed(verifyEmission(maskedBatch)))
     return failure();
   SmallVector<BatchLayoutResult, 0> layoutResults(plan->layouts().size());
-  if (!request.semanticOnly &&
-      failed(BatchMemoryRewriter::rewriteViews(
-          function, workspace, *plan, layoutResults, group, originalArgCount)))
+  if (!request.semanticOnly && failed(rewriteViews(layoutResults, group)))
     return failure();
   workspace.invalidateGenerated();
 

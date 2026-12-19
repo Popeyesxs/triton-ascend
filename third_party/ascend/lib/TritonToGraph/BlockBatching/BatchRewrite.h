@@ -93,6 +93,11 @@ private:
   Result rewriteCV();
   Result lowerLanes(const MatrixLanes *matrix = nullptr);
   LogicalResult setGridMapping();
+  // A successful column proof leaves the selected axis's variation in scope.
+  bool probeColumnRegion(ArrayRef<BatchAccessLayout> plans,
+                         llvm::function_ref<bool()> analyzeVariation);
+  LogicalResult rewriteViews(MutableArrayRef<BatchLayoutResult> results,
+                             Value group);
   Result finalizeLanes(Value group, bool maskedBatch);
   Result publish(BatchSchedule emitted,
                  ArrayRef<BatchLayoutResult> layouts = {});
