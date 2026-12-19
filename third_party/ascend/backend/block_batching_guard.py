@@ -91,6 +91,13 @@ def _pointer(value):
     return integer(value.data_ptr()) if hasattr(value, "data_ptr") else integer(value)
 
 
+def _memory_pointer(arguments, access):
+    index = access["root"]
+    if type(index) is not int or index < 0:
+        raise GuardFailure("INVALID_ARGUMENT_INDEX")
+    return _pointer(arguments[index])
+
+
 def _grid(grid):
     grid = tuple(integer(n) for n in grid)
     if len(grid) != 3 or any(n < 0 or n > I32_MAX for n in grid):
@@ -125,7 +132,7 @@ def _check_element_accesses(guard, arguments, grid):
     ranges = []
     for access in guard["accesses"]:
         lo, hi = Domain(arguments, grid).access(access)
-        pointer = _pointer(arguments[access["root"]])
+        pointer = _memory_pointer(arguments, access)
         width = access["bytes"]
         if width not in (2, 4) or pointer <= 0:
             raise GuardFailure("INVALID_MEMORY_ARGUMENT")
@@ -947,7 +954,7 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
     ranges = []
     for identity, access in enumerate(accesses):
         needs_interval = not unified or _effect_needs_interval(access, obligations[identity], identity, bool(write_ids))
-        pointer = _pointer(arguments[access["root"]])
+        pointer = _memory_pointer(arguments, access)
         if not 0 < pointer < (1 << 64):
             raise GuardFailure("INVALID_MEMORY_ARGUMENT")
         if unified and cv_required and access["device_address"]:
@@ -976,27 +983,31 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
     return ranges
 
 
+def _valid_header(guard, factor):
+    if not isinstance(guard, dict) or not isinstance(guard.get("accesses"), (list, tuple)):
+        return False
+    version = guard.get("version")
+    if type(version) is not int or version not in (1, 2, 3):
+        return False
+    if version < 3:
+        return bool(guard["accesses"])
+    return (guard.get("plan_kind") == "unified" and guard.get("semantic_contract_version") == 4
+            and guard.get("memory_policy") == "disjoint_or_terminal_store" and "ordered_effects" not in guard
+            and "noninterference_pairs" not in guard and type(guard.get("factor")) is int and guard["factor"] == factor)
+
+
 def check_guard(guard, arguments, grid, factor):
     """Prove a schema 1/2/3 plan without changing arguments or device state."""
     try:
-        version = guard.get("version")
-        if type(version) is not int or version not in (1, 2, 3):
-            raise GuardFailure("INVALID_GUARD_SCHEMA")
-        if version == 3:
-            if (guard.get("plan_kind") != "unified" or guard.get("semantic_contract_version") != 4
-                    or guard.get("memory_policy") != "disjoint_or_terminal_store" or "ordered_effects" in guard
-                    or "noninterference_pairs" in guard or type(guard.get("factor")) is not int
-                    or guard["factor"] != factor):
-                raise GuardFailure("INVALID_GUARD_SCHEMA")
-        elif not guard.get("accesses"):
-            raise GuardFailure("INVALID_GUARD_SCHEMA")
         if not isinstance(arguments, _BoundArguments):
+            if not _valid_header(guard, factor):
+                return False, "INVALID_GUARD_SCHEMA"
             grid = _grid(grid)
         if 0 in grid:
             return False, "EMPTY_GRID"
         bounds = {}
         _check_request(guard, arguments, grid, factor, bounds)
-        if version == 1:
+        if guard["version"] == 1:
             ranges = _check_element_accesses(guard, arguments, grid)
         else:
             ranges = _check_byte_accesses(guard, arguments, grid, bounds)
@@ -1032,11 +1043,9 @@ def validate_plan_binding(guard):
         return (type(guard.get('version')) is int and guard['version'] == 3
                 and type(guard.get('implementation_version')) is int
                 and guard['implementation_version'] == IMPLEMENTATION_VERSION
-                and guard.get('semantic_contract_version') == 4
-                and guard.get('memory_policy') == 'disjoint_or_terminal_store'
-                and isinstance(guard.get('terminal_read_ids'), list) and 'ordered_effects' not in guard
-                and 'noninterference_pairs' not in guard and isinstance(guard.get('source_fingerprint'), str)
-                and len(guard['source_fingerprint']) == 64 and guard.get('plan_fingerprint') == plan_digest(guard))
+                and _valid_header(guard, guard.get('factor')) and isinstance(guard.get('terminal_read_ids'), list)
+                and isinstance(guard.get('source_fingerprint'), str) and len(guard['source_fingerprint']) == 64
+                and guard.get('plan_fingerprint') == plan_digest(guard))
     except (TypeError, ValueError, RecursionError):
         return False
 
@@ -1076,6 +1085,8 @@ def copy_report(root, dependencies=None):
                 pending.append((child, node, k, False))
             elif child is not None and type(child) not in (bool, float):
                 node[k] = deepcopy(child, memo)
+                if dependencies is not None:
+                    dependencies.add(None)  # Legacy tuples may hide reads outside the JSON traversal.
     return result[0]
 
 
@@ -1099,13 +1110,19 @@ class RuntimeGuard:
 
     def __init__(self, guard, factor):
         from functools import lru_cache
-        self._roots = frozenset(a["root"]
-                                for a in guard["accesses"]
-                                if isinstance(a, dict) and type(a.get("root")) is int and a["root"] >= 0)
-        dependencies = set(self._roots)
+        dependencies = set()
         specification = copy_report(guard, dependencies)
-        self._indices = indices = tuple(sorted(dependencies))
-
+        self._roots = {
+            a["root"]
+            for a in specification["accesses"]
+            if isinstance(a, dict) and type(a.get("root")) is int and a["root"] >= 0
+        } if _valid_header(specification, factor) else None
+        # A single slot cannot encode both data_ptr() and __index__().
+        if self._roots is None or None in dependencies or not self._roots.isdisjoint(dependencies):
+            self._direct = lambda args, grid: check_guard(specification, args, grid, factor)
+            return
+        self._direct = None
+        self._indices = indices = tuple(sorted(dependencies | self._roots))
         splits = {}
 
         @lru_cache(maxsize=64)
@@ -1117,6 +1134,8 @@ class RuntimeGuard:
         self._prove = prove
 
     def __call__(self, arguments, grid):
+        if self._direct:
+            return self._direct(arguments, grid)
         try:
             grid = _grid(grid)
             if 0 in grid:

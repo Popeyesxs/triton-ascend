@@ -1034,3 +1034,42 @@ def test_mask_conjunctions_preserve_each_obligation_and_first_error():
     domain.budget = 3
     with pytest.raises(guard_module.GuardFailure, match='ANALYSIS_BUDGET_EXCEEDED'):
         domain.require_full_mask(access['mask'])
+
+
+@pytest.mark.parametrize('version', [1, 2, 3])
+def test_guard_rejects_non_index_roots_and_keeps_header_error_first(version):
+    access = dict(root=0, bytes=4, write=False, shape=[], mask=None, offset=['const', 0, 32], pointer_checks=[],
+                  loops=[], volatile=False, device_address=False)
+    spec = _guard_spec(version, [access])
+
+    def check(grid, expected):
+        args = [4096]
+        assert guard_module.check_guard(spec, args, grid, 2) == (False, expected)
+        assert guard_module.RuntimeGuard(spec, 2)(args, grid) == (False, expected)
+
+    for index in (-1, False, 0.0):
+        access['root'] = index
+        check((2, 1, 1), 'INVALID_EFFECT_SCHEMA' if version == 3 else 'INVALID_ARGUMENT_INDEX')
+    spec['version'] = True
+    check((0, 1, 1), 'INVALID_GUARD_SCHEMA')
+
+
+def test_guard_never_caches_untracked_or_dual_role_arguments():
+    access = dict(root=0, bytes=4, write=False, shape=[], mask=None, offset=['const', 0, 32],
+                  pointer_checks=(['arg', 1, 32], ))
+    spec = _guard_spec(2, [access])
+    grid = (2, 1, 1)
+    cached = guard_module.RuntimeGuard(spec, 2)
+    access['pointer_checks'] = []
+    assert cached([4096, 1], grid) == (True, 'PROVEN_AT_RUNTIME')
+    assert cached([4096, 1 << 32], grid) == (False, 'INDEX_OVERFLOW')
+
+    class Pointer:
+
+        def data_ptr(self):
+            return 4096
+
+    access['offset'] = ['arg', 0, 32]
+    cached = guard_module.RuntimeGuard(spec, 2)
+    for args in ([4096], [Pointer()]):
+        assert cached(args, grid) == guard_module.check_guard(spec, args, grid, 2)
