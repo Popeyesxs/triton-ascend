@@ -468,8 +468,9 @@ private:
     if (entry == workspace.integerAddresses.end())
       return reject("POINTER_ROUNDTRIP_NOT_LOWERABLE");
     const auto &pointerPlan = entry->second;
-    unsigned bytes = pointerPlan.elementBytes(intToPtr.getType());
-    if (!bytes)
+    unsigned bytes = pointerPlan.bytes;
+    if (!bytes || getElementTypeOrSelf(pointerPlan.base) !=
+                      getElementTypeOrSelf(intToPtr.getType()))
       return reject("POINTER_ROUNDTRIP_NOT_LOWERABLE");
     Type resultType =
         var ? Type(liftedType(intToPtr.getType())) : intToPtr.getType();

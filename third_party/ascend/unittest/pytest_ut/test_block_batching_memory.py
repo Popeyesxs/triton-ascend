@@ -118,6 +118,49 @@ def test_pointer_roundtrip_root_order(tmp_path, step, reason):
         assert [node[0] for node in checks] == ['subi', 'addi']
 
 
+@pytest.mark.parametrize('depth,compile_reason,runtime_reason', [
+    (6, '', 'PROVEN_AT_RUNTIME'),
+    (7, '', 'ANALYSIS_BUDGET_EXCEEDED'),
+    (8, 'ANALYSIS_BUDGET_EXCEEDED', None),
+    (9, 'ANALYSIS_BUDGET_EXCEEDED', None),
+])
+def test_pointer_dag_charges_every_logical_occurrence(tmp_path, depth, compile_reason, runtime_reason):
+    from triton.backends.ascend.block_batching_guard import check_guard
+    lines = [
+        '%addr = tt.ptr_to_int %x : !tt.ptr<f32> -> i64',
+        '%step = arith.constant 4 : i64',
+        '%v64 = arith.extsi %n : i32 to i64',
+        '%d0 = arith.muli %v64, %step : i64',
+    ]
+    lines.extend(f'%d{i+1} = arith.addi %d{i}, %d{i} : i64' for i in range(depth))
+    lines.extend([f'%adjusted = arith.addi %addr, %d{depth} : i64',
+                  '%ptr = tt.int_to_ptr %adjusted : i64 -> !tt.ptr<f32>', '%xp = tt.splat %ptr'])
+    module = parse(tmp_path, pointwise(0).replace('%xp = tt.splat %x', '\n    '.join(lines)))
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'auto')
+    assert module.verify() and report['reason'] == compile_reason, report
+    if compile_reason:
+        assert report['compile_status'] == 'REJECTED' and str(module) == before
+    else:
+        assert report['compile_status'] == 'REWRITTEN'
+        assert check_guard(json.loads(report['guard_json']), [4096, 32768, 8], (2, 1, 1), 2)[1] == runtime_reason
+
+
+@pytest.mark.parametrize('depth,accepted', [(32, True), (33, False)])
+def test_byte_step_alignment_depth_is_relative_to_delta(tmp_path, depth, accepted):
+    lines = ['%addr = tt.ptr_to_int %x : !tt.ptr<f32> -> i64', '%d0 = arith.constant 4 : i64',
+             '%zero64 = arith.constant 0 : i64']
+    lines.extend(f'%d{i+1} = arith.addi %d{i}, %zero64 : i64' for i in range(depth))
+    lines.extend([f'%adjusted = arith.addi %addr, %d{depth} : i64',
+                  '%ptr = tt.int_to_ptr %adjusted : i64 -> !tt.ptr<f32>', '%xp = tt.splat %ptr'])
+    module = parse(tmp_path, pointwise(0).replace('%xp = tt.splat %x', '\n    '.join(lines)))
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert module.verify()
+    assert (report['compile_status'] == 'REWRITTEN') == accepted, report
+    if not accepted:
+        assert report['reason'] == 'POINTER_ROUNDTRIP_NOT_LOWERABLE'
+
+
 # Rectangular masks and shared origins
 
 

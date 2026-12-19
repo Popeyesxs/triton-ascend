@@ -20,7 +20,8 @@ class BatchAnalyzer {
   BatchRewriteWorkspace &workspace;
   std::shared_ptr<BatchProjection> storage;
   BatchProjection &ir;
-  unsigned indexBits, budget = 1024;
+  static constexpr unsigned kBudget = 1024;
+  unsigned indexBits, budget = kBudget;
   bool scalarBounds = false, allowDeviceAddress = false,
        normalizedPointer = false, pointerRecurrences = false;
   E constant(int64_t value, unsigned bits = 64) {
@@ -49,6 +50,13 @@ class BatchAnalyzer {
   std::optional<std::pair<Value, Value>> pointerRecurrence(BlockArgument);
   int rootOnly(Value, unsigned &);
   Pointer pointer(Value, const Axes &, bool normalizedBool = false);
+  // Positive cost proves this source subtree cannot carry a pointer root.
+  // It charges occurrences, even when two operands are the same SSA value.
+  struct ByteSummary {
+    unsigned cost = 0, zeros = 0;
+  };
+  DenseMap<std::pair<Value, unsigned>, ByteSummary> byteSummaries;
+  ByteSummary byteSummary(Value, unsigned depth);
   Pointer addressInteger(Value, const Axes *);
   E mask(Value v, const Axes &axes, unsigned depth = 0) {
     return evaluate(v, axes, depth);

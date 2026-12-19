@@ -12,6 +12,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include <algorithm>
 #include <optional>
@@ -373,6 +374,43 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
   }
   return {};
 }
+// Root search descends through add/sub and splat only on these numeric
+// paths. Multiplication and extension affect divisibility but cost one search
+// visit. Unknown paths, shape transforms and truncated proofs stay on the
+// ordered visitor so their original projection and first failure are preserved.
+BatchAnalyzer::ByteSummary BatchAnalyzer::byteSummary(Value v, unsigned depth) {
+  if (depth > 32)
+    return {};
+  auto key = std::make_pair(v, depth);
+  if (auto it = byteSummaries.find(key); it != byteSummaries.end())
+    return it->second;
+  auto *op = v.getDefiningOp();
+  auto child = [&](unsigned i) {
+    return byteSummary(op->getOperand(i), depth + 1);
+  };
+  ByteSummary s;
+  APInt n;
+  if (!op || !op->getNumOperands()) {
+    s.cost = 1;
+    if (matchPattern(v, m_ConstantInt(&n)))
+      s.zeros = n.countTrailingZeros();
+  } else if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op)) {
+    auto x = child(0), y = child(1);
+    bool product = isa<arith::MulIOp>(op);
+    s.zeros =
+        product ? std::min(64u, x.zeros + y.zeros) : std::min(x.zeros, y.zeros);
+    if (x.cost && y.cost)
+      s.cost = product ? 1 : std::min(kBudget + 1, 1 + x.cost + y.cost);
+  } else if (isa<triton::SplatOp, arith::ExtSIOp, arith::ExtUIOp,
+                 arith::TruncIOp>(op)) {
+    s = child(0);
+    if (s.cost)
+      s.cost = isa<triton::SplatOp>(op) ? s.cost + 1 : 1;
+    s.zeros = std::min(bits(v), s.zeros);
+  }
+  return byteSummaries.try_emplace(key, s).first->second;
+}
+
 // A memory use needs both its projected proof and the unprojected SSA
 // path. Other uses of int_to_ptr only need the latter.
 BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
@@ -392,7 +430,8 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
       Pointer proof = axes ? pointer(ptr.getSrc(), projection) : Pointer{};
       if (axes && !proof)
         return {};
-      return {{ptr.getSrc(), {}, depth <= 32}, std::move(proof)};
+      unsigned bytes = depth <= 32 ? batchElementBytes(ptr.getSrc()) : 0;
+      return {{ptr.getSrc(), {}, bytes >= 2 ? bytes : 0}, std::move(proof)};
     }
     if (axes || isa<triton::SplatOp>(op)) {
       auto mapped = sourceAxes(op, projection);
@@ -401,13 +440,22 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
         mapped = projection;
       if (mapped) {
         auto path = self(self, op->getOperand(0), *mapped, depth + 1);
-        path.lowerable &= isa<triton::SplatOp>(op);
+        if (!isa<triton::SplatOp>(op))
+          path.bytes = 0;
         return path;
       }
     }
     if (!isa<arith::AddIOp, arith::SubIOp>(op))
       return {};
     auto child = [&](Value operand) {
+      auto summary = byteSummary(operand, depth + 1);
+      // Replay short budgets in source order instead of rejecting at a
+      // cached parent, which would change the diagnostic operation.
+      if (summary.cost && (!axes || budget >= summary.cost)) {
+        if (axes)
+          budget -= summary.cost;
+        return Match{};
+      }
       if (axes || operand.hasOneUse())
         return self(self, operand, projection, depth + 1);
       auto key = std::make_pair(operand, depth);
@@ -427,6 +475,14 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
     auto &path = lhs.base ? lhs : rhs;
     if (axes)
       path.proof.shift(ir, integer(delta, projection), subtract);
+    if (path.bytes) {
+      auto summary = byteSummary(delta, depth + 1);
+      // The alignment depth limit is relative to each byte step.
+      if (!summary.cost)
+        summary = byteSummary(delta, 0);
+      if (summary.zeros < llvm::Log2_32(path.bytes))
+        path.bytes = 0;
+    }
     path.byteOffsets.emplace_back(delta, subtract);
     return std::move(path);
   };
@@ -558,7 +614,7 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     Value ptr = load ? load.getPtr() : store.getPtr();
     Value predicate = load ? load.getMask() : store.getMask();
     bool write = !!store, isVolatile = load && load.getIsVolatile();
-    budget = 1024;
+    budget = kBudget;
     Axes axes;
     SmallVector<int64_t> shape;
     if (auto type = dyn_cast<RankedTensorType>(ptr.getType())) {
@@ -580,8 +636,10 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
         (!base || !reason.empty()) && reason != "ANALYSIS_BUDGET_EXCEEDED" &&
         reason != "UNSUPPORTED_POINTER_TYPE" &&
         reason != "INDEX_LAYOUT_NOT_PROVEN") {
-      unsigned remaining = 1024;
-      int root = rootOnly(ptr, remaining);
+      unsigned remaining = kBudget;
+      // A failed delta can still have a proven root. Only a shape failure
+      // before the root was reached needs a separate provenance query.
+      int root = base ? base.root : rootOnly(ptr, remaining);
       if (root >= 0) {
         base = {root, {}, {}};
         reason.clear();

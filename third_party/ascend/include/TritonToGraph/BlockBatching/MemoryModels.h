@@ -28,9 +28,8 @@ bool hasBatchDynamicContiguousCopy(ModuleOp module);
 struct BatchPointerPlan {
   Value base;
   llvm::SmallVector<std::pair<Value, bool>, 0> byteOffsets;
-  bool lowerable = true;
-  // Zero means the byte steps cannot be emitted as element displacements.
-  unsigned elementBytes(Type result) const;
+  // Zero unless every original byte step can be emitted in these units.
+  unsigned bytes = 0;
 };
 } // namespace mlir::triton::cfg
 #endif
