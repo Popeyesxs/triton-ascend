@@ -1090,3 +1090,21 @@ def test_cv_dot_contract_has_one_typed_reduction_mapping(field, value):
     args, grid = [4096, 8192], (2, 1, 1)
     assert guard_module.RuntimeGuard(spec, 2)(args, grid) == (False, reason)
     assert guard_module.check_guard(spec, args, grid, 2) == (False, reason)
+
+
+def test_static_cv_mask_reuses_only_proved_constant_operands():
+    row = ['coord', 0, 32, 32]
+    access = dict(write=False, shape=[32, 32], bytes=4)
+    spec = dict(
+        require_same_fractal_bounds=True, accesses=[access, dict(write=True)],
+        cv_mask_contract=dict(version=1, inputs=[dict(access=0, operand=i, axes=[0, 1]) for i in (0, 1)], outputs=[1]))
+    limit = ['const', 24, 32]
+    for rhs in (['pid', 0, 32], ['grid', 0, 32], ['arg', 0, 32], ['minsi', 32, limit, limit]):
+        access['mask'] = ['slt', row, rhs, 32]
+        assert guard_module.static_cv_mask_refusal(spec) is None
+    overflow = ['addi', 32, ['const', (1 << 31) - 1, 32], ['const', 1, 32]]
+    index = ['addi', 32, row, overflow]
+    access['mask'] = ['and', ['slt', index, limit, 32], ['slt', index, ['arg', 1, 32], 32]]
+    assert guard_module.static_cv_mask_refusal(spec) is None
+    access['mask'] = ['and', ['slt', row, limit, 32], access['mask']]
+    assert guard_module.static_cv_mask_refusal(spec) == 'CV_BATCH_PADDING_NOT_PROVEN'

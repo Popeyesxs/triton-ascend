@@ -144,6 +144,8 @@ def _check_element_accesses(guard, arguments, grid):
 class _Expressions:
     """Same finite arithmetic for all schemas, with distinct v1 element rules."""
 
+    allowed = None
+
     def constant(self, value):
         return Affine(value) if self.element_units else Affine(value, (0, ) * len(self.full))
 
@@ -157,7 +159,7 @@ class _Expressions:
             self.budget -= 1
             if self.budget < 0:
                 raise GuardFailure("ANALYSIS_BUDGET_EXCEEDED")
-        if not isinstance(node, list) or not node:
+        if not isinstance(node, list) or not node or (self.allowed is not None and node[0] not in self.allowed):
             raise GuardFailure("INVALID_GUARD_EXPRESSION")
         name = node[0]
         if name in ("arg", "const"):
@@ -527,13 +529,17 @@ class ByteDomain(_Expressions):
             elif node == ["false"]:
                 yield node
 
-    def _check_full(self, node, lhs, rhs):
-        bits = self.bits(node[3])
-        self.validate()
+    def _cv_delta(self, node, lhs, rhs, *, full=False):
+        bits = self.bits(node[3]) if full or node[0] == "ult" else None
+        if full:
+            self.validate()
         if node[0] == "ult":
             for value in (lhs, rhs):
                 checked(*value.bounds(self.full), bits, unsigned=True)
-        lo, hi = lhs.add(rhs, -1).bounds(self.full)
+        return lhs.add(rhs, -1)
+
+    def _check_full(self, node, lhs, rhs):
+        lo, hi = self._cv_delta(node, lhs, rhs, full=True).bounds(self.full)
         if (node[0] == "eq" and (lo != 0 or hi != 0)) or (node[0] != "eq" and hi >= 0):
             raise GuardFailure("CV_FULL_TILE_MASK_NOT_PROVEN")
 
@@ -591,10 +597,7 @@ class ByteDomain(_Expressions):
                 self.budget -= cost
 
     def _cv_limit(self, node, lhs, rhs, reason):
-        if node[0] == "ult":
-            for value in (lhs, rhs):
-                checked(*value.bounds(self.full), self.bits(node[3]), unsigned=True)
-        delta = lhs.add(rhs, -1)
+        delta = self._cv_delta(node, lhs, rhs)
         local = delta.coefficients[3:5]
         if local not in ((0, 1), (1, 0)):
             raise GuardFailure(reason)
@@ -812,40 +815,32 @@ def static_cv_mask_refusal(guard):
         return "CV_BATCH_DOT_CONTRACT_NOT_PROVEN"
     for aid, access in enumerate(guard.get("accesses", [])):
         shape, width = access.get("shape", []), access.get("bytes")
-        if access.get("write") or len(shape) != 2 or width not in (2, 4):
+        if (access.get("write") or len(shape) != 2 or width not in (2, 4)
+                or any(type(n) is not int or n <= 0 for n in shape)):
             continue
         active = list(shape)
         pending = [access.get("mask")]
-        budget = 256
-
-        def static_expression(node):
-            nonlocal budget
-            budget -= 1
-            if budget < 0 or not isinstance(node, list) or not node:
-                return False
-            if node[0] not in ("const", "coord", "addi", "subi", "muli", "extsi", "extui", "trunci"):
-                return False
-            return all(static_expression(x) for x in node[1:] if isinstance(x, list))
-
-        while pending and budget > 0:
+        domain = ByteDomain((), (1, 1, 1), {"shape": shape})
+        # The three unit axes are placeholders. No launch leaf can read them.
+        domain.allowed = ("const", "coord", "addi", "subi", "muli", "extsi", "extui", "trunci")
+        domain.budget = 256
+        while pending and domain.budget > 0:
             mask = pending.pop()
-            budget -= 1
+            domain.budget -= 1
             if not isinstance(mask, list) or not mask:
                 continue
             if mask[0] == "and" and len(mask) == 3:
                 pending.extend(mask[1:])
-                continue
-            if (len(mask) != 4 or mask[0] not in ("slt", "ult") or not static_expression(mask[1])
-                    or not static_expression(mask[2])):
-                continue
-            try:
-                domain = ByteDomain([], (1, 1, 1), {"shape": shape})
-                lhs, rhs = domain.expression(mask[1]), domain.expression(mask[2])
-                domain.validate()
-                axis, limit = domain._cv_limit(mask, lhs, rhs, "CV_BATCH_PADDING_NOT_PROVEN")
-                active[axis] = min(active[axis], limit)
-            except (GuardFailure, KeyError, IndexError, TypeError, OverflowError):
-                continue
+            elif len(mask) == 4 and mask[0] in ("slt", "ult"):
+                try:
+                    lhs, rhs = domain.expression(mask[1]), domain.expression(mask[2])
+                    domain.validate()
+                    axis, limit = domain._cv_limit(mask, lhs, rhs, "CV_BATCH_PADDING_NOT_PROVEN")
+                    active[axis] = min(active[axis], limit)
+                except (GuardFailure, KeyError, IndexError, TypeError, OverflowError):
+                    # An unproved clause cannot supply a cached subproof.
+                    domain.checks.clear()
+                    domain.memo.clear()
         if _cv_padding_incomplete(shape, active, width):
             return "CV_BATCH_PADDING_NOT_PROVEN"
         if _cv_reduction_incomplete(shape, active, reduction_axes.get(aid, ())):
