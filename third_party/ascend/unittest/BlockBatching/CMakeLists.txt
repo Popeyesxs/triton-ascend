@@ -31,7 +31,7 @@ target_link_libraries(TestAscendBatchAffineProfiles PRIVATE MLIRDialectUtils)
 
 foreach(_batch_check TestAscendBatchEffectProjection TestAscendBatchAffineProfiles)
   target_sources(${_batch_check} PRIVATE ${_BLOCK_BATCHING_LIB}/BatchProjection.cpp)
-  target_link_libraries(${_batch_check} PRIVATE MLIRAnalysis MLIRArithDialect MLIRIR)
+  target_link_libraries(${_batch_check} PRIVATE MLIRAnalysis MLIRArithDialect MLIRArithUtils MLIRIR)
   if(NOT MSVC)
     # AffineProfilesTest states its contract with assert(); a release build
     # would otherwise define NDEBUG and leave an empty executable passing.

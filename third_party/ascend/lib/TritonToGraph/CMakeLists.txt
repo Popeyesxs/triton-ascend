@@ -73,6 +73,7 @@ add_triton_library(TritonToGraph
   BiShengIRHACCUtils
   MLIRAnalysis
   MLIRArithDialect
+  MLIRArithUtils
   MLIRBufferizationDialect
   MLIRControlFlowDialect
   MLIRDialectUtils

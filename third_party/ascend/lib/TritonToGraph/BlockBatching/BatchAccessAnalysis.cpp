@@ -10,6 +10,7 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MathExtras.h"
@@ -217,14 +218,6 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
                         static_cast<int64_t>(pid.getAxis()), 32,
                         amount.getInt());
     }
-    if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op) ||
-        (scalarBounds && !isa<RankedTensorType>(value.getType()) &&
-         isa<arith::MinSIOp, arith::MaxSIOp>(op))) {
-      // Freeze the original width and operand order before affine folding.
-      E lhs = integer(op->getOperand(0), axes);
-      E rhs = integer(op->getOperand(1), axes);
-      return ir.binary(op, bitWidth, lhs, rhs);
-    }
     if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::IndexCastOp,
             arith::IndexCastUIOp>(op)) {
       Value input = op->getOperand(0);
@@ -234,9 +227,23 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
                           !isa<arith::ExtUIOp, arith::IndexCastUIOp>(op));
     }
   }
-  if (allowDeviceAddress)
-    return ir.input(K::Unknown, 0, bitWidth);
-  return fail(value, "UNSUPPORTED_ADDRESS_EXPRESSION");
+  auto unsupported = [&] {
+    return allowDeviceAddress ? ir.input(K::Unknown, 0, bitWidth)
+                              : fail(value, "UNSUPPORTED_ADDRESS_EXPRESSION");
+  };
+  // Rebuild only the typed arithmetic, dropping tensor metadata and flags.
+  // Preserve the source width, operand order and each no-wrap obligation.
+  return llvm::TypeSwitch<Operation *, Value>(op)
+      .Case<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp,
+            arith::MaxSIOp>([&](auto binary) {
+        if (isa<arith::MinSIOp, arith::MaxSIOp>(op) &&
+            (!scalarBounds || isa<RankedTensorType>(value.getType())))
+          return unsupported();
+        Value lhs = integer(binary.getLhs(), axes);
+        Value rhs = integer(binary.getRhs(), axes);
+        return ir.combine<decltype(binary)>(lhs, rhs, bitWidth);
+      })
+      .Default([&](Operation *) { return unsupported(); });
 }
 // Root provenance does not depend on an integer/coordinate summary.
 // Keep pointer normalization on its separately proved path.

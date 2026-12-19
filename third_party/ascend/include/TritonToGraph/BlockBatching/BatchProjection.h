@@ -89,7 +89,6 @@ public:
   }
   Value castWidth(Value v, unsigned width, bool sign = true,
                   bool implicit = false);
-  Value binary(Operation *source, unsigned width, Value x, Value y);
   Value range(int64_t start, Value coordinate);
   Value remap(Value v, IRMapping &mapping);
   template <class Op> Value combine(Value a, Value b, unsigned bits = 64) {

@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchProjection.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 
 namespace mlir::triton::cfg {
 void BatchUses::merge(const BatchUses &o) {
@@ -69,30 +70,12 @@ Value BatchProjection::castWidth(Value v, unsigned width, bool sign,
                                  bool implicit) {
   if (!v || scalarBits(v) == width)
     return v;
-  auto type = builder.getIntegerType(width);
-  auto loc = builder.getUnknownLoc();
-  Operation *op;
-  if (width < scalarBits(v))
-    op = builder.create<arith::TruncIOp>(loc, type, v);
-  else if (sign)
-    op = builder.create<arith::ExtSIOp>(loc, type, v);
-  else
-    op = builder.create<arith::ExtUIOp>(loc, type, v);
+  auto *op = convertScalarToDtype(builder, builder.getUnknownLoc(), v,
+                                  builder.getIntegerType(width), !sign)
+                 .getDefiningOp();
   if (implicit)
     op->setAttr("batch.implicit", builder.getUnitAttr());
   return record(op);
-}
-
-Value BatchProjection::binary(Operation *source, unsigned width, Value x,
-                              Value y) {
-  if (!x || !y)
-    return {};
-  // The source integer operation may carry tensor-specific metadata or
-  // no-wrap flags. Only the opcode applies to the checked, widened lowering.
-  OperationState state(builder.getUnknownLoc(), source->getName());
-  state.addOperands({x, y});
-  state.addTypes(builder.getIntegerType(width));
-  return record(builder.create(state));
 }
 
 Value BatchProjection::range(int64_t start, Value coordinate) {

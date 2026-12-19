@@ -1,20 +1,15 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 namespace mlir::triton::cfg {
 Value castBatchAddressI64(OpBuilder &builder, Location loc, Value value) {
-  if (!value)
+  if (!value || !(value.getType().isIndex() ||
+                  (isa<IntegerType>(value.getType()) &&
+                   value.getType().getIntOrFloatBitWidth() <= 64)))
     return {};
-  if (value.getType().isIndex())
-    return builder.create<arith::IndexCastOp>(loc, builder.getI64Type(), value);
-  auto integer = dyn_cast<IntegerType>(value.getType());
-  if (!integer || integer.getWidth() > 64)
-    return {};
-  if (integer.getWidth() == 64)
-    return value;
-  return builder.create<arith::ExtSIOp>(loc, builder.getI64Type(), value);
+  return convertScalarToDtype(builder, loc, value, builder.getI64Type(), false);
 }
 
 unsigned batchElementBytes(Value pointer, bool normalizedBool) {
