@@ -16,7 +16,9 @@ std::optional<BatchCoefficient> BatchCoefficient::divide(int64_t d) const {
 
 std::optional<BatchAffineForm>
 BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
-                          ArrayRef<StringLiteral> leaves, Profile profile) {
+                          ArrayRef<StringLiteral> leaves, Profile profile,
+                          unsigned rank) {
+  const bool coordinates = profile == Profile::Coordinates;
   bool parameter = profile == Profile::Parameter;
   SmallVector<Key> dims;
   SmallVector<std::pair<int64_t, unsigned>> symbols;
@@ -26,6 +28,29 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
       return it - slots.begin();
     slots.push_back(key);
     return slots.size() - 1;
+  };
+  auto project = [&](AffineExpr value) -> std::optional<BatchAffineForm> {
+    BatchAffineForm result;
+    auto emit = [&](unsigned index, int64_t constant,
+                    ArrayRef<int64_t> coefficients) {
+      Coefficient c{constant, {}};
+      for (auto [pos, weight] : llvm::enumerate(coefficients))
+        if (weight)
+          c.parameters.emplace(symbols[pos], weight);
+      if (!index)
+        result.offset = std::move(c);
+      else if (profile == Profile::Integer || !c.is(0))
+        result.terms.emplace(dims[index - 1], std::move(c));
+    };
+    if (failed(graph::extractLinearCoefficients(value, dims.size(),
+                                                symbols.size(), emit)) ||
+        (parameter &&
+         (result.terms.size() > 32 || result.offset.parameters.size() > 32 ||
+          llvm::any_of(result.terms, [](const auto &t) {
+            return t.second.parameters.size() > 32;
+          }))))
+      return {};
+    return result;
   };
   // Bound the absolute sum before MLIR reassociates any coefficients.
   struct Term {
@@ -39,13 +64,16 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
     --budget;
     auto *ctx = a.getContext();
     StringRef name = guard::op(a);
-    if (name == "const") {
-      int64_t n = guard::number(a);
+    auto literal = [&](int64_t n) {
       return Term{getAffineConstantExpr(n, ctx), n < 0 ? -__int128(n) : n,
                   false, false};
-    }
+    };
+    if (name == "const")
+      return literal(coordinates ? 0 : guard::number(a));
     if (llvm::is_contained(leaves, name)) {
       int64_t id = guard::number(a);
+      if (coordinates && (name != "coord" || id < 0 || id >= rank))
+        return literal(0);
       if (parameter && name == "arg") {
         unsigned bits = guard::number(a, 2);
         if (bits != 32 && bits != 64)
@@ -71,6 +99,17 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
     if (!x || !y)
       return {};
     bool mul = name == "muli";
+    // A coordinate derivative may ignore an arbitrary uniform product, but
+    // only an original literal may scale a varying coordinate.
+    if (coordinates && mul) {
+      if (!x->dimension && !y->dimension)
+        return literal(0);
+      unsigned scale = x->dimension ? 1 : 0;
+      auto operand = guard::input(a, scale);
+      if (guard::op(operand) != "const")
+        return {};
+      (scale ? y : x) = literal(guard::number(operand));
+    }
     __int128 bound = mul ? x->bound * y->bound : x->bound + y->bound;
     if (bound > INT64_MAX ||
         (mul && ((x->dimension && y->dimension) || (x->symbol && y->symbol))))
@@ -78,33 +117,18 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
     AffineExpr v = mul              ? x->value * y->value
                    : name == "subi" ? x->value - y->value
                                     : x->value + y->value;
-    bool cancelled = parameter && isa<AffineConstantExpr>(v);
+    if (coordinates && !mul)
+      v = simplifyAffineExpr(v, dims.size(), 0);
+    // Respect the live-term budget even if a later operation cancels a key.
+    if (parameter && (dims.size() > 32 || symbols.size() > 32) && !project(v))
+      return {};
+    bool cancelled = profile != Profile::Integer && isa<AffineConstantExpr>(v);
     return Term{v, bound, !cancelled && (x->dimension || y->dimension),
                 !cancelled && (x->symbol || y->symbol)};
   };
   auto term = read(read, e);
   if (!term)
     return {};
-  BatchAffineForm result;
-  auto emit = [&](unsigned index, int64_t constant,
-                  ArrayRef<int64_t> coefficients) {
-    Coefficient c{constant, {}};
-    for (auto [pos, weight] : llvm::enumerate(coefficients))
-      if (weight)
-        c.parameters.emplace(symbols[pos], weight);
-    if (!index)
-      result.offset = std::move(c);
-    else if (!parameter || !c.is(0))
-      result.terms.emplace(dims[index - 1], std::move(c));
-  };
-  if (failed(graph::extractLinearCoefficients(term->value, dims.size(),
-                                              symbols.size(), emit)) ||
-      (parameter &&
-       (result.terms.size() > 32 || result.offset.parameters.size() > 32 ||
-        llvm::any_of(result.terms, [](const auto &t) {
-          return t.second.parameters.size() > 32;
-        }))))
-    return {};
-  return result;
+  return project(term->value);
 }
 } // namespace mlir::triton::cfg

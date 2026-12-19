@@ -48,10 +48,11 @@ struct BatchAffineForm {
       return !t.second.parameters.empty();
     });
   }
-  enum class Profile { Integer, Parameter };
+  enum class Profile { Integer, Parameter, Coordinates };
   static std::optional<BatchAffineForm> fromExpr(ArrayAttr e, unsigned &budget,
                                                  ArrayRef<StringLiteral> leaves,
-                                                 Profile profile);
+                                                 Profile profile,
+                                                 unsigned rank = 0);
 };
 } // namespace mlir::triton::cfg
 #endif

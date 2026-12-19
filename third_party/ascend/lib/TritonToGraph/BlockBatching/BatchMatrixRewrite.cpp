@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
+#include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
 #include "TritonToGraph/BlockBatching/CVSpatial.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
@@ -15,7 +16,6 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/JSON.h"
-#include "llvm/Support/MathExtras.h"
 #include <optional>
 
 namespace mlir::triton::cfg {
@@ -27,45 +27,9 @@ bool isSelectedProgramDivision(Operation *op, int axis) {
   return pid && static_cast<int>(pid.getAxis()) == axis;
 }
 
-// A constant derivative in the original byte-address expression. The launch
-// guard still proves no-wrap and all accessed addresses; this only chooses a
-// representation for the same load. Dynamic/unproved strides are not guessed.
-std::optional<int64_t> coordinateStride(ArrayAttr expr, int axis,
-                                        unsigned &budget) {
-  if (!expr || !budget)
-    return std::nullopt;
-  --budget;
-  StringRef name = guard::op(expr);
-  if (name == "const" || name == "arg" || name == "pid" || name == "pid_div" ||
-      name == "pid_rem" || name == "grid" || name == "iv")
-    return 0;
-  if (name == "coord")
-    return guard::number(expr) == axis ? 1 : 0;
-  if (name == "extsi")
-    return coordinateStride(guard::input(expr), axis, budget);
-  if (name == "addi" || name == "subi" || name == "muli") {
-    auto a = coordinateStride(guard::input(expr), axis, budget);
-    auto b = coordinateStride(guard::input(expr, 1), axis, budget);
-    if (!a || !b)
-      return std::nullopt;
-    int64_t result;
-    if (guard::op(expr) == "muli") {
-      if (!*a && !*b)
-        return 0;
-      if (!*b && guard::op(guard::input(expr, 1)) == "const" &&
-          !llvm::MulOverflow(*a, guard::number(guard::input(expr, 1)), result))
-        return result;
-      if (!*a && guard::op(guard::input(expr)) == "const" &&
-          !llvm::MulOverflow(*b, guard::number(guard::input(expr)), result))
-        return result;
-      return std::nullopt;
-    }
-    bool overflow = guard::op(expr) == "addi"
-                        ? llvm::AddOverflow(*a, *b, result)
-                        : llvm::SubOverflow(*a, *b, result);
-    return overflow ? std::nullopt : std::optional<int64_t>(result);
-  }
-  return std::nullopt;
+auto coordinateProjection(ArrayAttr expr, unsigned rank, unsigned &budget) {
+  return BatchAffineForm::fromExpr(expr, budget, kAddressLeaves,
+                                   BatchAffineForm::Profile::Coordinates, rank);
 }
 
 // Reindex a pure address/predicate DAG, not a tensor-of-pointers transpose sent
@@ -189,24 +153,16 @@ bool rectangularBatchMask(ArrayAttr expr, unsigned rank) {
   // never used to shorten a prefix or to remove the source load mask.
   bool nonnegative =
       guard::op(expr) == "slt" && guard::isLiteral(guard::input(expr), -1);
-  unsigned coordinates = 0;
-  for (unsigned dim = 0; dim < rank; ++dim) {
-    unsigned budget = 4096;
-    auto left = coordinateStride(guard::input(expr), dim, budget);
-    auto right = coordinateStride(guard::input(expr, 1), dim, budget);
-    if (!left || !right)
-      return false;
-    if (nonnegative) {
-      if (*left || (*right != 0 && *right != 1))
-        return false;
-      coordinates += *right != 0;
-      continue;
-    }
-    if (*right || (*left != 0 && *left != 1))
-      return false;
-    coordinates += *left != 0;
-  }
-  return nonnegative ? coordinates <= 1 : coordinates == 1;
+  unsigned budget = 4096;
+  auto left = coordinateProjection(guard::input(expr), rank, budget);
+  auto right = coordinateProjection(guard::input(expr, 1), rank, budget);
+  if (nonnegative)
+    std::swap(left, right);
+  if (!left || !right || !right->terms.empty())
+    return false;
+  if (left->terms.empty())
+    return nonnegative;
+  return left->terms.size() == 1 && left->terms.begin()->second.is(1);
 }
 
 bool constantTrueMask(Value mask) {
@@ -427,8 +383,8 @@ FailureOr<StringRef> MatrixLanes::transposeLoad(triton::LoadOp load, Value ptr,
     return StringRef("CV_BATCH_LOAD_ACCESS_MISSING");
   const auto &fact = workspace.facts->access(id->second);
   unsigned budget = 4096;
-  auto stride = coordinateStride(fact.byteOffset, 0, budget);
-  if (!stride || *stride != static_cast<int64_t>(fact.bytes))
+  auto projection = coordinateProjection(fact.byteOffset, 1, budget);
+  if (!projection || !projection->lookup({"coord", 0, 0}).is(fact.bytes))
     return StringRef{};
   Location loc = load.getLoc();
   if (load.getIsVolatile())

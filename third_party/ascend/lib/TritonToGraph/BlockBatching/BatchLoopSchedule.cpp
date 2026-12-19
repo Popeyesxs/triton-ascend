@@ -51,8 +51,7 @@ bool hasBlockedBounds(const BatchLoopFact &loop, int axis) {
   auto next =
       otherOperand(end, "muli", [&](ArrayAttr v) { return width == v; });
   auto increment = otherOperand(next, "addi", program);
-  const auto &one = stripWidening(increment);
-  return one && guard::op(one) == "const" && guard::number(one) == 1;
+  return guard::isLiteral(stripWidening(increment), 1);
 }
 } // namespace
 

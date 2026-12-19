@@ -2,159 +2,115 @@
 #include "TritonToGraph/BlockBatching/BatchRangeAnalysis.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
 #include <cstdlib>
-#include <limits>
 #include <numeric>
 
 namespace mlir::triton::cfg {
 namespace {
 using Interval = std::pair<int64_t, int64_t>;
 
-// i32 is the widest a program id or a grid extent can be. Triton's launcher
-// rejects anything larger, and the runtime guard checks it again per launch.
-constexpr int64_t kGridMax = 2147483647;
-
-// A singleton range need not be a constant (e.g. a size-one coordinate).
-// Only constant folding may wrap a truncation or mask an exact negative value.
+// A singleton coordinate is not a literal. Only constant folding may wrap
+// truncations or reinterpret a negative input as unsigned.
 enum class Query { Constant, Range };
+struct Bounds {
+  std::optional<Interval> interval;
+  int64_t divisor = 1;
+};
 
-std::optional<Interval> evaluate(ArrayAttr e, Query query) {
-  if (!e)
-    return std::nullopt;
-  const bool fold = query == Query::Constant;
-  StringRef name = guard::op(e);
-  if (name == "const")
-    return Interval(guard::number(e), guard::number(e));
-  if (name == "pid" || name == "grid") {
-    if (fold)
-      return std::nullopt;
-    return Interval(name == "grid" ? 1 : 0, kGridMax);
-  }
-  if (name == "coord") {
-    if (fold || guard::number(e, 2) <= 0)
-      return std::nullopt;
-    return Interval(0, guard::number(e, 2) - 1);
-  }
-  if (name == "extsi")
-    return evaluate(guard::input(e), query);
-  if (name == "extui") {
-    auto sub = evaluate(guard::input(e), query);
-    if (!sub || sub->first >= 0)
-      return sub;
-    const unsigned bits = static_cast<unsigned>(guard::number(e, 3));
-    if (!bits || bits >= 64)
-      return std::nullopt;
-    const int64_t mask = llvm::maxUIntN(bits);
-    if (!fold)
-      return Interval(0, mask);
-    const int64_t value = sub->first & mask;
-    return Interval(value, value);
-  }
-  if (name == "trunci") {
-    unsigned width = guard::number(e);
-    auto sub = evaluate(guard::input(e), query);
-    if (!sub || width >= 64)
-      return sub;
-    if (fold) {
-      if (!width)
-        return sub;
-      const int64_t value = llvm::SignExtend64(sub->first, width);
-      return Interval(value, value);
-    }
-    if (!width || !llvm::isIntN(width, sub->first) ||
-        !llvm::isIntN(width, sub->second))
-      return std::nullopt;
-    return sub;
-  }
-  if (name == "addi" || name == "subi" || name == "muli" || name == "minsi" ||
-      name == "maxsi") {
-    auto lhs = evaluate(guard::input(e), query);
-    if (!lhs)
-      return std::nullopt;
-    auto rhs = guard::input(e) == guard::input(e, 1)
-                   ? lhs
-                   : evaluate(guard::input(e, 1), query);
-    if (!rhs)
-      return std::nullopt;
-    const auto [a, b] = *lhs;
-    const auto [c, d] = *rhs;
-    int64_t lo, hi;
-    if (name == "addi") {
-      if (llvm::AddOverflow(a, c, lo) || llvm::AddOverflow(b, d, hi))
-        return std::nullopt;
-      return Interval(lo, hi);
-    }
-    if (name == "subi") {
-      if (llvm::SubOverflow(a, d, lo) || llvm::SubOverflow(b, c, hi))
-        return std::nullopt;
-      return Interval(lo, hi);
-    }
-    if (name == "muli") {
-      // A negative factor swaps the ends, so all four corners matter.
-      int64_t ac, ad, bc, bd;
-      if (llvm::MulOverflow(a, c, ac))
-        return std::nullopt;
+// Attribute walking visits shared subexpressions once. Compute divisibility
+// together with folding, including when an exact value is unavailable.
+Bounds evaluate(ArrayAttr root, Query query) {
+  if (!root)
+    return {};
+  bool fold = query == Query::Constant;
+  llvm::SmallDenseMap<ArrayAttr, Bounds, 8> facts;
+  root.walk<WalkOrder::PostOrder>([&](ArrayAttr e) {
+    auto &out = facts[e];
+    StringRef name = guard::op(e);
+    auto set = [&](__int128 lo, __int128 hi) {
+      if (lo < INT64_MIN || hi > INT64_MAX)
+        return;
+      out.interval.emplace(lo, hi);
       if (fold)
-        return Interval(ac, ac);
-      if (llvm::MulOverflow(a, d, ad) || llvm::MulOverflow(b, c, bc) ||
-          llvm::MulOverflow(b, d, bd))
-        return std::nullopt;
-      return std::minmax({ac, ad, bc, bd});
+        out.divisor = lo == INT64_MIN ? 1 : std::abs(int64_t(lo));
+    };
+    if (name == "const")
+      return set(guard::number(e), guard::number(e));
+    if (!fold && (name == "pid" || name == "grid"))
+      return set(name == "grid", INT32_MAX);
+    if (!fold && name == "coord" && guard::number(e, 2) > 0)
+      return set(0, guard::number(e, 2) - 1);
+    if (name == "extsi" || name == "extui" || name == "trunci") {
+      auto input = facts.lookup(guard::input(e));
+      if (name == "extsi") {
+        out = input;
+        return;
+      }
+      if (!input.interval)
+        return;
+      auto [lo, hi] = *input.interval;
+      if (name == "extui" && lo < 0) {
+        unsigned bits = guard::number(e, 3);
+        if (!bits || bits >= 64)
+          return;
+        int64_t mask = llvm::maxUIntN(bits);
+        return fold ? set(lo & mask, lo & mask) : set(0, mask);
+      }
+      unsigned bits = guard::number(e);
+      if (name == "trunci" && bits < 64) {
+        if (fold && bits)
+          lo = hi = llvm::SignExtend64(lo, bits);
+        if (!fold &&
+            (!bits || !llvm::isIntN(bits, lo) || !llvm::isIntN(bits, hi)))
+          return;
+      }
+      return set(lo, hi);
+    }
+    if (name != "addi" && name != "subi" && name != "muli" && name != "minsi" &&
+        name != "maxsi")
+      return;
+    auto x = facts.lookup(guard::input(e)),
+         y = facts.lookup(guard::input(e, 1));
+    if (name != "muli")
+      out.divisor = std::gcd(x.divisor, y.divisor);
+    else if (llvm::MulOverflow(x.divisor, y.divisor, out.divisor))
+      out.divisor = std::max(x.divisor, y.divisor);
+    if (!x.interval || !y.interval)
+      return;
+    auto [a, b] = *x.interval;
+    auto [c, d] = *y.interval;
+    if (name == "addi")
+      return set(__int128(a) + c, __int128(b) + d);
+    if (name == "subi")
+      return set(__int128(a) - d, __int128(b) - c);
+    if (name == "muli") {
+      auto [lo, hi] = std::minmax(
+          {__int128(a) * c, __int128(a) * d, __int128(b) * c, __int128(b) * d});
+      return set(lo, hi);
     }
     if (name == "minsi")
-      return Interval(std::min(a, c), std::min(b, d));
-    return Interval(std::max(a, c), std::max(b, d));
-  }
-  return std::nullopt;
+      return set(std::min(a, c), std::min(b, d));
+    return set(std::max(a, c), std::max(b, d));
+  });
+  return facts.lookup(root);
 }
-
 } // namespace
 
 std::optional<int64_t> guard::constant(ArrayAttr e) {
-  auto result = evaluate(e, Query::Constant);
+  auto result = evaluate(e, Query::Constant).interval;
   return result ? std::optional(result->first) : std::nullopt;
 }
 
 std::optional<Interval> guard::rangeOf(ArrayAttr e) {
-  return evaluate(e, Query::Range);
+  return evaluate(e, Query::Range).interval;
 }
 
 int64_t guard::largestKnownDivisor(ArrayAttr e) {
-  if (!e)
-    return 1;
-  // Mirrors MLIR's AffineExpr::getLargestKnownDivisor: a constant contributes
-  // its absolute value, so 0 contributes 0 -- the sentinel for "divisible by
-  // everything", which is exactly what std::gcd(0, n) == n needs.
-  if (auto value = constant(e)) {
-    // |INT64_MIN| is not representable, and std::abs on it is undefined. A
-    // negative divisor leaking out would make every trip-count quotient
-    // negative, so refuse to name it instead.
-    if (*value == std::numeric_limits<int64_t>::min())
-      return 1;
-    return std::abs(*value);
-  }
-  StringRef name = op(e);
-  if (name == "muli") {
-    const int64_t lhs = largestKnownDivisor(guard::input(e));
-    const int64_t rhs = guard::input(e) == guard::input(e, 1)
-                            ? lhs
-                            : largestKnownDivisor(guard::input(e, 1));
-    int64_t product;
-    // Overflow means we cannot name the product; fall back to the larger
-    // factor, which still divides.
-    return llvm::MulOverflow(lhs, rhs, product) ? std::max(lhs, rhs) : product;
-  }
-  // min and max of multiples preserve the common divisor.
-  if (name == "addi" || name == "subi" || name == "minsi" || name == "maxsi") {
-    int64_t lhs = largestKnownDivisor(guard::input(e));
-    return guard::input(e) == guard::input(e, 1)
-               ? lhs
-               : std::gcd(lhs, largestKnownDivisor(guard::input(e, 1)));
-  }
-  return name == "extsi" ? largestKnownDivisor(input(e)) : 1;
+  return evaluate(e, Query::Constant).divisor;
 }
 
 bool guard::isLaneUniform(ArrayAttr e, unsigned mergeAxis) {

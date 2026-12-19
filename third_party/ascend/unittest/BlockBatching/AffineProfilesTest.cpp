@@ -129,6 +129,25 @@ int main() {
   many = guard::arithmetic("addi", 64, many, pid);
   assert(!prove(many, Profile::Parameter));
   assert(prove(many, Profile::Integer)->terms.size() == 33);
+  assert(!prove(guard::arithmetic("subi", 64, many, pid), Profile::Parameter));
+  auto coord = guard::leaf(&context, "coord", 0, 32, 16);
+  auto project = [&](ArrayAttr x) {
+    unsigned budget = 4096;
+    return BatchAffineForm::fromExpr(x, budget, kAddressLeaves,
+                                     Profile::Coordinates, 1);
+  };
+  auto mul = [&](ArrayAttr a, ArrayAttr b) {
+    return guard::arithmetic("muli", 64, a, b);
+  };
+  assert(project(mul(arg, arg))->terms.empty());
+  assert(project(mul(coord, value(4)))->lookup({"coord", 0, 0}).is(4));
+  assert(
+      !project(mul(coord, guard::arithmetic("addi", 64, value(2), value(2)))));
+  assert(!project(mul(coord, arg)));
+  assert(project(mul(guard::arithmetic("subi", 64, coord, coord), arg))
+             ->terms.empty());
+  assert(project(mul(guard::leaf(&context, "coord", 1, 32, 8), arg))
+             ->terms.empty());
   auto scaled = guard::arithmetic("muli", 64, pid, arg);
   auto symbolic = prove(scaled, Profile::Parameter);
   assert(symbolic && symbolic->symbolic() && symbolic->terms.size() == 1);
@@ -172,7 +191,7 @@ int main() {
   assert(guard::isLaneUniform(scaled, 1));
   for (auto name : {"unknown", "coord", "true", "false", "pid_div", "pid_rem"})
     assert(!guard::isLaneUniform(guard::leaf(&context, name, 1, 32), 0));
-  assert(guard::isLaneUniform(guard::leaf(&context, "iv"), 0));
+  assert(guard::isLaneUniform(iv, 0));
   // A shared DAG must not expand into 2^64 visits for any one query.
   auto shared = guard::leaf(&context, "pid", 1, 32);
   for (unsigned i = 0; i < 64; ++i)
@@ -183,6 +202,18 @@ int main() {
   assert(!guard::constant(
       guard::arithmetic("addi", 64, value(INT64_MAX), value(1))));
   assert(guard::largestKnownDivisor(value(-24)) == 24);
+  assert(guard::largestKnownDivisor(value(INT64_MIN)) == 1);
+  auto dynamic = mul(arg, value(12));
+  auto mixed = guard::arithmetic("minsi", 64, dynamic, value(18));
+  assert(!guard::constant(mixed) && guard::largestKnownDivisor(mixed) == 6);
+  assert(guard::largestKnownDivisor(mul(dynamic, value(INT64_MAX))) ==
+         INT64_MAX);
+  auto negative = guard::extend("extui", 64, value(-1), 32);
+  assert(guard::constant(negative) == UINT32_MAX);
+  assert(guard::rangeOf(negative) ==
+         std::make_optional(std::pair<int64_t, int64_t>{0, UINT32_MAX}));
+  auto narrow = guard::extend("trunci", 32, value(UINT32_MAX), 64);
+  assert(!guard::rangeOf(narrow) && guard::constant(narrow) == -1);
   assert(guard::rangeOf(guard::leaf(&context, "coord", 0, 32, 8)) ==
          std::make_optional(std::pair<int64_t, int64_t>{0, 7}));
   auto straight = isSafeToBatchLoop(nullptr, 0);
