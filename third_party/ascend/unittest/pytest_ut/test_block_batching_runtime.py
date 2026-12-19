@@ -283,6 +283,29 @@ def _guard_spec(version, accesses):
     return guard
 
 
+@pytest.mark.parametrize('version', [2, 3])
+def test_layout_guard_uses_source_loops_and_bound_arguments(version):
+    zero = ['const', 0, 64]
+    access = dict(root=0, bytes=4, write=False, offset=zero, mask=None, shape=[1], pointer_checks=[], loops=[],
+                  volatile=False, device_address=False)
+    spec = _guard_spec(version, [access])
+    layout = dict(version=1, access_id=0, axis=0, factor=2, root=0, bytes=4, shape=[2], loops=[],
+                  positive=[['arg', 1, 32]], checks=[zero], pointer_checks=[zero, zero])
+    spec['layout_checks'] = [layout]
+    grid = (3, 1, 1)
+    cached = guard_module.RuntimeGuard(spec, 2)
+    assert cached([4096, 1], grid) == (True, 'PROVEN_AT_RUNTIME')
+    assert cached([4096, 0], grid) == (False, 'NON_POSITIVE_LAYOUT_STRIDE')
+    extra = dict(id=0, bits=32, lower=zero, upper=['arg', 2, 32], step=['const', 1, 32])
+    for invalid in (None, dict(layout, access_id={}), dict(layout, loops=[extra])):
+        spec['layout_checks'] = [invalid]
+        cached = guard_module.RuntimeGuard(spec, 2)
+        expected = (False, 'INVALID_LAYOUT_GUARD')
+        assert guard_module.check_guard(spec, [4096, 1], grid, 2) == expected
+        assert cached([4096, 1], grid) == expected
+        assert cached([], (0, 1, 1)) == (False, 'EMPTY_GRID')
+
+
 def _candidate_grid(kind, requested):
     grouped, cv = kind == 'iterations', kind == 'cv'
     guard = _guard_spec(3, [dict(root=0, offset=['const', 0, 64], mask=None, loops=[])])

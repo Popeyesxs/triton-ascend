@@ -720,6 +720,13 @@ def check_layout_guards(guard, arguments, grid, factor):
                 or type(root) is not int or root < 0 or root != guard["accesses"][identity]["root"]
                 or type(layout["bytes"]) is not int or layout["bytes"] != guard["accesses"][identity]["bytes"]):
             raise GuardFailure("INVALID_LAYOUT_GUARD")
+        # A layout may remap coordinates but may not invent a loop or
+        # introduce loop arguments outside the source proof's dependencies.
+        source = guard["accesses"][identity]
+        if layout["loops"] != source.get("loops", []):
+            raise GuardFailure("INVALID_LAYOUT_GUARD")
+        if guard["version"] == 3 and source["device_address"]:
+            raise GuardFailure("INVALID_LAYOUT_PROOF")
         seen.add(identity)
         for key, minimum, maximum in (("positive", 1, 1), ("checks", 1, 16), ("pointer_checks", 2, 2)):
             if not isinstance(layout[key], list) or not minimum <= len(layout[key]) <= maximum:
@@ -973,9 +980,6 @@ def _check_byte_accesses(guard, arguments, grid):
                 raise GuardFailure("INVALID_EFFECT_DEPENDENCY")
         elif write_ids and device_ids:
             raise GuardFailure("UNPROVEN_MEMORY_NONINTERFERENCE")
-        for layout in guard.get("layout_checks", []):
-            if accesses[layout["access_id"]]["device_address"]:
-                raise GuardFailure("INVALID_LAYOUT_PROOF")
     return ranges
 
 
@@ -1056,26 +1060,23 @@ class RuntimeGuard:
         dependencies = set(self._roots)
 
         def visit(node):
-            if not isinstance(node, list):
-                return
-            if node and node[0] == "arg":
-                dependencies.add(node[1])
-            else:
+            # Source loops cover schedule and layout loops. Leave malformed
+            # layouts to check_layout_guards after grid and effect validation.
+            if isinstance(node, dict):
+                for name in ("offset", "mask", "pointer_checks", "positive", "checks", "lower", "upper", "step"):
+                    if name in node:
+                        visit(node[name])
+            elif isinstance(node, (list, tuple)):
+                if len(node) >= 2 and node[0] == "arg" and type(node[1]) is int:
+                    dependencies.add(node[1])
                 for operand in node:
-                    visit(operand)
+                    if isinstance(operand, (list, tuple, dict)):
+                        visit(operand)
 
         for access in specification["accesses"]:
-            visit(access["offset"])
-            visit(access["mask"])
-            for expression in access.get("pointer_checks", ()):
-                visit(expression)
-            for loop in access.get("loops", ()):
-                for field in ("lower", "upper", "step"):
-                    visit(loop[field])
-        for layout in specification.get("layout_checks", ()):
-            for field in ("positive", "checks", "pointer_checks"):
-                for expression in layout[field]:
-                    visit(expression)
+            visit(access)
+            visit(access.get("loops"))
+        visit(specification.get("layout_checks"))
         self._indices = indices = tuple(sorted(dependencies))
 
         @lru_cache(maxsize=64)
