@@ -51,15 +51,6 @@ enum class BatchInactivePolicy {
   Shift,
   FloatToInt
 };
-enum class BatchRegionContext {
-  BlockBody,
-  ReduceCombiner,
-  ScanCombiner,
-  IfThen,
-  IfElse,
-  ForBody
-};
-
 struct BatchOpDescriptor {
   llvm::StringLiteral name;
   char specLevel;
@@ -74,7 +65,6 @@ const BatchOpDescriptor *lookupBatchOp(llvm::StringRef name);
 llvm::StringRef getBatchModelName(BatchModel model);
 llvm::StringRef getBatchAttributePolicyName(BatchAttributePolicy policy);
 llvm::StringRef getBatchInactivePolicyName(BatchInactivePolicy policy);
-bool isBatchOpSupported(llvm::StringRef name);
 LogicalResult verifyBatchAttributes(Operation *op,
                                     const BatchOpDescriptor &descriptor);
 } // namespace mlir::triton::cfg

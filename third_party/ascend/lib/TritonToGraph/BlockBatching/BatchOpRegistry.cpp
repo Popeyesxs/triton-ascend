@@ -3,10 +3,11 @@
 #include "TritonToGraph/BlockBatching/ElementwiseModels.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/ErrorHandling.h"
+#include "llvm/ADT/StringSwitch.h"
 #include <iterator>
 
 namespace mlir::triton::cfg {
@@ -41,43 +42,30 @@ constexpr auto policyNames = [] {
   return names;
 }();
 
-bool allowsAttribute(BatchAttributePolicy policy, llvm::StringRef name) {
-  switch (policy) {
-  case BatchAttributePolicy::None:
+// Discardable attributes are not in the ODS table. Keep only the explicit
+// compatibility spelling and the legacy default fast-math check on cmpi.
+bool allowsAttribute(Operation *op, BatchAttributePolicy policy,
+                     StringAttr name) {
+  using P = BatchAttributePolicy;
+  if (policy == P::None)
+    return false; // Includes scf.for unsignedCmp.
+  if (name == "was_bool_to_int8")
+    return policy == P::Memory && isBatchNormalizedBoolLoad(op);
+  if ((policy == P::Rounding && name == "fp_downcast_rounding") ||
+      (policy == P::Compare && name == "fastmath"))
+    return true;
+  // An LLVM upgrade adding an attribute must not silently opt it in.
+  if (!llvm::is_contained(op->getName().getAttributeNames(), name))
     return false;
-  case BatchAttributePolicy::Constant:
-    return name == "value";
-  case BatchAttributePolicy::Axis:
-    return name == "axis";
-  case BatchAttributePolicy::Range:
-    return name == "start" || name == "end";
-  case BatchAttributePolicy::Memory:
-    return name == "cache" || name == "evict" || name == "isVolatile" ||
-           name == "operandSegmentSizes" || name == "boundaryCheck" ||
-           name == "padding" || name == "was_bool_to_int8";
-  case BatchAttributePolicy::Rounding:
-    return name == "rounding" || name == "fp_downcast_rounding";
-  case BatchAttributePolicy::Clamp:
-    return name == "propagateNan";
-  case BatchAttributePolicy::Compare:
-    return name == "predicate" || name == "fastmath";
-  case BatchAttributePolicy::Overflow:
-    return name == "overflowFlags";
-  case BatchAttributePolicy::FastMath:
-    return name == "fastmath" || name == "roundingmode";
-  case BatchAttributePolicy::Reshape:
-    return name == "allow_reorder" || name == "efficient_layout";
-  case BatchAttributePolicy::Transpose:
-    return name == "order";
-  case BatchAttributePolicy::Scan:
-    return name == "axis" || name == "reverse";
-  case BatchAttributePolicy::External:
-    return name == "symbol" || name == "libname" || name == "libpath" ||
-           name == "pure";
-  case BatchAttributePolicy::Dot:
-    return name == "inputPrecision" || name == "maxNumImpreciseAcc";
-  }
-  llvm_unreachable("unknown batch attribute policy");
+  return llvm::StringSwitch<bool>(name.getValue())
+      .Cases("value", "axis", "start", "end", "order", "reverse", true)
+      .Cases("boundaryCheck", "cache", "evict", "isVolatile", "padding", true)
+      .Cases("operandSegmentSizes", "rounding", "propagateNan", true)
+      .Cases("predicate", "fastmath", "overflowFlags", true)
+      .Cases("allow_reorder", "efficient_layout", true)
+      .Cases("symbol", "libname", "libpath", "pure", true)
+      .Cases("inputPrecision", "maxNumImpreciseAcc", true)
+      .Default(false);
 }
 } // namespace
 
@@ -91,10 +79,6 @@ const BatchOpDescriptor *lookupBatchOp(llvm::StringRef name) {
     return map;
   }();
   return index.lookup(name);
-}
-bool isBatchOpSupported(llvm::StringRef name) {
-  const auto *descriptor = lookupBatchOp(name);
-  return descriptor && descriptor->implemented;
 }
 llvm::StringRef getBatchModelName(BatchModel model) {
   return policyNames.model[unsigned(model)];
@@ -118,31 +102,18 @@ LogicalResult verifyBatchAttributes(Operation *op,
                                                 : 0;
     if (!arity || call.getSrcs().size() != arity)
       return failure();
-    auto f32 = [](Type type) {
-      if (auto tensor = dyn_cast<RankedTensorType>(type))
-        type = tensor.getElementType();
-      return type.isF32();
-    };
-    if (!f32(call.getType()))
+    if (!getElementTypeOrSelf(call.getType()).isF32() ||
+        !llvm::all_of(call.getSrcs(),
+                      [](Value v) { return getElementTypeOrSelf(v).isF32(); }))
       return failure();
-    for (Value operand : call.getSrcs())
-      if (!f32(operand.getType()))
-        return failure();
   }
-  if (op->hasAttr("was_bool_to_int8") && !isBatchNormalizedBoolLoad(op))
-    return failure();
   for (NamedAttribute attr : op->getAttrs()) {
     // This lowering-only hint does not change select semantics. Rewritten IR
     // is checked again, so recognize the exact marker on selects only.
     if (attr.getName() == kBatchSafeInputAttr && isa<arith::SelectOp>(op) &&
         isa<UnitAttr>(attr.getValue()))
       continue;
-    // A name declared by load may be an unrelated extra attribute on store.
-    if (descriptor.attributes == BatchAttributePolicy::Memory &&
-        attr.getName() != "was_bool_to_int8" &&
-        !llvm::is_contained(op->getName().getAttributeNames(), attr.getName()))
-      return failure();
-    if (!allowsAttribute(descriptor.attributes, attr.getName().strref()))
+    if (!allowsAttribute(op, descriptor.attributes, attr.getName()))
       return failure();
     // Non-default fast-math/overflow promises need their own proof of the new
     // execution domain. Do not silently drop or expand these promises.
@@ -156,10 +127,6 @@ LogicalResult verifyBatchAttributes(Operation *op,
       if (!flags || flags.getValue() != arith::IntegerOverflowFlags::none)
         return failure();
     }
-    // Rounding on extf/truncf is not covered by the first scalar model. The
-    // Triton fp_to_fp model retains its registered rounding attribute.
-    if (attr.getName() == "roundingmode")
-      return failure();
   }
   return success();
 }

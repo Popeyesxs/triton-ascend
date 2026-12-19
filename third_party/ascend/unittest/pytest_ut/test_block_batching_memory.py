@@ -21,6 +21,21 @@ def test_store_rejects_load_only_attributes(tmp_path, attr):
     assert module.verify() and str(module) == before
 
 
+@pytest.mark.parametrize('op, before, after', [
+    ('arith.muli', '%p, %b : i32', '%p, %b overflow<nsw> : i32'),
+    ('arith.addf', '%v, %gv :', '%v, %gv fastmath<nnan> :'),
+    ('arith.addi', '%basev, %range :', '%basev, %range {axis = 0 : i32} :'),
+    ('tt.make_range', '{start =', '{unknown = true, start ='),
+])
+def test_reject_unproven_operator_attributes(tmp_path, op, before, after):
+    module = parse(tmp_path, pointwise(0).replace(before, after))
+    original = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert report['compile_status'] == 'REJECTED' and report['operation'] == op
+    assert report['reason'] == 'UNSUPPORTED_OPERATION_ATTRIBUTE'
+    assert module.verify() and str(module) == original
+
+
 @pytest.mark.parametrize('operands', ['%v, %second', '%v, %v', '%second, %second'])
 def test_opaque_reads_must_all_reach_the_terminal_store(tmp_path, operands):
     source = pointwise(0).replace(
