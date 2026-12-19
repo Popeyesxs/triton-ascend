@@ -824,3 +824,29 @@ def test_layout_proof_scope_follows_materialized_access_ids(tmp_path, policy):
         emitted = a['access_id'] in checked
         assert a['rewritten'] == emitted
         assert a['proof_scope'] == ('original_and_layout_runtime_guard' if emitted else 'existing_guard_no_wrap')
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_read_root_survives_unprojectable_pointer_reshape(tmp_path, wrapped):
+    # A 2D source cannot be decomposed as a one-dimensional range.
+    # Only the ordinary pointer chain can fall back to terminal-read proof.
+    root = ('%addr = tt.ptr_to_int %x : !tt.ptr<f32> -> i64\n'
+            '    %cast = tt.int_to_ptr %addr : i64 -> !tt.ptr<f32>\n    ') if wrapped else ''
+    source = pointwise(0).replace(
+        '%xa = tt.addptr %xp, %idx',
+        root + f"""%q = tt.splat {'%cast' if wrapped else '%x'} : !tt.ptr<f32> -> tensor<2x2x!tt.ptr<f32>>
+    %flat = tt.reshape %q : tensor<2x2x!tt.ptr<f32>> -> tensor<4x!tt.ptr<f32>>
+    %xa = tt.addptr %flat, %idx""")
+    module = parse(tmp_path, source)
+    original = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
+    assert module.verify()
+    if wrapped:
+        assert report['compile_status'] == 'REJECTED' and report['reason'] == 'UNSUPPORTED_INDEX_RESHAPE', report
+        assert str(module) == original
+    else:
+        assert report['compile_status'] == 'REWRITTEN', report
+        guard = json.loads(report['guard_json'])
+        read = guard['accesses'][0]
+        assert guard['terminal_read_ids'] == [0] and read['root'] == 0 and read['device_address']
+        assert read['offset'] is None and read['pointer_checks'] == []

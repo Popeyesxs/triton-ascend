@@ -48,8 +48,8 @@ class BatchAnalyzer {
     return evaluate(v, axes, std::nullopt);
   }
   std::optional<std::pair<Value, Value>> pointerRecurrence(BlockArgument);
-  int rootOnly(Value, unsigned &);
-  Pointer pointer(Value, const Axes &, bool normalizedBool = false);
+  Pointer pointer(Value, const Axes &, bool normalizedBool = false,
+                  unsigned depth = 0);
   // Positive cost proves this source subtree cannot carry a pointer root.
   // It charges occurrences, even when two operands are the same SSA value.
   struct ByteSummary {

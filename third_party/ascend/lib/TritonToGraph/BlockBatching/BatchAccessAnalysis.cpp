@@ -26,12 +26,6 @@ E scale(BatchProjection &ir, E value, int64_t factor) {
   return ir.combine<arith::MulIOp>(value, ir.constant(factor));
 }
 
-// Keep scalar-only checks distinct from the splat-aware address matcher.
-IntegerAttr scalarConstant(Value value) {
-  auto c = value.getDefiningOp<arith::ConstantOp>();
-  return c ? dyn_cast<IntegerAttr>(c.getValue()) : IntegerAttr{};
-}
-
 // One convex hull per scalar column falsely aliases interleaved row fields.
 // Group only unconditional, adjacent fields of the same scalar SSA pointer.
 // The IR and layout access IDs remain unchanged; only the proof is normalized.
@@ -50,7 +44,8 @@ jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
     Value base = store.getPtr();
     int64_t column = 0;
     if (auto addptr = base.getDefiningOp<triton::AddPtrOp>()) {
-      if (auto attr = scalarConstant(addptr.getOffset())) {
+      IntegerAttr attr;
+      if (matchPattern(addptr.getOffset(), m_Constant(&attr))) {
         column = attr.getInt();
         base = addptr.getPtr();
       }
@@ -205,11 +200,9 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
     return {};
   }
   Operation *op = value.getDefiningOp();
-  if (auto c = dyn_cast<arith::ConstantOp>(op)) {
-    APInt n;
-    if (matchPattern(c.getValue(), m_ConstantInt(&n)))
-      return constant(n.getSExtValue(), bitWidth);
-  } else if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
+  if (auto n = literal(value))
+    return constant(*n, bitWidth);
+  if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
     return ir.input(K::Program, static_cast<int64_t>(pid.getAxis()), 32);
   } else if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op)) {
     return ir.input(K::Grid, static_cast<int64_t>(grid.getAxis()), 32);
@@ -224,12 +217,14 @@ E BatchAnalyzer::readInteger(Value value, const Axes &axes) {
   } else {
     if (isa<arith::DivSIOp, arith::RemSIOp>(op)) {
       auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
-      auto amount = scalarConstant(op->getOperand(1));
+      IntegerAttr amount;
       // Original program IDs are nonnegative. The runtime proof splits
       // p = quotient * divisor + remainder only for complete rectangles.
       // General signed division, nested quotients and tensor divisors stay
       // outside the affine access model.
-      if (pid && amount && amount.getInt() > 0 && bitWidth == 32)
+      if (pid && bitWidth == 32 &&
+          matchPattern(op->getOperand(1), m_Constant(&amount)) &&
+          amount.getInt() > 0)
         return ir.input(isa<arith::DivSIOp>(op) ? K::Quotient : K::Remainder,
                         static_cast<int64_t>(pid.getAxis()), 32,
                         amount.getInt());
@@ -269,8 +264,7 @@ BatchAnalyzer::pointerRecurrence(BlockArgument arg) {
   if (!loop || arg == loop.getInductionVar())
     return std::nullopt;
   // A unit step makes the iteration count exactly iv - lower.
-  auto step = scalarConstant(loop.getStep());
-  if (!step || step.getInt() != 1)
+  if (!matchPattern(loop.getStep(), m_One()))
     return std::nullopt;
   // Both tied-operand queries scan iter_args. Use the verified SCF slot
   // directly, also when the same initial value appears in several slots.
@@ -286,27 +280,6 @@ BatchAnalyzer::pointerRecurrence(BlockArgument arg) {
   return std::make_pair(initial, advance.getOffset());
 }
 
-int BatchAnalyzer::rootOnly(Value value, unsigned &remaining) {
-  if (!remaining)
-    return -1;
-  --remaining;
-  if (auto arg = dyn_cast<BlockArgument>(value)) {
-    if (arg.getOwner() == &function.getBody().front() &&
-        isa<triton::PointerType>(arg.getType()))
-      return static_cast<int>(arg.getArgNumber());
-    if (auto recurrence = pointerRecurrence(arg))
-      return rootOnly(recurrence->first, remaining);
-    return -1;
-  }
-  auto *op = value.getDefiningOp();
-  if (!op)
-    return -1;
-  if (isa<triton::AddPtrOp, triton::SplatOp, triton::ExpandDimsOp,
-          triton::BroadcastOp, triton::ReshapeOp, triton::TransOp,
-          triton::UnsplatOp, triton::BitcastOp>(op))
-    return rootOnly(op->getOperand(0), remaining);
-  return -1;
-}
 void BatchAnalyzer::Pointer::shift(BatchProjection &ir, E change,
                                    bool subtract) {
   offset = subtract ? ir.combine<arith::SubIOp>(offset, change)
@@ -315,21 +288,29 @@ void BatchAnalyzer::Pointer::shift(BatchProjection &ir, E change,
 }
 
 BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
-                                              bool normalizedBool) {
-  if (!spend(value))
+                                              bool normalizedBool,
+                                              unsigned depth) {
+  // A shape failure loses the offset, not the root. Continue on the same
+  // pointer chain for eligible reads. This suffix consumes only the root
+  // depth limit, never the remaining mask or loop arithmetic budget.
+  if (!reason.empty()) {
+    if (!allowDeviceAddress || depth >= kBudget)
+      return {};
+  } else if (!spend(value))
     return {};
   if (auto arg = dyn_cast<BlockArgument>(value)) {
     if (arg.getOwner() == &function.getBody().front() &&
         isa<triton::PointerType>(arg.getType()))
       return {static_cast<int>(arg.getArgNumber()), constant(0), {}};
     if (auto recurrence = pointerRecurrence(arg)) {
-      Pointer base = pointer(recurrence->first, axes, normalizedBool);
-      if (!base || !recurrence->second)
+      Pointer base =
+          pointer(recurrence->first, axes, normalizedBool, depth + 1);
+      if (!base.offset || !reason.empty() || !recurrence->second)
         return base;
       auto loop = cast<scf::ForOp>(arg.getOwner()->getParentOp());
       unsigned bytes = batchElementBytes(arg, normalizedBool);
       if (!bytes)
-        return {};
+        return allowDeviceAddress ? Pointer{base.root, {}, {}} : Pointer{};
       auto id = sourceLoopID(loop);
       if (!id)
         return {};
@@ -350,11 +331,11 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
   if (!op)
     return {};
   if (auto mapped = sourceAxes(op, axes))
-    return pointer(op->getOperand(0), *mapped, normalizedBool);
+    return pointer(op->getOperand(0), *mapped, normalizedBool, depth + 1);
   if (auto offset = dyn_cast<triton::AddPtrOp>(op)) {
-    Pointer base = pointer(offset.getPtr(), axes, normalizedBool);
-    if (!base)
-      return {};
+    Pointer base = pointer(offset.getPtr(), axes, normalizedBool, depth + 1);
+    if (!base.offset || !reason.empty())
+      return base;
     unsigned bytes = batchElementBytes(offset.getPtr(), normalizedBool);
     if (!bytes) {
       fail(value, "UNSUPPORTED_POINTER_TYPE");
@@ -366,8 +347,8 @@ BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
   if (isa<triton::BitcastOp>(op) &&
       isa<triton::PointerType>(getElementTypeOrSelf(op->getOperand(0))))
     return pointer(op->getOperand(0), axes,
-                   normalizedBool || isBatchBoolToByteCast(op));
-  if (isa<triton::IntToPtrOp>(op)) {
+                   normalizedBool || isBatchBoolToByteCast(op), depth + 1);
+  if (isa<triton::IntToPtrOp>(op) && reason.empty()) {
     normalizedPointer = true;
     llvm::SaveAndRestore guard(allowDeviceAddress, false);
     return addressInteger(op->getOperand(0), &axes);
@@ -630,28 +611,19 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     normalizedPointer = false;
     allowDeviceAddress = !write && !isVolatile;
     Pointer base = pointer(ptr, axes);
-    allowDeviceAddress = false;
-    bool summaryUnavailable = false;
-    if (!write && !isVolatile && !normalizedPointer &&
-        (!base || !reason.empty()) && reason != "ANALYSIS_BUDGET_EXCEEDED" &&
+    bool deviceAddress = ir.uses(base.offset).unknown;
+    if (base && allowDeviceAddress && !normalizedPointer &&
+        (!base.offset || !reason.empty()) &&
+        reason != "ANALYSIS_BUDGET_EXCEEDED" &&
         reason != "UNSUPPORTED_POINTER_TYPE" &&
         reason != "INDEX_LAYOUT_NOT_PROVEN") {
-      unsigned remaining = kBudget;
-      // A failed delta can still have a proven root. Only a shape failure
-      // before the root was reached needs a separate provenance query.
-      int root = base ? base.root : rootOnly(ptr, remaining);
-      if (root >= 0) {
-        base = {root, {}, {}};
-        reason.clear();
-        operation = nullptr;
-        summaryUnavailable = true;
-      }
+      reason.clear();
+      operation = nullptr;
+      deviceAddress = true;
     }
-    bool deviceAddress = summaryUnavailable || ir.uses(base.offset).unknown;
-    if (deviceAddress) {
-      base.offset = {};
-      base.checks.clear();
-    }
+    allowDeviceAddress = false;
+    if (deviceAddress)
+      base = {base.root, {}, {}};
     if (!base && reason.empty())
       fail(ptr, "UNKNOWN_POINTER_ROOT");
     unsigned bytes = batchElementBytes(ptr);
