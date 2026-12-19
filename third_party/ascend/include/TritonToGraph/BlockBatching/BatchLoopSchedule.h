@@ -56,19 +56,18 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis);
 // p*R and use a uniform step. Substitution exposes the program ID in the
 // address while keeping the iteration offset uniform.
 //
-// Layout analysis looks for K::Program in byteOffset. Without substitution,
+// Layout analysis looks for "pid" in byteOffset. Without substitution,
 // the program ID remains hidden in the loop's lower bound, so a row access
 // would incorrectly appear to be SHARED_ACCESS.
 //
 // Return null if substitution cannot be proved, including a missing lower
 // bound. Callers must not fall back to the original expression. Expressions
 // independent of this induction variable retain their original pointer.
-BatchExprRef normalizeBatchAccessOnLogicalAxis(const BatchExprRef &e,
-                                               const BatchLoopFact &loop);
+ArrayAttr normalizeBatchAccessOnLogicalAxis(ArrayAttr e,
+                                            const BatchLoopFact &loop);
 // Share the substitution table between the address and its predicate.
-std::pair<BatchExprRef, BatchExprRef>
-normalizeBatchAccessOnLogicalAxis(const BatchExprRef &offset,
-                                  const BatchExprRef &mask,
+std::pair<ArrayAttr, ArrayAttr>
+normalizeBatchAccessOnLogicalAxis(ArrayAttr offset, ArrayAttr mask,
                                   const BatchLoopFact &loop);
 } // namespace mlir::triton::cfg
 #endif

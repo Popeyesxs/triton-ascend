@@ -843,9 +843,9 @@ class TestFrontendSnapshot(unittest.TestCase):
 
 
 @pytest.mark.parametrize('test_name,implementations', [
-    ('EffectProjectionTest', ['BatchExpr.cpp', 'BatchFactsJSON.cpp']),
+    ('EffectProjectionTest', ['BatchFactsJSON.cpp']),
     ('AffineProfilesTest',
-     ['BatchExpr.cpp', 'BatchAffine.cpp', 'BatchRangeAnalysis.cpp', 'BatchLoopSchedule.cpp', 'BatchLoopLegality.cpp']),
+     ['BatchAffine.cpp', 'BatchRangeAnalysis.cpp', 'BatchLoopSchedule.cpp', 'BatchLoopLegality.cpp']),
 ])
 def test_checked_batching_values_under_ubsan(tmp_path, test_name, implementations):
     import os
@@ -868,7 +868,14 @@ def test_checked_batching_values_under_ubsan(tmp_path, test_name, implementation
     if not llvm or not Path(llvm).is_file() or not shutil.which(compiler):
         pytest.skip('owned-fact UBSan test needs a C++ compiler and LLVM development installation')
     include = subprocess.check_output([llvm, '--includedir'], text=True).strip()
-    libs = shlex.split(subprocess.check_output([llvm, '--ldflags', '--libs', 'support', '--system-libs'], text=True))
+    libs = shlex.split(subprocess.check_output([llvm, '--ldflags', '--libs', 'support', 'core', '--system-libs'], text=True))
+    # MLIR's static analysis libraries depend on each other. Let the linker
+    # resolve the group in the same LLVM installation used by this build.
+    libraries = ("Analysis IR Support Presburger DialectUtils AffineDialect ArithDialect InferTypeOpInterface "
+                 "InferIntRangeInterface ValueBoundsOpInterface ViewLikeInterface SideEffectInterfaces "
+                 "ControlFlowInterfaces LoopLikeInterface CallInterfaces FunctionInterfaces DataLayoutInterfaces "
+                 "Rewrite BytecodeOpInterface")
+    libs = ['-Wl,--start-group', *('-lMLIR' + name for name in libraries.split()), *libs, '-Wl,--end-group']
     sources = [root / 'unittest/BlockBatching' / (test_name + '.cpp')]
     sources += [root / 'lib/TritonToGraph/BlockBatching' / name for name in implementations]
     exe = tmp_path / test_name

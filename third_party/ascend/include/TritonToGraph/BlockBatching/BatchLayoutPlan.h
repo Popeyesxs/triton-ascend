@@ -14,8 +14,8 @@ serializeBatchLayoutResults(llvm::ArrayRef<BatchLayoutPlan> plans,
 class BatchLayoutPlanner {
   struct Input {
     const BatchFacts::Access &fact;
-    BatchExprRef offset, mask;
-    SmallVector<BatchExprRef> predicates;
+    ArrayAttr offset, mask;
+    SmallVector<ArrayAttr> predicates;
   };
   SmallVector<Input, 0> inputs;
 

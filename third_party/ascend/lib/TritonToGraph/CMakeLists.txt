@@ -10,7 +10,6 @@ add_triton_library(TritonToGraph
   BlockBatching/ElementwiseModels.cpp
   BlockBatching/ShapeModels.cpp
   BlockBatching/BatchAccessAnalysis.cpp
-  BlockBatching/BatchExpr.cpp
   BlockBatching/BatchFactsJSON.cpp
   BlockBatching/BatchRangeAnalysis.cpp
   BlockBatching/BatchAffine.cpp

@@ -3,7 +3,6 @@
 #include "TritonToGraph/BlockBatching/BatchAffine.h"
 namespace mlir::triton::cfg {
 namespace {
-using K = BatchExpr;
 
 // Same order of magnitude as the layout analysis uses for one predicate. Loop
 // bounds are far smaller than address expressions, so this is never the
@@ -17,49 +16,43 @@ BatchResult<BatchLogicalAxis> reject(const char *reason) {
 
 // Look through extensions only at the matched operator. Preserve the
 // original width expression for structural equality at both segment ends.
-const BatchExprRef &stripWidening(const BatchExprRef &e) {
-  const BatchExprRef *cursor = &e;
-  while (*cursor &&
-         ((*cursor)->kind == K::ExtSI || (*cursor)->kind == K::ExtUI))
-    cursor = &(*cursor)->lhs;
-  return *cursor;
+ArrayAttr stripWidening(ArrayAttr e) {
+  while (e && (guard::op(e) == "extsi" || guard::op(e) == "extui"))
+    e = guard::input(e);
+  return e;
 }
 
 template <typename Matches>
-BatchExprRef otherOperand(const BatchExprRef &e, K::Kind kind,
-                          Matches matches) {
+ArrayAttr otherOperand(ArrayAttr e, StringRef kind, Matches matches) {
   const auto &op = stripWidening(e);
-  if (!op || op->kind != kind)
+  if (!op || guard::op(op) != kind)
     return {};
-  if (matches(op->lhs))
-    return op->rhs;
-  return matches(op->rhs) ? op->lhs : BatchExprRef{};
+  if (matches(guard::input(op)))
+    return guard::input(op, 1);
+  return matches(guard::input(op, 1)) ? guard::input(op) : ArrayAttr{};
 }
 
 // Blocked bounds are either uniform or p*R to min((p+1)*R, cap).
 // A uniform upper bound is also legal with a per-program lower bound.
 bool hasBlockedBounds(const BatchLoopFact &loop, int axis) {
-  auto uniform = [axis](const BatchExprRef &v) {
-    return K::isLaneUniform(v, axis);
-  };
-  auto program = [axis](const BatchExprRef &v) {
+  auto uniform = [axis](ArrayAttr v) { return guard::isLaneUniform(v, axis); };
+  auto program = [axis](ArrayAttr v) {
     const auto &p = stripWidening(v);
-    return p && p->kind == K::Program && p->value == axis;
+    return p && guard::op(p) == "pid" && guard::number(p) == axis;
   };
   if (uniform(loop.lower))
     return uniform(loop.upper);
-  auto width = otherOperand(loop.lower, K::Mul, program);
+  auto width = otherOperand(loop.lower, "muli", program);
   if (!uniform(width))
     return false;
   if (uniform(loop.upper))
     return true;
-  auto end = otherOperand(loop.upper, K::MinSI, uniform);
-  auto next = otherOperand(end, K::Mul, [&](const BatchExprRef &v) {
-    return batchExprEquivalent(width, v);
-  });
-  auto increment = otherOperand(next, K::Add, program);
+  auto end = otherOperand(loop.upper, "minsi", uniform);
+  auto next =
+      otherOperand(end, "muli", [&](ArrayAttr v) { return width == v; });
+  auto increment = otherOperand(next, "addi", program);
   const auto &one = stripWidening(increment);
-  return one && one->kind == K::Constant && one->value == 1;
+  return one && guard::op(one) == "const" && guard::number(one) == 1;
 }
 } // namespace
 
@@ -99,8 +92,8 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
   // Cyclic distribution needs exactly p*R and G*R with the same R.
   // Charge both expressions to the same budget, including rejected terms.
   unsigned budget = kBudget;
-  auto soleCoefficient = [&](const BatchExprRef &e,
-                             K::Kind kind) -> std::optional<int64_t> {
+  auto soleCoefficient = [&](ArrayAttr e,
+                             StringRef kind) -> std::optional<int64_t> {
     auto form = BatchAffineForm::fromExpr(
         e, budget, kBatchLoopLeaves, BatchAffineForm::Profile::Integer, -1);
     if (!form || !form->offset.isZero() || form->terms.size() != 1)
@@ -110,51 +103,40 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
       return std::nullopt;
     return coefficient.constant;
   };
-  auto perProgram = soleCoefficient(loop.lower, K::Program);
-  auto perStep = soleCoefficient(loop.step, K::Grid);
+  auto perProgram = soleCoefficient(loop.lower, "pid");
+  auto perStep = soleCoefficient(loop.step, "grid");
   if (!perProgram || !perStep || *perProgram != *perStep)
     return reject("UNPROVEN_LOOP_COALESCING");
 
   // Cyclic batching folds F programs' rows into one shared loop, so its
   // upper bound must be uniform across lanes.
-  if (!BatchExpr::isLaneUniform(loop.upper, gridAxis))
+  if (!guard::isLaneUniform(loop.upper, gridAxis))
     return reject("VARYING_LOOP_BOUND");
 
   return BatchResult<BatchLogicalAxis>::success(
       {BatchLogicalAxis::Cyclic, loop.id, gridAxis, *perProgram});
 }
 
-BatchExprRef normalizeBatchAccessOnLogicalAxis(const BatchExprRef &e,
-                                               const BatchLoopFact &loop) {
+ArrayAttr normalizeBatchAccessOnLogicalAxis(ArrayAttr e,
+                                            const BatchLoopFact &loop) {
   return normalizeBatchAccessOnLogicalAxis(e, {}, loop).first;
 }
 
-std::pair<BatchExprRef, BatchExprRef>
-normalizeBatchAccessOnLogicalAxis(const BatchExprRef &offset,
-                                  const BatchExprRef &mask,
+std::pair<ArrayAttr, ArrayAttr>
+normalizeBatchAccessOnLogicalAxis(ArrayAttr offset, ArrayAttr mask,
                                   const BatchLoopFact &loop) {
-  std::map<const BatchExpr *, BatchExprRef> seen;
-  auto rebuild = [&](auto &self, const BatchExprRef &node) -> BatchExprRef {
-    if (!K::contains(node, K::Induction))
-      return node;
-    auto [it, inserted] = seen.try_emplace(node.get());
-    auto &result = it->second;
-    if (!inserted)
-      return result;
-    if (node->kind == K::Induction && node->value == int64_t(loop.id))
-      return result = loop.lower ? K::node(K::Add, node->bits, loop.lower, node)
-                                 : BatchExprRef{};
-    auto lhs = self(self, node->lhs);
-    auto rhs = self(self, node->rhs);
-    if ((node->lhs && !lhs) || (node->rhs && !rhs))
-      return {}; // Missing lower bound, including for subsequent uses.
-    if (lhs == node->lhs && rhs == node->rhs)
-      return result = node;
-    // Keep range provenance and cast source widths through nested loops.
-    return result = node->rangeOrigin ? K::range(lhs, rhs)
-                                      : K::node(node->kind, node->bits, lhs,
-                                                rhs, node->extent);
+  AttrTypeReplacer replacer;
+  replacer.addReplacement(
+      [&](ArrayAttr node) -> std::optional<std::pair<Attribute, WalkResult>> {
+        if (guard::tag(node) != "iv" || guard::number(node) != loop.id)
+          return std::nullopt;
+        auto shifted =
+            guard::arithmetic("addi", guard::number(node, 2), loop.lower, node);
+        return std::make_pair(shifted, WalkResult::skip());
+      });
+  auto replace = [&](ArrayAttr a) {
+    return a ? dyn_cast_or_null<ArrayAttr>(replacer.replace(a)) : ArrayAttr{};
   };
-  return {rebuild(rebuild, offset), rebuild(rebuild, mask)};
+  return {replace(offset), replace(mask)};
 }
 } // namespace mlir::triton::cfg

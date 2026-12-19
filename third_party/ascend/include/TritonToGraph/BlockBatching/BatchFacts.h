@@ -17,14 +17,14 @@ public:
     unsigned bytes = 0;
     bool write = false;
     llvm::SmallVector<int64_t> shape;
-    BatchExprRef byteOffset, mask;
-    llvm::SmallVector<BatchExprRef> pointerChecks;
+    ArrayAttr byteOffset, mask;
+    llvm::SmallVector<ArrayAttr> pointerChecks;
     llvm::SmallVector<unsigned, 0> loopIDs;
     bool isVolatile = false, deviceAddress = false, normalizedPointer = false;
     int64_t cache = 0, evict = 0;
   };
   struct EffectSlot {
-    BatchExprRef offset, mask;
+    ArrayAttr offset, mask;
     int64_t jointWidth = 0;
   };
   static std::optional<BatchFacts>

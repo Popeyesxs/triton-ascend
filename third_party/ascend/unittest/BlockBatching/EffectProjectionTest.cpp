@@ -1,5 +1,4 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-// Compile and link only the owned facts and production codec, without MLIR.
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchPlan.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteResult.h"
@@ -31,6 +30,7 @@ static_assert(std::is_move_constructible_v<BatchAppliedRewrite>);
 static_assert(!std::is_copy_constructible_v<BatchPlan>);
 
 int main() {
+  mlir::MLIRContext context;
   std::optional<BatchFacts> vv;
   {
     BatchFacts::Access source;
@@ -38,20 +38,20 @@ int main() {
     source.bytes = 4;
     source.write = true;
     source.shape = {8};
-    source.byteOffset = BatchExpr::leaf(BatchExpr::Argument, 3, 64);
+    source.byteOffset = guard::leaf(&context, "arg", 3, 64);
     source.pointerChecks = {source.byteOffset};
     // The wire order is innermost first, not numeric LoopId order.
     BatchLoopFact inner, outer;
     inner.id = 7;
     outer.id = 2;
     inner.bits = outer.bits = 32;
-    inner.lower = outer.lower = BatchExpr::leaf(BatchExpr::Constant, 0, 32);
-    inner.upper = outer.upper = BatchExpr::leaf(BatchExpr::Argument, 4, 32);
-    inner.step = outer.step = BatchExpr::leaf(BatchExpr::Constant, 1, 32);
+    inner.lower = outer.lower = guard::leaf(&context, "const", 0, 32);
+    inner.upper = outer.upper = guard::leaf(&context, "arg", 4, 32);
+    inner.step = outer.step = guard::leaf(&context, "const", 1, 32);
     source.loopIDs = {inner.id, outer.id};
     llvm::SmallVector<BatchFacts::Access, 0> accesses{source, source};
     llvm::SmallVector<BatchFacts::EffectSlot, 0> overrides(2);
-    overrides[1].mask = BatchExpr::leaf(BatchExpr::False);
+    overrides[1].mask = guard::leaf(&context, "false");
     vv = BatchFacts::createChecked(
         std::move(accesses), std::move(overrides),
         llvm::SmallVector<BatchLoopFact, 0>{inner, outer});
@@ -80,10 +80,9 @@ int main() {
         "one loop table must serve all original accesses and effects");
   check(vv->accesses()[1].loopIDs[0] == 7 &&
             vv->accesses()[1].loopIDs[1] == 2 &&
-            vv->findLoop(7)->upper->value == 4,
+            guard::number(vv->findLoop(7)->upper) == 4,
         "stable sparse IDs must survive source destruction");
-  check(!vv->accesses()[1].mask &&
-            vv->effects()[1].mask->kind == BatchExpr::False,
+  check(!vv->accesses()[1].mask && guard::tag(vv->effects()[1].mask) == "false",
         "guard normalization must not modify original facts");
   check(vv->loops()[0].id == 2 && vv->loops()[1].id == 7,
         "loop table order is independent of the access nesting order");

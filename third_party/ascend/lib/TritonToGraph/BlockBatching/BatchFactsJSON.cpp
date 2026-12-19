@@ -6,7 +6,6 @@
 
 namespace mlir::triton::cfg {
 namespace {
-llvm::json::Value exprJSON(const BatchExpr &self);
 llvm::json::Array loopsJSON(const BatchFacts &facts,
                             const BatchFacts::Access &fact) {
   return llvm::json::Array(llvm::map_range(fact.loopIDs, [&](unsigned id) {
@@ -22,13 +21,12 @@ llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
     const auto &fact = facts.access(id);
     accesses.push_back(llvm::json::Object{
         {"root", fact.root},
-        {"offset", batchExprJSON(slot.offset ? slot.offset : fact.byteOffset)},
+        {"offset", guardJSON(slot.offset ? slot.offset : fact.byteOffset)},
         {"shape", slot.jointWidth ? A{slot.jointWidth} : A(fact.shape)},
-        {"mask", batchExprJSON(slot.mask ? slot.mask : fact.mask)},
+        {"mask", guardJSON(slot.mask ? slot.mask : fact.mask)},
         {"write", fact.write},
         {"bytes", fact.bytes},
-        {"pointer_checks",
-         A(llvm::map_range(fact.pointerChecks, batchExprJSON))},
+        {"pointer_checks", A(llvm::map_range(fact.pointerChecks, guardJSON))},
         {"loops", loopsJSON(facts, fact)},
         {"volatile", fact.isVolatile},
         {"device_address", fact.deviceAddress}});
@@ -53,12 +51,11 @@ layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
       {"bytes", fact.bytes},
       {"shape", llvm::json::Array(projection.shape)},
       {"loops", loopsJSON(batch.facts(), fact)},
-      {"positive", llvm::json::Array{batchExprJSON(plan.elementStride)}},
+      {"positive", llvm::json::Array{guardJSON(plan.elementStride)}},
       {"checks",
-       llvm::json::Array(llvm::map_range(projection.checks, batchExprJSON))},
-      {"pointer_checks",
-       llvm::json::Array{batchExprJSON(projection.byteBase),
-                         batchExprJSON(projection.byteOffset)}}};
+       llvm::json::Array(llvm::map_range(projection.checks, guardJSON))},
+      {"pointer_checks", llvm::json::Array{guardJSON(projection.byteBase),
+                                           guardJSON(projection.byteOffset)}}};
 }
 
 llvm::json::Value batchProofJSON(const BatchFacts &facts,
@@ -128,73 +125,24 @@ std::string encodeBatchGuard(const BatchAppliedRewrite &applied) {
   return llvm::formatv("{0}", wire).str();
 }
 
-llvm::json::Value batchExprJSON(const BatchExprRef &expr) {
-  return expr ? exprJSON(*expr) : llvm::json::Value(nullptr);
+llvm::json::Value guardJSON(ArrayAttr a) {
+  if (!a)
+    return nullptr;
+  llvm::json::Array operands{guard::op(a)};
+  for (Attribute field : a.getValue().drop_front()) {
+    if (auto n = dyn_cast<IntegerAttr>(field))
+      operands.push_back(n.getInt());
+    else
+      operands.push_back(guardJSON(cast<ArrayAttr>(field)));
+  }
+  return operands;
 }
 llvm::json::Value batchLoopJSON(const BatchLoopFact &loop) {
   return llvm::json::Object{{"id", loop.id},
                             {"bits", loop.bits},
-                            {"lower", batchExprJSON(loop.lower)},
-                            {"upper", batchExprJSON(loop.upper)},
-                            {"step", batchExprJSON(loop.step)}};
+                            {"lower", guardJSON(loop.lower)},
+                            {"upper", guardJSON(loop.upper)},
+                            {"step", guardJSON(loop.step)}};
 }
-
-namespace {
-llvm::json::Value exprJSON(const BatchExpr &self) {
-  using A = llvm::json::Array;
-  switch (self.kind) {
-  case BatchExpr::Constant:
-    return A{"const", self.value, self.bits};
-  case BatchExpr::Argument:
-    return A{"arg", self.value, self.bits};
-  case BatchExpr::Program:
-    return A{"pid", self.value, self.bits};
-  case BatchExpr::ProgramQuotient:
-  case BatchExpr::ProgramRemainder:
-    return A{self.kind == BatchExpr::ProgramQuotient ? "pid_div" : "pid_rem",
-             self.value, self.extent, self.bits};
-  case BatchExpr::Grid:
-    return A{"grid", self.value, self.bits};
-  case BatchExpr::Coordinate:
-    return A{"coord", self.value, self.extent, self.bits};
-  case BatchExpr::Induction:
-    return A{"iv", self.value, self.bits};
-  case BatchExpr::True:
-    return A{"true"};
-  case BatchExpr::False:
-    return A{"false"};
-  case BatchExpr::Unknown:
-    return A{"unknown"};
-  case BatchExpr::And:
-    return A{"and", batchExprJSON(self.lhs), batchExprJSON(self.rhs)};
-  case BatchExpr::SLT:
-  case BatchExpr::ULT:
-  case BatchExpr::EQ:
-    return A{self.kind == BatchExpr::SLT   ? "slt"
-             : self.kind == BatchExpr::ULT ? "ult"
-                                           : "eq",
-             batchExprJSON(self.lhs), batchExprJSON(self.rhs), self.bits};
-  case BatchExpr::ExtSI:
-  case BatchExpr::ExtUI:
-  case BatchExpr::Trunc:
-    return A{self.kind == BatchExpr::ExtSI   ? "extsi"
-             : self.kind == BatchExpr::ExtUI ? "extui"
-                                             : "trunci",
-             self.bits, batchExprJSON(self.lhs), self.extent};
-  case BatchExpr::MinSI:
-  case BatchExpr::MaxSI:
-    return A{self.kind == BatchExpr::MinSI ? "minsi" : "maxsi", self.bits,
-             batchExprJSON(self.lhs), batchExprJSON(self.rhs)};
-  case BatchExpr::Add:
-  case BatchExpr::Sub:
-  case BatchExpr::Mul:
-    return A{self.kind == BatchExpr::Add   ? "addi"
-             : self.kind == BatchExpr::Sub ? "subi"
-                                           : "muli",
-             self.bits, batchExprJSON(self.lhs), batchExprJSON(self.rhs)};
-  }
-  llvm_unreachable("unhandled batch coordinate expression");
-}
-} // namespace
 
 } // namespace mlir::triton::cfg

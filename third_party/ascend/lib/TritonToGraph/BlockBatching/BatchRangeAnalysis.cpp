@@ -11,8 +11,6 @@
 
 namespace mlir::triton::cfg {
 namespace {
-
-using K = BatchExpr;
 using Interval = std::pair<int64_t, int64_t>;
 
 // i32 is the widest a program id or a grid extent can be. Triton's launcher
@@ -23,30 +21,30 @@ constexpr int64_t kGridMax = 2147483647;
 // Only constant folding may wrap a truncation or mask an exact negative value.
 enum class Query { Constant, Range };
 
-std::optional<Interval> evaluate(const BatchExprRef &e, Query query) {
+std::optional<Interval> evaluate(ArrayAttr e, Query query) {
   if (!e)
     return std::nullopt;
   const bool fold = query == Query::Constant;
-  switch (e->kind) {
-  case K::Constant:
-    return Interval(e->value, e->value);
-  case K::Program:
-  case K::Grid:
+  StringRef name = guard::op(e);
+  if (name == "const")
+    return Interval(guard::number(e), guard::number(e));
+  if (name == "pid" || name == "grid") {
     if (fold)
       return std::nullopt;
-    // num_programs >= 1 proves a grid-scaled positive step.
-    return Interval(e->kind == K::Grid ? 1 : 0, kGridMax);
-  case K::Coordinate:
-    if (fold || e->extent <= 0)
+    return Interval(name == "grid" ? 1 : 0, kGridMax);
+  }
+  if (name == "coord") {
+    if (fold || guard::number(e, 2) <= 0)
       return std::nullopt;
-    return Interval(0, e->extent - 1);
-  case K::ExtSI:
-    return evaluate(e->lhs, query);
-  case K::ExtUI: {
-    auto sub = evaluate(e->lhs, query);
+    return Interval(0, guard::number(e, 2) - 1);
+  }
+  if (name == "extsi")
+    return evaluate(guard::input(e), query);
+  if (name == "extui") {
+    auto sub = evaluate(guard::input(e), query);
     if (!sub || sub->first >= 0)
       return sub;
-    const unsigned bits = static_cast<unsigned>(e->extent);
+    const unsigned bits = static_cast<unsigned>(guard::number(e, 3));
     if (!bits || bits >= 64)
       return std::nullopt;
     const int64_t mask = llvm::maxUIntN(bits);
@@ -55,45 +53,46 @@ std::optional<Interval> evaluate(const BatchExprRef &e, Query query) {
     const int64_t value = sub->first & mask;
     return Interval(value, value);
   }
-  case K::Trunc: {
-    auto sub = evaluate(e->lhs, query);
-    if (!sub || e->bits >= 64)
+  if (name == "trunci") {
+    unsigned width = guard::number(e);
+    auto sub = evaluate(guard::input(e), query);
+    if (!sub || width >= 64)
       return sub;
     if (fold) {
-      if (!e->bits)
+      if (!width)
         return sub;
-      const int64_t value = llvm::SignExtend64(sub->first, e->bits);
+      const int64_t value = llvm::SignExtend64(sub->first, width);
       return Interval(value, value);
     }
-    if (!e->bits || !llvm::isIntN(e->bits, sub->first) ||
-        !llvm::isIntN(e->bits, sub->second))
+    if (!width || !llvm::isIntN(width, sub->first) ||
+        !llvm::isIntN(width, sub->second))
       return std::nullopt;
     return sub;
   }
-  case K::Add:
-  case K::Sub:
-  case K::Mul:
-  case K::MinSI:
-  case K::MaxSI: {
-    auto lhs = evaluate(e->lhs, query);
+  if (name == "addi" || name == "subi" || name == "muli" || name == "minsi" ||
+      name == "maxsi") {
+    auto lhs = evaluate(guard::input(e), query);
     if (!lhs)
       return std::nullopt;
-    auto rhs = e->lhs == e->rhs ? lhs : evaluate(e->rhs, query);
+    auto rhs = guard::input(e) == guard::input(e, 1)
+                   ? lhs
+                   : evaluate(guard::input(e, 1), query);
     if (!rhs)
       return std::nullopt;
     const auto [a, b] = *lhs;
     const auto [c, d] = *rhs;
     int64_t lo, hi;
-    switch (e->kind) {
-    case K::Add:
+    if (name == "addi") {
       if (llvm::AddOverflow(a, c, lo) || llvm::AddOverflow(b, d, hi))
         return std::nullopt;
       return Interval(lo, hi);
-    case K::Sub:
+    }
+    if (name == "subi") {
       if (llvm::SubOverflow(a, d, lo) || llvm::SubOverflow(b, c, hi))
         return std::nullopt;
       return Interval(lo, hi);
-    case K::Mul: {
+    }
+    if (name == "muli") {
       // A negative factor swaps the ends, so all four corners matter.
       int64_t ac, ad, bc, bd;
       if (llvm::MulOverflow(a, c, ac))
@@ -105,29 +104,25 @@ std::optional<Interval> evaluate(const BatchExprRef &e, Query query) {
         return std::nullopt;
       return std::minmax({ac, ad, bc, bd});
     }
-    case K::MinSI:
+    if (name == "minsi")
       return Interval(std::min(a, c), std::min(b, d));
-    default:
-      return Interval(std::max(a, c), std::max(b, d));
-    }
+    return Interval(std::max(a, c), std::max(b, d));
   }
-  default:
-    return std::nullopt;
-  }
+  return std::nullopt;
 }
 
 } // namespace
 
-std::optional<int64_t> BatchExpr::constant(const BatchExprRef &e) {
+std::optional<int64_t> guard::constant(ArrayAttr e) {
   auto result = evaluate(e, Query::Constant);
   return result ? std::optional(result->first) : std::nullopt;
 }
 
-std::optional<Interval> BatchExpr::rangeOf(const BatchExprRef &e) {
+std::optional<Interval> guard::rangeOf(ArrayAttr e) {
   return evaluate(e, Query::Range);
 }
 
-int64_t BatchExpr::largestKnownDivisor(const BatchExprRef &e) {
+int64_t guard::largestKnownDivisor(ArrayAttr e) {
   if (!e)
     return 1;
   // Mirrors MLIR's AffineExpr::getLargestKnownDivisor: a constant contributes
@@ -141,61 +136,55 @@ int64_t BatchExpr::largestKnownDivisor(const BatchExprRef &e) {
       return 1;
     return std::abs(*value);
   }
-  switch (e->kind) {
-  case K::Mul: {
-    const int64_t lhs = largestKnownDivisor(e->lhs);
-    const int64_t rhs = e->lhs == e->rhs ? lhs : largestKnownDivisor(e->rhs);
+  StringRef name = op(e);
+  if (name == "muli") {
+    const int64_t lhs = largestKnownDivisor(guard::input(e));
+    const int64_t rhs = guard::input(e) == guard::input(e, 1)
+                            ? lhs
+                            : largestKnownDivisor(guard::input(e, 1));
     int64_t product;
     // Overflow means we cannot name the product; fall back to the larger
     // factor, which still divides.
     return llvm::MulOverflow(lhs, rhs, product) ? std::max(lhs, rhs) : product;
   }
-  case K::Add:
-  case K::Sub:
-  // min and max of two multiples of d are multiples of d. Needed because a
-  // blocked loop's upper bound is written min((p + 1) * R, N).
-  case K::MinSI:
-  case K::MaxSI: {
-    int64_t lhs = largestKnownDivisor(e->lhs);
-    return e->lhs == e->rhs ? lhs : std::gcd(lhs, largestKnownDivisor(e->rhs));
+  // min and max of multiples preserve the common divisor.
+  if (name == "addi" || name == "subi" || name == "minsi" || name == "maxsi") {
+    int64_t lhs = largestKnownDivisor(guard::input(e));
+    return guard::input(e) == guard::input(e, 1)
+               ? lhs
+               : std::gcd(lhs, largestKnownDivisor(guard::input(e, 1)));
   }
-  case K::ExtSI:
-    return largestKnownDivisor(e->lhs);
-  default:
-    return 1;
-  }
+  return name == "extsi" ? largestKnownDivisor(input(e)) : 1;
 }
 
-bool BatchExpr::isLaneUniform(const BatchExprRef &e, unsigned mergeAxis) {
-  // The shared loop IV is scalar. Local coordinates, predicate literals
-  // and decomposed program IDs cannot establish a scalar loop bound.
-  constexpr auto excluded =
-      mask<Coordinate, Unknown, ProgramQuotient, ProgramRemainder, True, False>;
-  return e && !(e->kinds & excluded) &&
-         e->allOf(bit(Program), [mergeAxis](int64_t axis) {
-           return static_cast<unsigned>(axis) != mergeAxis;
+bool guard::isLaneUniform(ArrayAttr e, unsigned mergeAxis) {
+  return e && all(e, [&](ArrayAttr item) {
+           StringRef name = op(item);
+           return name != "coord" && name != "unknown" && name != "pid_div" &&
+                  name != "pid_rem" && name != "true" && name != "false" &&
+                  (name != "pid" || number(item) != mergeAxis);
          });
 }
 
 std::optional<int64_t> batchLoopConstantStep(const BatchLoopFact &loop) {
-  return BatchExpr::constant(loop.step);
+  return guard::constant(loop.step);
 }
 
 bool batchLoopHasProvenPositiveStep(const BatchLoopFact &loop) {
-  auto stepRange = BatchExpr::rangeOf(loop.step);
+  auto stepRange = guard::rangeOf(loop.step);
   return stepRange && stepRange->first > 0;
 }
 
 bool batchLoopBoundsAreLaneUniform(const BatchLoopFact &loop,
                                    unsigned mergeAxis) {
-  return BatchExpr::isLaneUniform(loop.lower, mergeAxis) &&
-         BatchExpr::isLaneUniform(loop.upper, mergeAxis) &&
-         BatchExpr::isLaneUniform(loop.step, mergeAxis);
+  return guard::isLaneUniform(loop.lower, mergeAxis) &&
+         guard::isLaneUniform(loop.upper, mergeAxis) &&
+         guard::isLaneUniform(loop.step, mergeAxis);
 }
 
 BatchLoopConstants BatchLoopConstants::get(const BatchLoopFact &loop) {
-  return {loop.bits, K::constant(loop.lower), K::constant(loop.upper),
-          K::constant(loop.step)};
+  return {loop.bits, guard::constant(loop.lower), guard::constant(loop.upper),
+          guard::constant(loop.step)};
 }
 
 std::optional<int64_t> BatchLoopConstants::tripCount() const {
@@ -259,9 +248,8 @@ int64_t batchLoopTripCountDivisor(const BatchLoopFact &loop) {
     return 1;
   // trip = ceildiv(upper - lower, step). When step divides a factor common to
   // both ends, every trip count is a multiple of that factor over step.
-  const int64_t spanDivisor =
-      std::gcd(BatchExpr::largestKnownDivisor(loop.lower),
-               BatchExpr::largestKnownDivisor(loop.upper));
+  const int64_t spanDivisor = std::gcd(guard::largestKnownDivisor(loop.lower),
+                                       guard::largestKnownDivisor(loop.upper));
   if (spanDivisor <= 0 || spanDivisor % *step != 0)
     return 1;
   return std::max<int64_t>(1, spanDivisor / *step);

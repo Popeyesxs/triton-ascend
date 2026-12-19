@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
-#include "TritonToGraph/BlockBatching/BatchExpr.h"
+#include "TritonToGraph/BlockBatching/BatchGuard.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include <optional>
@@ -11,9 +11,9 @@ namespace mlir::triton::cfg {
 using llvm::SmallVector;
 inline constexpr unsigned kBatchLayoutPlannerVersion = 2;
 struct BatchLayoutTerm {
-  BatchExpr::Kind kind;
+  StringRef kind;
   int64_t id;
-  BatchExprRef coefficient;
+  ArrayAttr coefficient;
   int64_t divisor = 0;
 };
 struct BatchLayoutPlan {
@@ -24,17 +24,17 @@ struct BatchLayoutPlan {
   SmallVector<int64_t> localAxes, shape;
   int64_t tileExtent = 0, origin = 0;
   // Uniform integer expressions, independent of all program/local coordinates.
-  // Owned DAGs survive the original IR, unlike an MLIR Value captured here.
-  BatchExprRef elementOrigin, elementStride;
+  // Attributes remain valid until the owning MLIRContext is destroyed.
+  ArrayAttr elementOrigin, elementStride;
   bool symbolic = false;
   bool linearMemoryView = false;
   SmallVector<BatchLayoutTerm> restTerms;
   // Loop ID and signed coefficient in the source mask's logical coordinate.
   SmallVector<std::pair<int64_t, int64_t>, 0> maskInductions;
-  SmallVector<BatchExprRef> residualMasks;
+  SmallVector<ArrayAttr> residualMasks;
   std::string reason = "DIRECTION_UNPROVEN", maskClass = "unknown";
   std::string location;
-  BatchExprRef upper;
+  ArrayAttr upper;
   bool controlFlowIndependent = false;
 };
 // The accepted plan owns its proof. An attempt records only its outcome.
@@ -46,8 +46,8 @@ struct BatchLayoutResult {
   // Only owned arithmetic survives the candidate. No SSA handles escape.
   struct Projection {
     SmallVector<int64_t> shape;
-    SmallVector<BatchExprRef, 0> checks;
-    BatchExprRef byteBase, byteOffset;
+    SmallVector<ArrayAttr, 0> checks;
+    ArrayAttr byteBase, byteOffset;
   };
   std::optional<Projection> projection;
 };

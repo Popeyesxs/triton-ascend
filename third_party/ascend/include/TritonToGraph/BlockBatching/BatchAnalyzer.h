@@ -7,13 +7,13 @@
 namespace mlir::triton::cfg {
 unsigned getBatchIndexBitWidth(ModuleOp module);
 class BatchAnalyzer {
-  using E = BatchExprRef;
+  using E = ArrayAttr;
   using Axes = SmallVector<E>;
   struct Pointer {
     int root = -1;
     E offset;
     SmallVector<E> checks;
-    void shift(E change, BatchExpr::Kind kind = BatchExpr::Add);
+    void shift(E change, StringRef kind = "addi");
     explicit operator bool() const { return root >= 0; }
   };
   triton::FuncOp function;
@@ -21,6 +21,9 @@ class BatchAnalyzer {
   unsigned indexBits, budget = 1024;
   bool scalarBounds = false, allowDeviceAddress = false,
        normalizedPointer = false, pointerRecurrences = false;
+  E constant(int64_t value, unsigned bits = 64) {
+    return guard::leaf(function.getContext(), "const", value, bits);
+  }
   bool spend(Value);
   void fail(Value, llvm::StringRef);
   std::optional<unsigned> sourceLoopID(Operation *loop);

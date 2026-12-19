@@ -3,64 +3,53 @@
 #include <utility>
 namespace mlir::triton::cfg {
 namespace {
-using E = BatchExprRef;
-using K = BatchExpr;
+using E = ArrayAttr;
 } // namespace
 std::optional<BatchAffineForm>
-BatchAffineForm::fromExpr(const E &e, unsigned &budget, BatchLeafMask leaves,
+BatchAffineForm::fromExpr(E e, unsigned &budget, ArrayRef<StringLiteral> leaves,
                           Profile profile, int axis) {
   if (!e || !budget)
     return std::nullopt;
   --budget;
   const bool parameter = profile == Profile::Parameter;
-  if (e->kind == K::Constant || (leaves & batchLeaf(e->kind))) {
+  if (guard::op(e) == "const" || llvm::is_contained(leaves, guard::op(e))) {
     BatchAffineForm form;
-    if (e->kind == K::Constant) {
-      form.offset.constant = e->value;
-    } else if (parameter && e->kind == K::Argument) {
-      if (e->bits != 32 && e->bits != 64)
+    if (guard::op(e) == "const") {
+      form.offset.constant = guard::number(e);
+    } else if (parameter && guard::op(e) == "arg") {
+      if (static_cast<unsigned>(guard::number(e, 2)) != 32 &&
+          static_cast<unsigned>(guard::number(e, 2)) != 64)
         return std::nullopt;
-      form.offset.parameters[{e->kind, e->value, e->bits}] = 1;
+      form.offset.parameters[{guard::op(e), guard::number(e),
+                              static_cast<unsigned>(guard::number(e, 2))}] = 1;
     } else {
       // Quotients and remainders must be uniform on the selected axis.
       int64_t divisor = 0;
       if (parameter &&
-          (e->kind == K::ProgramQuotient || e->kind == K::ProgramRemainder)) {
-        if (e->value == axis || e->extent <= 0)
+          (guard::op(e) == "pid_div" || guard::op(e) == "pid_rem")) {
+        if (guard::number(e) == axis || guard::number(e, 2) <= 0)
           return std::nullopt;
-        divisor = e->extent;
+        divisor = guard::number(e, 2);
       }
-      form.terms[{e->kind, e->value, divisor}].constant = 1;
+      form.terms[{guard::op(e), guard::number(e), divisor}].constant = 1;
     }
     return form;
   }
-  if (e->kind == K::ExtSI)
-    return fromExpr(e->lhs, budget, leaves, profile, axis);
-  if (e->kind != K::Add && e->kind != K::Sub && e->kind != K::Mul)
+  if (guard::op(e) == "extsi")
+    return fromExpr(guard::input(e), budget, leaves, profile, axis);
+  if (guard::op(e) != "addi" && guard::op(e) != "subi" &&
+      guard::op(e) != "muli")
     return std::nullopt;
-  auto a = fromExpr(e->lhs, budget, leaves, profile, axis);
-  auto b = fromExpr(e->rhs, budget, leaves, profile, axis);
+  auto a = fromExpr(guard::input(e), budget, leaves, profile, axis);
+  auto b = fromExpr(guard::input(e, 1), budget, leaves, profile, axis);
   if (!a || !b)
     return std::nullopt;
   // Integer proofs count cancelled keys. Parameter proofs cap live terms.
-  bool ok = e->kind == K::Mul
+  bool ok = guard::op(e) == "muli"
                 ? a->multiply(std::move(*b), parameter)
-                : a->addScaled(*b, e->kind == K::Sub ? -1 : 1, parameter);
+                : a->addScaled(*b, guard::op(e) == "subi" ? -1 : 1, parameter);
   if (!ok || (parameter && a->terms.size() > 32))
     return std::nullopt;
   return a;
-}
-bool batchExprEquivalent(const BatchExprRef &a, const BatchExprRef &b) {
-  // Bounds often share subtrees, such as the same SSA value at both segment
-  // ends. Compare pointers first for a fast path and to traverse shared DAG
-  // structure instead of repeatedly expanding it into a tree.
-  if (a == b)
-    return true;
-  if (!a || !b)
-    return false;
-  return a->kind == b->kind && a->bits == b->bits && a->value == b->value &&
-         a->extent == b->extent && a->rangeOrigin == b->rangeOrigin &&
-         batchExprEquivalent(a->lhs, b->lhs) &&
-         batchExprEquivalent(a->rhs, b->rhs);
 }
 } // namespace mlir::triton::cfg

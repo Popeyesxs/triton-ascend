@@ -39,12 +39,7 @@ add_triton_ut(
   LIBS MLIRIR
 )
 
-# The owned-fact codec and the affine profile acceptance domain are pinned by
-# two regressions that provide their own main() and deliberately link no MLIR,
-# so they cannot go through add_triton_ut (which links GTest's main). They were
-# previously built only by an opportunistic pytest that skips whenever no host
-# compiler or LLVM development install is present, which left their invariants
-# unguarded in an ordinary build.
+# Standalone contract tests supply their own main, also in release builds.
 set(_BLOCK_BATCHING_LIB ${CMAKE_CURRENT_SOURCE_DIR}/../lib/TritonToGraph/BlockBatching)
 
 add_triton_ut(
@@ -55,13 +50,11 @@ add_triton_ut(
 
 add_executable(TestAscendBatchEffectProjection
   BlockBatching/EffectProjectionTest.cpp
-  ${_BLOCK_BATCHING_LIB}/BatchExpr.cpp
   ${_BLOCK_BATCHING_LIB}/BatchFactsJSON.cpp
 )
 
 add_executable(TestAscendBatchAffineProfiles
   BlockBatching/AffineProfilesTest.cpp
-  ${_BLOCK_BATCHING_LIB}/BatchExpr.cpp
   ${_BLOCK_BATCHING_LIB}/BatchAffine.cpp
   ${_BLOCK_BATCHING_LIB}/BatchRangeAnalysis.cpp
   ${_BLOCK_BATCHING_LIB}/BatchLoopSchedule.cpp
@@ -69,7 +62,7 @@ add_executable(TestAscendBatchAffineProfiles
 )
 
 foreach(_batch_check TestAscendBatchEffectProjection TestAscendBatchAffineProfiles)
-  target_link_libraries(${_batch_check} PRIVATE LLVMSupport)
+  target_link_libraries(${_batch_check} PRIVATE MLIRAnalysis MLIRIR)
   if(NOT MSVC)
     # AffineProfilesTest states its contract with assert(); a release build
     # would otherwise define NDEBUG and leave an empty executable passing.

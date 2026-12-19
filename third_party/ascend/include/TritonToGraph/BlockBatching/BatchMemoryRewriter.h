@@ -60,7 +60,7 @@ private:
                          Value group, unsigned fusedTarget);
   FailureOr<Value> buildPointer(Operation *op, Value root, Value base,
                                 Value offset);
-  Value binary(BatchExpr::Kind kind, Value a, Value b);
+  Value binary(StringRef kind, Value a, Value b);
   LogicalResult replaceAccess(Operation *op, Value pointer, Value mask,
                               const BatchLayoutPlan &plan, int64_t factor);
   LogicalResult eraseColumnSources();
@@ -74,8 +74,8 @@ private:
     return expandAxis(flatRange(targetShape[axis]), axis);
   }
   Value axisMask(Value base, Value limit, unsigned axis);
-  Value predicate(const BatchExprRef &expr);
-  Value expression(const BatchExprRef &e);
+  Value predicate(ArrayAttr expr);
+  Value expression(ArrayAttr e);
   static UniformInput uniformInput(Value value);
   bool supports(Value value);
   bool proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,

@@ -16,27 +16,30 @@
 #include "llvm/Support/SaveAndRestore.h"
 namespace mlir::triton::cfg {
 namespace {
-using K = BatchExpr;
 // Upper bounds must remain scalar. Rebuild only exact signed arithmetic
 // already covered by the original guard, never an unmodeled predicate.
-bool supportedUpper(const BatchExprRef &e) {
-  constexpr auto allowed = K::mask<K::Constant, K::Argument, K::Grid, K::ExtSI,
-                                   K::Add, K::Sub, K::Mul, K::MinSI, K::MaxSI>;
-  return e && !(e->kinds & ~allowed);
+bool supportedUpper(ArrayAttr e) {
+  return e && guard::all(e, [](ArrayAttr a) {
+           StringRef n = guard::op(a);
+           return n == "const" || n == "arg" || n == "grid" || n == "extsi" ||
+                  n == "addi" || n == "subi" || n == "muli" || n == "minsi" ||
+                  n == "maxsi";
+         });
 }
-bool supportedPredicate(const BatchExprRef &e, int axis,
-                        ArrayRef<int64_t> fused) {
-  constexpr auto rejected =
-      K::mask<K::Unknown, K::Induction, K::ExtUI, K::Trunc, K::ULT>;
-  // A quotient or remainder of the batched group ID cannot represent each
-  // original lane ID. Reject such leaves as for direct program references.
-  return e && !(e->kinds & rejected) && !e->usesProgramAxis(axis) &&
-         e->allOf(K::bit(K::Coordinate),
-                  [&](int64_t id) { return !llvm::is_contained(fused, id); });
+bool supportedPredicate(ArrayAttr e, int axis, ArrayRef<int64_t> fused) {
+  return e && guard::all(e, [&](ArrayAttr a) {
+           StringRef n = guard::op(a);
+           if (n == "coord")
+             return !llvm::is_contained(fused, guard::number(a));
+           if (n == "pid" || n == "pid_div" || n == "pid_rem")
+             return guard::number(a) != axis;
+           return n != "unknown" && n != "iv" && n != "extui" &&
+                  n != "trunci" && n != "ult";
+         });
 }
 bool canMaterialize(const BatchLayoutPlan &plan, int axis) {
   return plan.linearMemoryView && supportedUpper(plan.upper) &&
-         llvm::all_of(plan.residualMasks, [&](const BatchExprRef &mask) {
+         llvm::all_of(plan.residualMasks, [&](ArrayAttr mask) {
            return supportedPredicate(mask, axis, plan.localAxes);
          });
 }
@@ -54,80 +57,75 @@ Value BatchMemoryRewriter::constant(int64_t n) {
 Value BatchMemoryRewriter::wide(Value value) {
   return castBatchAddressI64(r, loc, value);
 }
-Value BatchMemoryRewriter::expression(const BatchExprRef &e) {
+Value BatchMemoryRewriter::expression(ArrayAttr e) {
   if (!e)
     return {};
-  switch (e->kind) {
-  case K::Constant:
-    return constant(e->value);
-  case K::Argument:
-    return e->value >= 0 && static_cast<uint64_t>(e->value) < originalArgs
-               ? wide(function.getArgument(e->value))
-               : Value{};
-  case K::Grid:
-    return e->value >= 0 && e->value < 3 &&
-                   originalArgs + e->value < function.getNumArguments()
-               ? wide(function.getArgument(originalArgs + e->value))
-               : Value{};
-  case K::Program:
-  case K::ProgramQuotient:
-  case K::ProgramRemainder: {
-    if (e->value < 0 || e->value >= 3 ||
-        (e->kind != K::Program && e->extent <= 0))
+  StringRef name = guard::op(e);
+  if (name == "true" || name == "false")
+    return r.create<arith::ConstantIntOp>(loc, name == "true", 1);
+  if (name == "extsi")
+    return expression(guard::input(e));
+  if (name == "const")
+    return constant(guard::number(e));
+  if (name == "arg" || name == "grid") {
+    uint64_t id = guard::number(e);
+    if (name == "grid")
+      return id < 3 && originalArgs + id < function.getNumArguments()
+                 ? wide(function.getArgument(originalArgs + id))
+                 : Value{};
+    return id < originalArgs ? wide(function.getArgument(id)) : Value{};
+  }
+  if (name == "pid" || name == "pid_div" || name == "pid_rem") {
+    uint64_t axis = guard::number(e);
+    if (axis >= 3)
       return {};
     Value pid = wide(r.create<triton::GetProgramIdOp>(
-        loc, static_cast<triton::ProgramIDDim>(e->value)));
-    if (e->kind == K::Program)
+        loc, static_cast<triton::ProgramIDDim>(axis)));
+    if (name == "pid")
       return pid;
-    Value divisor = constant(e->extent);
-    if (e->kind == K::ProgramQuotient)
+    if (guard::number(e, 2) <= 0)
+      return {};
+    Value divisor = constant(guard::number(e, 2));
+    if (name == "pid_div")
       return r.create<arith::DivSIOp>(loc, pid, divisor);
     return r.create<arith::RemSIOp>(loc, pid, divisor);
   }
-  case K::Induction:
-    return inductionVars.lookup(e->value);
-  case K::Coordinate: {
-    auto axis = mappedAxis(e->value);
+  if (name == "iv")
+    return inductionVars.lookup(guard::number(e));
+  if (name == "coord") {
+    auto axis = mappedAxis(guard::number(e));
     return axis ? range(*axis) : Value{};
   }
-  case K::True:
-  case K::False:
-    return r.create<arith::ConstantIntOp>(loc, e->kind == K::True, 1);
-  case K::ExtSI:
-    return expression(e->lhs);
-  default:
-    break;
-  }
-  Value a = expression(e->lhs), b = expression(e->rhs);
-  return binary(e->kind, a, b);
+  if (e.size() != 4 && name != "and")
+    return {};
+  Value a = expression(guard::input(e)), b = expression(guard::input(e, 1));
+  return binary(name, a, b);
 }
-Value BatchMemoryRewriter::binary(K::Kind kind, Value a, Value b) {
+Value BatchMemoryRewriter::binary(StringRef kind, Value a, Value b) {
   if (!a || !b)
     return {};
   if (a.getType() != b.getType()) {
     a = splat(a, b.getType());
     b = splat(b, a.getType());
   }
-  switch (kind) {
-  case K::Add:
+
+  if (kind == "addi")
     return r.create<arith::AddIOp>(loc, a, b);
-  case K::Sub:
+  if (kind == "subi")
     return r.create<arith::SubIOp>(loc, a, b);
-  case K::Mul:
+  if (kind == "muli")
     return r.create<arith::MulIOp>(loc, a, b);
-  case K::MinSI:
+  if (kind == "minsi")
     return r.create<arith::MinSIOp>(loc, a, b);
-  case K::MaxSI:
+  if (kind == "maxsi")
     return r.create<arith::MaxSIOp>(loc, a, b);
-  case K::And:
+  if (kind == "and")
     return r.create<arith::AndIOp>(loc, a, b);
-  case K::SLT:
+  if (kind == "slt")
     return r.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, a, b);
-  case K::EQ:
+  if (kind == "eq")
     return r.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, a, b);
-  default:
-    return {};
-  }
+  return {};
 }
 Value BatchMemoryRewriter::splat(Value v, Type peer) {
   if (!v || isa<RankedTensorType>(v.getType()))
@@ -160,8 +158,8 @@ Value BatchMemoryRewriter::flatRange(int64_t extent) {
   return value;
 }
 Value BatchMemoryRewriter::axisMask(Value base, Value limit, unsigned axis) {
-  Value index = binary(K::Add, base, flatRange(targetShape[axis]));
-  Value mask = binary(K::SLT, index, limit);
+  Value index = binary("addi", base, flatRange(targetShape[axis]));
+  Value mask = binary("slt", index, limit);
   // Complete the one-dimensional comparison before introducing broadcast
   // axes. Adding a scalar after expand/broadcast would assign its offset to
   // those synthetic axes in the existing MaskState representation.
@@ -176,7 +174,7 @@ std::optional<unsigned> BatchMemoryRewriter::mappedAxis(int64_t id) const {
   return static_cast<unsigned>(dim);
 }
 
-Value BatchMemoryRewriter::predicate(const BatchExprRef &expr) {
+Value BatchMemoryRewriter::predicate(ArrayAttr expr) {
   llvm::DenseSet<int64_t> axes;
   auto collect = [&](int64_t id) {
     auto axis = mappedAxis(id);
@@ -184,7 +182,9 @@ Value BatchMemoryRewriter::predicate(const BatchExprRef &expr) {
       axes.insert(*axis);
     return axis.has_value();
   };
-  if (!expr || !expr->allOf(K::bit(K::Coordinate), collect))
+  if (!expr || !guard::all(expr, [&](ArrayAttr a) {
+        return guard::tag(a) != "coord" || collect(guard::number(a));
+      }))
     return {};
   if (axes.size() != 1)
     return splat(expression(expr));
@@ -350,7 +350,7 @@ bool BatchMemoryRewriter::probeColumnRegion(
     llvm::function_ref<bool()> analyzeVariation) {
   if (plans.empty() || llvm::any_of(plans, [](const BatchLayoutPlan &plan) {
         return plan.action != BatchLayoutPlan::PointwiseRegion ||
-               !K::isLiteral(plan.elementStride, 1);
+               !guard::isLiteral(plan.elementStride, 1);
       }))
     return false;
   int axis = plans.front().gridAxis;
@@ -452,10 +452,9 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
     return success();
   }
   for (const auto &term : plan.restTerms)
-    if (term.kind == K::Induction &&
-        ((!K::isLiteral(plan.elementStride, 1) &&
-          !batchExprEquivalent(term.coefficient, plan.elementStride)) ||
-         !K::isLiteral(plan.elementOrigin, 0))) {
+    if (term.kind == "iv" && ((!guard::isLiteral(plan.elementStride, 1) &&
+                               term.coefficient != plan.elementStride) ||
+                              !guard::isLiteral(plan.elementOrigin, 0))) {
       result.action = BatchLayoutPlan::Keep;
       result.reason = "LOOP_MASK_UNIT_MISMATCH";
       return success();
@@ -484,76 +483,78 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   // Compute the projected addresses and their proof together. Only the
   // runtime guard uses bytes. Keep the scalar pointer base separate from
   // the tensor offset so structured lowering can recover the strides.
-  using E = BatchExprRef;
+  using E = ArrayAttr;
   struct Term {
     Value value;
     E proof;
   };
   auto literal = [&](int64_t n) {
-    return Term{constant(n), K::leaf(K::Constant, n, 64)};
+    return Term{constant(n),
+                guard::leaf(function.getContext(), "const", n, 64)};
   };
   auto term = [&](E e) { return Term{expression(e), e}; };
-  auto combine = [&](K::Kind kind, Term a, Term b) {
+  auto combine = [&](StringRef kind, Term a, Term b) {
     return Term{binary(kind, a.value, b.value),
-                K::node(kind, 64, a.proof, b.proof)};
+                guard::arithmetic(kind, 64, a.proof, b.proof)};
   };
-  auto add = [&](Term a, Term b) { return combine(K::Add, a, b); };
-  auto mul = [&](Term a, Term b) { return combine(K::Mul, a, b); };
+  auto add = [&](Term a, Term b) { return combine("addi", a, b); };
+  auto mul = [&](Term a, Term b) { return combine("muli", a, b); };
   auto iv = [&](unsigned id) {
     const auto &loop = *batch.facts().findLoop(id);
-    E e = K::leaf(K::Induction, id, loop.bits);
+    E e = guard::leaf(function.getContext(), "iv", id, loop.bits);
     // The cyclic runtime domain already absorbs pid*R into the IV.
     const auto &logical = batch.logicalAxis();
-    if (!K::isLiteral(loop.lower, 0) &&
+    if (!guard::isLiteral(loop.lower, 0) &&
         !(logical && logical->loopID == id &&
           logical->distribution == BatchLogicalAxis::Cyclic))
-      e = K::node(K::Sub, 64, e, loop.lower);
+      e = guard::arithmetic("subi", 64, e, loop.lower);
     return Term{inductionVars.lookup(id), e};
   };
   auto coordinate = [&](unsigned d) {
-    return Term{range(d), K::leaf(K::Coordinate, d, 32, targetShape[d])};
+    return Term{range(d), guard::leaf(function.getContext(), "coord", d, 32,
+                                      targetShape[d])};
   };
   auto origin = [&](Term v) {
     return plan.origin ? add(v, literal(plan.origin)) : v;
   };
-  Term pid{wide(group), K::leaf(K::Program, axis, 32)};
+  Term pid{wide(group), guard::leaf(function.getContext(), "pid", axis, 32)};
   Term base = mul(pid, literal(count));
   Term local = coordinate(fusedTarget);
   Term logical = origin(base), shifted = logical;
   for (auto [id, coefficient] : plan.maskInductions)
     shifted = add(
         shifted, coefficient == 1 ? iv(id) : mul(iv(id), literal(coefficient)));
-  Term grid = term(K::leaf(K::Grid, axis, 32));
+  Term grid = term(guard::leaf(function.getContext(), "grid", axis, 32));
   Term endpoint = origin(mul(grid, literal(plan.tileExtent)));
   Term upper = term(plan.upper);
   if (!shifted.value || !endpoint.value || !upper.value)
     return function.emitError("invalid planned mask coordinate");
   // The source predicate moves independently of the grid and the address.
   bool moves = !plan.maskInductions.empty();
-  Term limit = moves ? upper : combine(K::MinSI, upper, endpoint);
+  Term limit = moves ? upper : combine("minsi", upper, endpoint);
   Value mask = axisMask(shifted.value, limit.value, fusedTarget);
   if (moves)
-    mask = binary(K::And, mask,
+    mask = binary("and", mask,
                   axisMask(logical.value, endpoint.value, fusedTarget));
   for (auto residual : plan.residualMasks)
-    mask = binary(K::And, mask, predicate(residual));
+    mask = binary("and", mask, predicate(residual));
   if (iterationLanes &&
       llvm::is_contained(fact.loopIDs, batch.logicalAxis()->loopID)) {
     Value extent =
-        binary(K::Mul, wide(iterationLanes), constant(plan.tileExtent));
-    mask = binary(K::And, mask, axisMask(constant(0), extent, fusedTarget));
+        binary("muli", wide(iterationLanes), constant(plan.tileExtent));
+    mask = binary("and", mask, axisMask(constant(0), extent, fusedTarget));
   }
 
   Term offset = local;
-  if (!K::isLiteral(plan.elementStride, 1)) {
+  if (!guard::isLiteral(plan.elementStride, 1)) {
     Term stride = term(plan.elementStride);
     base = mul(base, stride);
     offset = mul(offset, stride);
   }
-  if (!K::isLiteral(plan.elementOrigin, 0))
+  if (!guard::isLiteral(plan.elementOrigin, 0))
     base = add(base, term(plan.elementOrigin));
   for (const auto &t : plan.restTerms) {
-    bool tensor = t.kind == K::Coordinate;
+    bool tensor = t.kind == "coord";
     Term value;
     if (tensor) {
       auto axis = mappedAxis(t.id);
@@ -561,10 +562,10 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
         return function.emitError("invalid projected axis");
       value = coordinate(*axis);
     } else
-      value = t.kind == K::Induction
-                  ? iv(t.id)
-                  : term(K::leaf(t.kind, t.id, 32, t.divisor));
-    if (!K::isLiteral(t.coefficient, 1))
+      value = t.kind == "iv" ? iv(t.id)
+                             : term(guard::leaf(function.getContext(), t.kind,
+                                                t.id, 32, t.divisor));
+    if (!guard::isLiteral(t.coefficient, 1))
       value = mul(value, term(t.coefficient));
     Term &part = tensor ? offset : base;
     part = add(part, value);
@@ -581,18 +582,23 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   auto &proof = result.projection.emplace();
   proof.shape = std::move(targetShape);
   auto sum = [](Term x, Term y) {
-    return K::node(K::Add, 64, x.proof, y.proof);
+    return guard::arithmetic("addi", 64, x.proof, y.proof);
   };
   auto bytes = [&](E x) {
-    return K::node(K::Mul, 64, x, K::leaf(K::Constant, fact.bytes, 64));
+    return guard::arithmetic(
+        "muli", 64, x,
+        guard::leaf(function.getContext(), "const", fact.bytes, 64));
   };
   proof.byteBase = bytes(base.proof);
   proof.byteOffset = bytes(sum(base, offset));
-  proof.checks = {
-      logical.proof,  sum(logical, local),
-      endpoint.proof, K::node(K::MinSI, 64, upper.proof, endpoint.proof),
-      base.proof,     offset.proof,
-      proof.byteBase, proof.byteOffset};
+  proof.checks = {logical.proof,
+                  sum(logical, local),
+                  endpoint.proof,
+                  guard::arithmetic("minsi", 64, upper.proof, endpoint.proof),
+                  base.proof,
+                  offset.proof,
+                  proof.byteBase,
+                  proof.byteOffset};
   if (moves)
     proof.checks.push_back(sum(shifted, local));
   result.rewritten = true;

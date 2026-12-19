@@ -11,23 +11,23 @@
 #include <utility>
 namespace mlir::triton::cfg {
 namespace {
-using E = BatchExprRef;
-using K = BatchExpr;
+using E = ArrayAttr;
 using Key = BatchAffineForm::Key;
 using Coefficient = BatchAffineForm::Coefficient;
-E toBatchExpr(const Coefficient &c) {
-  E result = K::leaf(K::Constant, c.constant, 64);
+E asGuard(MLIRContext *ctx, const Coefficient &c) {
+  E result = guard::leaf(ctx, "const", c.constant, 64);
   for (const auto &[atom, coefficient] : c.parameters) {
     auto [kind, id, bits] = atom;
-    E term = K::leaf(kind, id, bits);
+    E term = guard::leaf(ctx, kind, id, bits);
     if (bits != 64)
-      term = K::node(K::ExtSI, 64, term, {}, bits);
+      term = guard::extend("extsi", 64, term, bits);
     if (coefficient != 1)
-      term = K::node(K::Mul, 64, term, K::leaf(K::Constant, coefficient, 64));
-    if (result->kind == K::Constant && result->value == 0)
+      term = guard::arithmetic("muli", 64, term,
+                               guard::leaf(ctx, "const", coefficient, 64));
+    if (guard::op(result) == "const" && guard::number(result) == 0)
       result = term;
     else
-      result = K::node(K::Add, 64, result, term);
+      result = guard::arithmetic("addi", 64, result, term);
   }
   return result;
 }
@@ -38,14 +38,13 @@ E toBatchExpr(const Coefficient &c) {
 // The original access mask and its no-wrap guard remain unchanged; arbitrary
 // scalar parameters, induction variables and negative origins are not proven.
 bool redundantNonnegativeBound(E predicate) {
-  if (predicate->kind != K::SLT || !predicate->lhs ||
-      predicate->lhs->kind != K::Constant || predicate->lhs->value != -1)
+  if (guard::op(predicate) != "slt" ||
+      !guard::isLiteral(guard::input(predicate), -1))
     return false;
   unsigned budget = 256;
-  auto form = BatchAffineForm::fromExpr(
-      predicate->rhs, budget,
-      batchLeaf(K::Program) | batchLeaf(K::Coordinate) | batchLeaf(K::Grid),
-      BatchAffineForm::Profile::Integer, -1);
+  auto form = BatchAffineForm::fromExpr(guard::input(predicate, 1), budget,
+                                        {"pid", "coord", "grid"},
+                                        BatchAffineForm::Profile::Integer, -1);
   return form && form->offset.constant >= 0 &&
          llvm::all_of(form->terms, [](const auto &term) {
            return term.second.constant >= 0;
@@ -54,18 +53,21 @@ bool redundantNonnegativeBound(E predicate) {
 void conjuncts(E mask, SmallVectorImpl<E> &out) {
   if (!mask)
     return;
-  if (mask->kind == K::And) {
-    conjuncts(mask->lhs, out);
-    conjuncts(mask->rhs, out);
+  if (guard::op(mask) == "and") {
+    conjuncts(guard::input(mask), out);
+    conjuncts(guard::input(mask, 1), out);
   } else if (!redundantNonnegativeBound(mask))
     out.push_back(mask);
 }
 bool rangeGroup(E e, ArrayRef<int64_t> axes) {
   if (!e)
     return true;
-  if (e->rangeOrigin) {
+  if (guard::tag(e) == "range") {
     SmallVector<int64_t> ids;
-    e->allOf(K::bit(K::Coordinate), [&](int64_t id) {
+    guard::all(e, [&](ArrayAttr item) {
+      if (guard::tag(item) != "coord")
+        return true;
+      int64_t id = guard::number(item);
       if (!llvm::is_contained(ids, id))
         ids.push_back(id);
       return true;
@@ -73,9 +75,11 @@ bool rangeGroup(E e, ArrayRef<int64_t> axes) {
     llvm::sort(ids);
     return ArrayRef<int64_t>(ids) == axes;
   }
-  if (e->kind == K::Coordinate)
+  if (guard::op(e) == "coord")
     return false;
-  return rangeGroup(e->lhs, axes) && rangeGroup(e->rhs, axes);
+  return llvm::all_of(e, [&](Attribute field) {
+    return rangeGroup(dyn_cast<ArrayAttr>(field), axes);
+  });
 }
 // A bound on a coordinate, before byte scaling, associates that coordinate's
 // local projections with the selected program direction. It excludes all
@@ -83,13 +87,14 @@ bool rangeGroup(E e, ArrayRef<int64_t> axes) {
 bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
                           BatchLayoutPlan &plan,
                           SmallVectorImpl<int64_t> &weights) {
-  if (predicate->kind != K::SLT || K::contains(predicate->rhs, K::Coordinate) ||
-      K::contains(predicate->rhs, K::Program))
+  if (guard::op(predicate) != "slt" ||
+      guard::contains(guard::input(predicate, 1), "coord") ||
+      guard::contains(guard::input(predicate, 1), "pid"))
     return false;
   unsigned budget = 256;
-  auto form =
-      BatchAffineForm::fromExpr(predicate->lhs, budget, kBatchLoopLeaves,
-                                BatchAffineForm::Profile::Integer, -1);
+  auto form = BatchAffineForm::fromExpr(guard::input(predicate), budget,
+                                        kBatchLoopLeaves,
+                                        BatchAffineForm::Profile::Integer, -1);
   if (!form)
     return false;
   SmallVector<int64_t> axes;
@@ -97,13 +102,13 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
     int64_t value = coefficient.constant;
     if (!value)
       continue;
-    if (std::get<0>(key) == K::Coordinate && value > 0)
+    if (std::get<0>(key) == "coord" && value > 0)
       axes.push_back(std::get<1>(key));
     // The mask may advance independently of the pointer (e.g. a fixed
     // column bound shared by successive rows).
-    else if (std::get<0>(key) == K::Induction)
+    else if (std::get<0>(key) == "iv")
       plan.maskInductions.emplace_back(std::get<1>(key), value);
-    else if (key != Key{K::Program, plan.gridAxis, 0})
+    else if (key != Key{"pid", plan.gridAxis, 0})
       return false;
   }
   if (axes.empty())
@@ -112,24 +117,24 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
   for (int64_t axis : llvm::reverse(axes)) {
     weights.push_back(extent);
     if (axis < 0 || axis >= static_cast<int64_t>(fact.shape.size()) ||
-        form->terms[{K::Coordinate, axis, 0}].constant != extent ||
+        form->terms[{"coord", axis, 0}].constant != extent ||
         fact.shape[axis] <= 0 ||
         llvm::MulOverflow(extent, fact.shape[axis], extent))
       return false;
   }
-  if (form->terms[{K::Program, plan.gridAxis, 0}].constant != extent)
+  if (form->terms[{"pid", plan.gridAxis, 0}].constant != extent)
     return false;
   plan.localAxes = std::move(axes);
   plan.tileExtent = extent;
   plan.origin = form->offset.constant;
-  plan.upper = predicate->rhs;
+  plan.upper = guard::input(predicate, 1);
   return true;
 }
 // The last local dimension sets the byte stride. Every other local
 // dimension and the grid axis must continue that same mixed-radix chain.
 bool hasStrideChain(BatchAffineForm &address, const BatchLayoutPlan &plan,
                     ArrayRef<int64_t> weights) {
-  const auto &stride = address.terms[{K::Coordinate, plan.localAxes.back(), 0}];
+  const auto &stride = address.terms[{"coord", plan.localAxes.back(), 0}];
   if (stride.parameters.empty() && stride.constant <= 0)
     return false;
   auto matches = [&](Key key, int64_t weight) {
@@ -138,9 +143,9 @@ bool hasStrideChain(BatchAffineForm &address, const BatchLayoutPlan &plan,
   };
   for (auto [local, weight] :
        llvm::zip_equal(llvm::reverse(plan.localAxes), weights))
-    if (!matches({K::Coordinate, local, 0}, weight))
+    if (!matches({"coord", local, 0}, weight))
       return false;
-  return matches({K::Program, plan.gridAxis, 0}, plan.tileExtent);
+  return matches({"pid", plan.gridAxis, 0}, plan.tileExtent);
 }
 
 // Only after the direction and stride checks can byte coefficients become
@@ -150,13 +155,13 @@ const char *planElementLayout(const BatchFacts::Access &fact,
                               int64_t factor, BatchLayoutPlan &plan) {
   plan.maskClass = "linear_prefix";
   auto origin = address.offset.divide(fact.bytes);
-  auto stride = address.terms[{K::Coordinate, plan.localAxes.back(), 0}].divide(
-      fact.bytes);
+  auto stride =
+      address.terms[{"coord", plan.localAxes.back(), 0}].divide(fact.bytes);
   if (!origin || !stride)
     return "NON_ELEMENT_ALIGNED_LAYOUT";
   plan.symbolic = address.symbolic();
-  plan.elementOrigin = toBatchExpr(*origin);
-  plan.elementStride = toBatchExpr(*stride);
+  plan.elementOrigin = asGuard(plan.upper.getContext(), *origin);
+  plan.elementStride = asGuard(plan.upper.getContext(), *stride);
 
   bool leading = llvm::all_of(llvm::enumerate(plan.localAxes), [](auto item) {
     return item.value() == static_cast<int64_t>(item.index());
@@ -164,13 +169,13 @@ const char *planElementLayout(const BatchFacts::Access &fact,
   bool column =
       fact.shape.size() == 2 && plan.localAxes == SmallVector<int64_t>{1};
   // A rank-one tile can have a separate, uniform grid row origin.
-  bool rowVector = fact.shape.size() == 1 && fact.loopIDs.empty() &&
-                   plan.localAxes == SmallVector<int64_t>{0} &&
-                   llvm::any_of(address.terms, [&](const auto &term) {
-                     auto [kind, id, divisor] = term.first;
-                     return kind == K::Program && id != plan.gridAxis &&
-                            !term.second.isZero();
-                   });
+  bool rowVector =
+      fact.shape.size() == 1 && fact.loopIDs.empty() &&
+      plan.localAxes == SmallVector<int64_t>{0} &&
+      llvm::any_of(address.terms, [&](const auto &term) {
+        auto [kind, id, divisor] = term.first;
+        return kind == "pid" && id != plan.gridAxis && !term.second.isZero();
+      });
   bool contiguous = (column || rowVector) && stride->parameters.empty() &&
                     stride->constant == 1;
   if (plan.symbolic && !leading && !contiguous)
@@ -186,8 +191,8 @@ const char *planElementLayout(const BatchFacts::Access &fact,
   bool simple = (leading || column) && fact.shape.size() <= 3;
   for (const auto &[key, coefficient] : address.terms) {
     auto [kind, id, divisor] = key;
-    if (coefficient.isZero() || key == Key{K::Program, plan.gridAxis, 0} ||
-        (kind == K::Coordinate && llvm::is_contained(plan.localAxes, id)))
+    if (coefficient.isZero() || key == Key{"pid", plan.gridAxis, 0} ||
+        (kind == "coord" && llvm::is_contained(plan.localAxes, id)))
       continue;
     auto scaled = coefficient.divide(fact.bytes);
     if (!scaled) {
@@ -196,13 +201,14 @@ const char *planElementLayout(const BatchFacts::Access &fact,
     }
     // A closed unit-column region may retain dynamic pitches. Loop induction
     // offsets and uniform program splits carry their own runtime proofs.
-    bool division = kind == K::ProgramQuotient || kind == K::ProgramRemainder;
-    if (kind != K::Induction && !division &&
-        ((kind != K::Coordinate && kind != K::Program && kind != K::Grid) ||
+    bool division = kind == "pid_div" || kind == "pid_rem";
+    if (kind != "iv" && !division &&
+        ((kind != "coord" && kind != "pid" && kind != "grid") ||
          (!contiguous && !scaled->parameters.empty())))
       simple = false;
     plan.symbolic |= division;
-    plan.restTerms.push_back({kind, id, toBatchExpr(*scaled), divisor});
+    plan.restTerms.push_back(
+        {kind, id, asGuard(plan.upper.getContext(), *scaled), divisor});
     magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
   }
   plan.residualMasks = std::move(masks);
@@ -220,16 +226,16 @@ const char *planElementLayout(const BatchFacts::Access &fact,
                        : "PROVEN_DIRECTION_AND_STRIDE_CHAIN";
 }
 
-const char *planAccess(const BatchFacts::Access &fact, const E &offset,
-                       const E &mask, ArrayRef<E> predicates, int64_t factor,
+const char *planAccess(const BatchFacts::Access &fact, E offset, E mask,
+                       ArrayRef<E> predicates, int64_t factor,
                        BatchLayoutPlan &plan) {
   const int axis = plan.gridAxis;
   SmallVector<int64_t> weights;
   bool unknown = false;
   auto bound = predicates.end();
   for (auto &predicate : predicates) {
-    unknown |= predicate->kind == K::Unknown;
-    if (K::contains(predicate, K::Program, axis)) {
+    unknown |= guard::op(predicate) == "unknown";
+    if (guard::contains(predicate, "pid", axis)) {
       if (bound != predicates.end() ||
           !bindProgramDirection(predicate, fact, plan, weights))
         unknown = true;
@@ -237,14 +243,14 @@ const char *planAccess(const BatchFacts::Access &fact, const E &offset,
         bound = &predicate;
     }
   }
-  if (!K::contains(offset, K::Program, axis)) {
+  if (!guard::contains(offset, "pid", axis)) {
     plan.maskClass = "shared";
     return "SHARED_ACCESS";
   }
   if (unknown)
     return "MASK_NOT_INTERVAL_OR_RECTANGLE";
   if (bound == predicates.end()) {
-    if (K::contains(mask, K::Program, axis))
+    if (guard::contains(mask, "pid", axis))
       return "DIRECTION_UNPROVEN";
     plan.maskClass = "independent_axes";
     return "ALREADY_STRUCTURED";
@@ -253,14 +259,13 @@ const char *planAccess(const BatchFacts::Access &fact, const E &offset,
   if (llvm::MulOverflow(plan.tileExtent, factor, total) ||
       total > kMaxBatchTileElements)
     return "ANALYSIS_BUDGET_EXCEEDED";
-  if (plan.localAxes.size() > 1 && !rangeGroup((*bound)->lhs, plan.localAxes))
+  if (plan.localAxes.size() > 1 &&
+      !rangeGroup(guard::input(*bound), plan.localAxes))
     return "MULTI_AXIS_PROVENANCE_UNPROVEN";
   unsigned budget = 512;
-  auto address = BatchAffineForm::fromExpr(
-      offset, budget,
-      kBatchLoopLeaves | batchLeaf(K::ProgramQuotient) |
-          batchLeaf(K::ProgramRemainder),
-      BatchAffineForm::Profile::Parameter, axis);
+  auto address =
+      BatchAffineForm::fromExpr(offset, budget, kAddressLeaves,
+                                BatchAffineForm::Profile::Parameter, axis);
   if (!address || !hasStrideChain(*address, plan, weights))
     return "STRIDE_CHAIN_UNPROVEN";
 
@@ -270,7 +275,7 @@ const char *planAccess(const BatchFacts::Access &fact, const E &offset,
   residual.erase(residual.begin() + (bound - predicates.begin()));
   for (const auto &predicate : residual)
     for (int64_t local : plan.localAxes)
-      if (K::contains(predicate, K::Coordinate, local))
+      if (guard::contains(predicate, "coord", local))
         return "MASK_NOT_INTERVAL_OR_RECTANGLE";
   return planElementLayout(fact, *address, std::move(residual), factor, plan);
 }
@@ -345,7 +350,7 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
         {"expected_memory_form",
          result.rewritten ? "strided_block_candidate" : "semantic"},
         {"symbolic_stride", plan.symbolic},
-        {"element_stride", batchExprJSON(plan.elementStride)},
+        {"element_stride", guardJSON(plan.elementStride)},
         // A materialized view also needs absolute pointer bounds.
         {"proof_scope", plan.symbolic || result.projection
                             ? "original_and_layout_runtime_guard"

@@ -1,13 +1,20 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_RANGE_ANALYSIS_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_RANGE_ANALYSIS_H
-#include "TritonToGraph/BlockBatching/BatchExpr.h"
+#include "TritonToGraph/BlockBatching/BatchGuard.h"
 #include "TritonToGraph/BlockBatching/BatchLoopFacts.h"
 #include <cstdint>
 #include <optional>
 #include <utility>
 
 namespace mlir::triton::cfg {
+
+namespace guard {
+std::optional<int64_t> constant(ArrayAttr);
+std::optional<std::pair<int64_t, int64_t>> rangeOf(ArrayAttr);
+int64_t largestKnownDivisor(ArrayAttr);
+bool isLaneUniform(ArrayAttr, unsigned mergeAxis);
+} // namespace guard
 
 // Loop-level questions the gates ask. Free functions, not cached fields: a
 // BatchLoopFact carries only the loop's three bound expressions, so there is

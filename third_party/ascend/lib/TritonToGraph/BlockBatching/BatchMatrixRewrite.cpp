@@ -30,51 +30,42 @@ bool isSelectedProgramDivision(Operation *op, int axis) {
 // A constant derivative in the original byte-address expression. The launch
 // guard still proves no-wrap and all accessed addresses; this only chooses a
 // representation for the same load. Dynamic/unproved strides are not guessed.
-std::optional<int64_t> coordinateStride(BatchExprRef expr, int axis,
+std::optional<int64_t> coordinateStride(ArrayAttr expr, int axis,
                                         unsigned &budget) {
-  using K = BatchExpr;
   if (!expr || !budget)
     return std::nullopt;
   --budget;
-  switch (expr->kind) {
-  case K::Constant:
-  case K::Argument:
-  case K::Program:
-  case K::ProgramQuotient:
-  case K::ProgramRemainder:
-  case K::Grid:
-  case K::Induction:
+  StringRef name = guard::op(expr);
+  if (name == "const" || name == "arg" || name == "pid" || name == "pid_div" ||
+      name == "pid_rem" || name == "grid" || name == "iv")
     return 0;
-  case K::Coordinate:
-    return expr->value == axis ? 1 : 0;
-  case K::ExtSI:
-    return coordinateStride(expr->lhs, axis, budget);
-  case K::Add:
-  case K::Sub:
-  case K::Mul: {
-    auto a = coordinateStride(expr->lhs, axis, budget);
-    auto b = coordinateStride(expr->rhs, axis, budget);
+  if (name == "coord")
+    return guard::number(expr) == axis ? 1 : 0;
+  if (name == "extsi")
+    return coordinateStride(guard::input(expr), axis, budget);
+  if (name == "addi" || name == "subi" || name == "muli") {
+    auto a = coordinateStride(guard::input(expr), axis, budget);
+    auto b = coordinateStride(guard::input(expr, 1), axis, budget);
     if (!a || !b)
       return std::nullopt;
     int64_t result;
-    if (expr->kind == K::Mul) {
+    if (guard::op(expr) == "muli") {
       if (!*a && !*b)
         return 0;
-      if (!*b && expr->rhs->kind == K::Constant &&
-          !llvm::MulOverflow(*a, expr->rhs->value, result))
+      if (!*b && guard::op(guard::input(expr, 1)) == "const" &&
+          !llvm::MulOverflow(*a, guard::number(guard::input(expr, 1)), result))
         return result;
-      if (!*a && expr->lhs->kind == K::Constant &&
-          !llvm::MulOverflow(*b, expr->lhs->value, result))
+      if (!*a && guard::op(guard::input(expr)) == "const" &&
+          !llvm::MulOverflow(*b, guard::number(guard::input(expr)), result))
         return result;
       return std::nullopt;
     }
-    bool overflow = expr->kind == K::Add ? llvm::AddOverflow(*a, *b, result)
-                                         : llvm::SubOverflow(*a, *b, result);
+    bool overflow = guard::op(expr) == "addi"
+                        ? llvm::AddOverflow(*a, *b, result)
+                        : llvm::SubOverflow(*a, *b, result);
     return overflow ? std::nullopt : std::optional<int64_t>(result);
   }
-  default:
-    return std::nullopt;
-  }
+  return std::nullopt;
 }
 
 // Reindex a pure address/predicate DAG, not a tensor-of-pointers transpose sent
@@ -141,10 +132,9 @@ using A = llvm::json::Array;
 // This is an eligibility proof, distinct from the conservative byte-domain
 // proof (which may ignore unknown masks). Never admit a data-loaded predicate
 // merely because ignoring it gives an in-bounds rectangular memory footprint.
-bool structuredMaskExpr(const BatchExprRef &expr, bool allowUniformInduction) {
-  using K = BatchExpr;
-  return expr && !K::contains(expr, K::Unknown) &&
-         (allowUniformInduction || !K::contains(expr, K::Induction));
+bool structuredMaskExpr(ArrayAttr expr, bool allowUniformInduction) {
+  return expr && !guard::contains(expr, "unknown") &&
+         (allowUniformInduction || !guard::contains(expr, "iv"));
 }
 
 // The byte-domain summary deliberately ignores predicates it cannot use to
@@ -186,24 +176,24 @@ bool structuredControlMask(Value value, triton::FuncOp function,
 // First masked batch-MMA contract: a conjunction of rectangular upper bounds,
 // identical for all lanes of the merged program axis. Ragged per-batch bounds
 // need a different memory lowering and are deliberately not inferred here.
-bool rectangularBatchMask(const BatchExprRef &expr, unsigned rank) {
-  using K = BatchExpr;
-  if (!expr || expr->kind == K::True || expr->kind == K::False)
+bool rectangularBatchMask(ArrayAttr expr, unsigned rank) {
+  if (!expr || guard::op(expr) == "true" || guard::op(expr) == "false")
     return true;
-  if (expr->kind == K::And)
-    return rectangularBatchMask(expr->lhs, rank) &&
-           rectangularBatchMask(expr->rhs, rank);
-  if (expr->kind != K::SLT && expr->kind != K::ULT)
+  if (guard::op(expr) == "and")
+    return rectangularBatchMask(guard::input(expr), rank) &&
+           rectangularBatchMask(guard::input(expr, 1), rank);
+  if (guard::op(expr) != "slt" && guard::op(expr) != "ult")
     return false;
   // The canonical -1 < coordinate lower bound must be true on the full
   // original box, as checked by the existing byte-domain contract. It is
   // never used to shorten a prefix or to remove the source load mask.
-  bool nonnegative = expr->kind == K::SLT && K::isLiteral(expr->lhs, -1);
+  bool nonnegative =
+      guard::op(expr) == "slt" && guard::isLiteral(guard::input(expr), -1);
   unsigned coordinates = 0;
   for (unsigned dim = 0; dim < rank; ++dim) {
     unsigned budget = 4096;
-    auto left = coordinateStride(expr->lhs, dim, budget);
-    auto right = coordinateStride(expr->rhs, dim, budget);
+    auto left = coordinateStride(guard::input(expr), dim, budget);
+    auto right = coordinateStride(guard::input(expr, 1), dim, budget);
     if (!left || !right)
       return false;
     if (nonnegative) {
@@ -660,7 +650,13 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
       matrix.periods[op] = period.getInt();
     }
     for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
-      if ((fact.mask && fact.mask->usesProgramAxis(axis)) ||
+      if (!guard::all(fact.mask,
+                      [&](ArrayAttr item) {
+                        StringRef name = guard::op(item);
+                        return (name != "pid" && name != "pid_div" &&
+                                name != "pid_rem") ||
+                               guard::number(item) != axis;
+                      }) ||
           !rectangularBatchMask(fact.mask, fact.shape.size())) {
         diagnosticOp = workspace.sourceAccesses()[id];
         return reject("CV_BATCH_MASK_RECTANGLE_NOT_PROVEN");
