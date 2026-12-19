@@ -12,6 +12,15 @@ using Profile = BatchAffineForm::Profile;
 static void checkCoefficients() {
   BatchCoefficient stride{6, {{{7, 32}, -4}}};
   BatchCoefficient half{3, {{{7, 32}, -2}}};
+  auto value = stride.emit([](int64_t n) { return n; },
+                           [](int64_t id, unsigned bits) -> int64_t {
+                             assert(id == 7 && bits == 32);
+                             return 5;
+                           },
+                           [](llvm::StringRef name, int64_t x, int64_t y) {
+                             return name == "muli" ? x * y : x + y;
+                           });
+  assert(value == -14);
   assert(stride.divide(2) == half && !stride.divide(3) && !stride.divide(0));
 }
 

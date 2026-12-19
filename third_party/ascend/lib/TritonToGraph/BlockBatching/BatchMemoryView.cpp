@@ -350,7 +350,7 @@ bool BatchMemoryRewriter::probeColumnRegion(
     llvm::function_ref<bool()> analyzeVariation) {
   if (plans.empty() || llvm::any_of(plans, [](const BatchLayoutPlan &plan) {
         return plan.action != BatchLayoutPlan::PointwiseRegion ||
-               !guard::isLiteral(plan.elementStride, 1);
+               !plan.elementStride->is(1);
       }))
     return false;
   int axis = plans.front().gridAxis;
@@ -452,9 +452,9 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
     return success();
   }
   for (const auto &term : plan.restTerms)
-    if (term.kind == "iv" && ((!guard::isLiteral(plan.elementStride, 1) &&
-                               term.coefficient != plan.elementStride) ||
-                              !guard::isLiteral(plan.elementOrigin, 0))) {
+    if (term.kind == "iv" && ((!plan.elementStride->is(1) &&
+                               !(term.coefficient == *plan.elementStride)) ||
+                              !plan.elementOrigin.is(0))) {
       result.action = BatchLayoutPlan::Keep;
       result.reason = "LOOP_MASK_UNIT_MISMATCH";
       return success();
@@ -496,6 +496,15 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   auto combine = [&](StringRef kind, Term a, Term b) {
     return Term{binary(kind, a.value, b.value),
                 guard::arithmetic(kind, 64, a.proof, b.proof)};
+  };
+  auto coefficient = [&](const BatchCoefficient &c) {
+    return c.emit(
+        literal,
+        [&](int64_t id, unsigned bits) {
+          return Term{wide(function.getArgument(id)),
+                      guard::wideArgument(function.getContext(), id, bits)};
+        },
+        combine);
   };
   auto add = [&](Term a, Term b) { return combine("addi", a, b); };
   auto mul = [&](Term a, Term b) { return combine("muli", a, b); };
@@ -545,14 +554,16 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
     mask = binary("and", mask, axisMask(constant(0), extent, fusedTarget));
   }
 
+  E strideProof = guard::leaf(function.getContext(), "const", 1, 64);
   Term offset = local;
-  if (!guard::isLiteral(plan.elementStride, 1)) {
-    Term stride = term(plan.elementStride);
+  if (!plan.elementStride->is(1)) {
+    Term stride = coefficient(*plan.elementStride);
+    strideProof = stride.proof;
     base = mul(base, stride);
     offset = mul(offset, stride);
   }
-  if (!guard::isLiteral(plan.elementOrigin, 0))
-    base = add(base, term(plan.elementOrigin));
+  if (!plan.elementOrigin.is(0))
+    base = add(base, coefficient(plan.elementOrigin));
   for (const auto &t : plan.restTerms) {
     bool tensor = t.kind == "coord";
     Term value;
@@ -565,8 +576,8 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
       value = t.kind == "iv" ? iv(t.id)
                              : term(guard::leaf(function.getContext(), t.kind,
                                                 t.id, 32, t.divisor));
-    if (!guard::isLiteral(t.coefficient, 1))
-      value = mul(value, term(t.coefficient));
+    if (!t.coefficient.is(1))
+      value = mul(value, coefficient(t.coefficient));
     Term &part = tensor ? offset : base;
     part = add(part, value);
   }
@@ -580,6 +591,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   // Even a constant stride can carry a padded lane past the runtime base's
   // address space. Check both addptr steps over the full physical tile.
   auto &proof = result.projection.emplace();
+  proof.stride = strideProof;
   proof.shape = std::move(targetShape);
   auto sum = [](Term x, Term y) {
     return guard::arithmetic("addi", 64, x.proof, y.proof);

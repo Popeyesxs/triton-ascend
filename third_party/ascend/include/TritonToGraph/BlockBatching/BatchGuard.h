@@ -46,6 +46,10 @@ inline ArrayAttr extend(StringRef name, unsigned bits, ArrayAttr arg,
   return b.getArrayAttr({b.getStringAttr(name), b.getI64IntegerAttr(bits), arg,
                          b.getI64IntegerAttr(before)});
 }
+inline ArrayAttr wideArgument(MLIRContext *ctx, int64_t id, unsigned bits) {
+  auto arg = leaf(ctx, "arg", id, bits);
+  return bits == 64 ? arg : extend("extsi", 64, arg, bits);
+}
 inline ArrayAttr predicate(StringRef name, unsigned bits, ArrayAttr a,
                            ArrayAttr b) {
   if (!a || !b)

@@ -13,7 +13,21 @@ struct BatchCoefficient {
   int64_t constant = 0;
   // Argument number and original width in stable ABI order.
   std::map<std::pair<int64_t, unsigned>, int64_t> parameters;
-  bool isZero() const { return !constant && parameters.empty(); }
+  bool is(int64_t n) const { return constant == n && parameters.empty(); }
+  // A single deterministic order for TTIR arithmetic and checked operands.
+  template <typename Literal, typename Argument, typename Combine>
+  auto emit(Literal literal, Argument argument, Combine combine) const {
+    std::optional<decltype(literal(0))> result;
+    if (constant || parameters.empty())
+      result = literal(constant);
+    for (auto [key, weight] : parameters) {
+      auto value = argument(key.first, key.second);
+      if (weight != 1)
+        value = combine("muli", value, literal(weight));
+      result = result ? combine("addi", *result, value) : value;
+    }
+    return *result;
+  }
   bool operator==(const BatchCoefficient &other) const {
     return constant == other.constant && parameters == other.parameters;
   }

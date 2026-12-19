@@ -96,7 +96,7 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
                              StringRef kind) -> std::optional<int64_t> {
     auto form = BatchAffineForm::fromExpr(e, budget, kBatchLoopLeaves,
                                           BatchAffineForm::Profile::Integer);
-    if (!form || !form->offset.isZero() || form->terms.size() != 1)
+    if (!form || !form->offset.is(0) || form->terms.size() != 1)
       return std::nullopt;
     const auto &[key, coefficient] = *form->terms.begin();
     if (key != BatchAffineForm::Key{kind, gridAxis, 0})

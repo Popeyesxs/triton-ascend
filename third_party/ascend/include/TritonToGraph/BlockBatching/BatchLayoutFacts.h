@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
-#include "TritonToGraph/BlockBatching/BatchGuard.h"
+#include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include <optional>
@@ -13,7 +13,7 @@ inline constexpr unsigned kBatchLayoutPlannerVersion = 2;
 struct BatchLayoutTerm {
   StringRef kind;
   int64_t id;
-  ArrayAttr coefficient;
+  BatchCoefficient coefficient;
   int64_t divisor = 0;
 };
 struct BatchLayoutPlan {
@@ -23,9 +23,8 @@ struct BatchLayoutPlan {
   int gridAxis = -1;
   SmallVector<int64_t> localAxes, shape;
   int64_t tileExtent = 0, origin = 0;
-  // Uniform integer expressions, independent of all program/local coordinates.
-  // Attributes remain valid until the owning MLIRContext is destroyed.
-  ArrayAttr elementOrigin, elementStride;
+  BatchCoefficient elementOrigin;
+  std::optional<BatchCoefficient> elementStride;
   bool symbolic = false;
   bool linearMemoryView = false;
   SmallVector<BatchLayoutTerm> restTerms;
@@ -47,7 +46,7 @@ struct BatchLayoutResult {
   struct Projection {
     SmallVector<int64_t> shape;
     SmallVector<ArrayAttr, 0> checks;
-    ArrayAttr byteBase, byteOffset;
+    ArrayAttr stride, byteBase, byteOffset;
   };
   std::optional<Projection> projection;
 };

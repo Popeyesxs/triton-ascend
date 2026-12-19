@@ -94,7 +94,7 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
         c.parameters.emplace(symbols[pos], weight);
     if (!index)
       result.offset = std::move(c);
-    else if (!parameter || !c.isZero())
+    else if (!parameter || !c.is(0))
       result.terms.emplace(dims[index - 1], std::move(c));
   };
   if (failed(graph::extractLinearCoefficients(term->value, dims.size(),

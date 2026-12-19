@@ -29,25 +29,6 @@ const BatchAffineForm *lookup(Forms &forms, ArrayAttr e,
 }
 using E = ArrayAttr;
 using Key = BatchAffineForm::Key;
-using Coefficient = BatchAffineForm::Coefficient;
-E asGuard(MLIRContext *ctx, const Coefficient &c) {
-  E result = guard::leaf(ctx, "const", c.constant, 64);
-  for (const auto &[atom, coefficient] : c.parameters) {
-    auto [id, bits] = atom;
-    E term = guard::leaf(ctx, "arg", id, bits);
-    if (bits != 64)
-      term = guard::extend("extsi", 64, term, bits);
-    if (coefficient != 1)
-      term = guard::arithmetic("muli", 64, term,
-                               guard::leaf(ctx, "const", coefficient, 64));
-    if (guard::op(result) == "const" && guard::number(result) == 0)
-      result = term;
-    else
-      result = guard::arithmetic("addi", 64, result, term);
-  }
-  return result;
-}
-
 // Block-pointer boundary checks include x >= 0, represented by -1 < x.
 // Program ids and local coordinates are nonnegative. Remove this predicate
 // from layout matching only when exact affine algebra proves it redundant.
@@ -178,9 +159,6 @@ const char *planElementLayout(const BatchFacts::Access &fact,
   if (!origin || !stride)
     return "NON_ELEMENT_ALIGNED_LAYOUT";
   plan.symbolic = address.symbolic();
-  plan.elementOrigin = asGuard(plan.upper.getContext(), *origin);
-  plan.elementStride = asGuard(plan.upper.getContext(), *stride);
-
   bool leading = llvm::all_of(llvm::enumerate(plan.localAxes), [](auto item) {
     return item.value() == static_cast<int64_t>(item.index());
   });
@@ -192,10 +170,11 @@ const char *planElementLayout(const BatchFacts::Access &fact,
       plan.localAxes == SmallVector<int64_t>{0} &&
       llvm::any_of(address.terms, [&](const auto &term) {
         auto [kind, id, divisor] = term.first;
-        return kind == "pid" && id != plan.gridAxis && !term.second.isZero();
+        return kind == "pid" && id != plan.gridAxis && !term.second.is(0);
       });
-  bool contiguous = (column || rowVector) && stride->parameters.empty() &&
-                    stride->constant == 1;
+  plan.elementOrigin = std::move(*origin);
+  plan.elementStride = std::move(stride);
+  bool contiguous = (column || rowVector) && plan.elementStride->is(1);
   if (plan.symbolic && !leading && !contiguous)
     return "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
 
@@ -204,12 +183,12 @@ const char *planElementLayout(const BatchFacts::Access &fact,
     return n < 0 ? -__int128(n) : __int128(n);
   };
   __int128 maxCoordinate = (__int128(INT32_MAX) + factor) * plan.tileExtent;
-  __int128 magnitude =
-      maxCoordinate * stride->constant + magnitudeOf(origin->constant);
+  __int128 magnitude = maxCoordinate * plan.elementStride->constant +
+                       magnitudeOf(plan.elementOrigin.constant);
   bool simple = (leading || column) && fact.shape.size() <= 3;
   for (const auto &[key, coefficient] : address.terms) {
     auto [kind, id, divisor] = key;
-    if (coefficient.isZero() || key == Key{"pid", plan.gridAxis, 0} ||
+    if (coefficient.is(0) || key == Key{"pid", plan.gridAxis, 0} ||
         (kind == "coord" && llvm::is_contained(plan.localAxes, id)))
       continue;
     auto scaled = coefficient.divide(fact.bytes);
@@ -225,9 +204,8 @@ const char *planElementLayout(const BatchFacts::Access &fact,
          (!contiguous && !scaled->parameters.empty())))
       simple = false;
     plan.symbolic |= division;
-    plan.restTerms.push_back(
-        {kind, id, asGuard(plan.upper.getContext(), *scaled), divisor});
     magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
+    plan.restTerms.push_back({kind, id, std::move(*scaled), divisor});
   }
   // Preserve the original emission order independently of tag spelling.
   // The map already orders equal kinds by axis and divisor.
@@ -345,6 +323,24 @@ initialBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans) {
     results.push_back({plan.accessID, plan.action, plan.reason, false, {}});
   return results;
 }
+// Unmaterialized plans still report their candidate stride.
+static ArrayAttr reportStride(const BatchLayoutPlan &plan,
+                              const BatchLayoutResult &result) {
+  if (result.projection)
+    return result.projection->stride;
+  if (!plan.elementStride)
+    return {};
+  auto *ctx = plan.upper.getContext();
+  return plan.elementStride->emit(
+      [&](int64_t n) { return guard::leaf(ctx, "const", n, 64); },
+      [&](int64_t id, unsigned bits) {
+        return guard::wideArgument(ctx, id, bits);
+      },
+      [](StringRef name, E a, E b) {
+        return guard::arithmetic(name, 64, a, b);
+      });
+}
+
 std::string serializeBatchLayouts(ArrayRef<BatchLayoutPlan> plans) {
   return serializeBatchLayoutResults(plans, initialBatchLayoutResults(plans));
 }
@@ -379,7 +375,7 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
         {"expected_memory_form",
          result.rewritten ? "strided_block_candidate" : "semantic"},
         {"symbolic_stride", plan.symbolic},
-        {"element_stride", guardJSON(plan.elementStride)},
+        {"element_stride", guardJSON(reportStride(plan, result))},
         // A materialized view also needs absolute pointer bounds.
         {"proof_scope", plan.symbolic || result.projection
                             ? "original_and_layout_runtime_guard"
