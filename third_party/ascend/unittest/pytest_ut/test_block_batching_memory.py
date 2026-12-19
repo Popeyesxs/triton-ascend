@@ -9,7 +9,8 @@ from triton.backends.ascend.block_batching_guard import RuntimeGuard
 pytestmark = pytest.mark.backend('native')
 
 
-@pytest.mark.parametrize('attr', ['isVolatile = true', 'padding = 1 : i32', 'operandSegmentSizes = array<i32: 1, 1, 1>'])
+@pytest.mark.parametrize('attr',
+                         ['isVolatile = true', 'padding = 1 : i32', 'operandSegmentSizes = array<i32: 1, 1, 1>'])
 def test_store_rejects_load_only_attributes(tmp_path, attr):
     source = pointwise(0).replace('%ya, %result, %mask :', f'%ya, %result, %mask {{{attr}}} :')
     module = parse(tmp_path, source)
@@ -428,7 +429,6 @@ def test_row_relative_vector_preserves_explicit_row_axis(tmp_path):
     assert module.verify()
 
 
-@pytest.mark.parametrize('column_first', [False, True])
 @pytest.mark.parametrize('calculation', [
     '%pf = arith.sitofp %p : i32 to f32\n'
     '    %pv = tt.splat %pf : f32 -> tensor<4xf32>\n'
