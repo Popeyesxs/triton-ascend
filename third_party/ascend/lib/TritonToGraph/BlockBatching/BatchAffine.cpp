@@ -110,9 +110,32 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
         return {};
       (scale ? y : x) = literal(guard::number(operand));
     }
+    auto conflict = [&] {
+      return (x->dimension && y->dimension) || (x->symbol && y->symbol);
+    };
+    if (parameter && mul && conflict()) {
+      // A mixed operand can lose just its symbols or just its dimensions.
+      // Project only on a degree conflict, then erase proven-zero dependence
+      // before asking MLIR to construct the product.
+      auto zero = getAffineConstantExpr(0, ctx);
+      for (Term *t : {&*x, &*y}) {
+        auto form = project(t->value);
+        if (!form)
+          return {};
+        if (t->dimension && form->terms.empty()) {
+          t->value =
+              t->value.replaceDims(SmallVector<AffineExpr>(dims.size(), zero));
+          t->dimension = false;
+        }
+        if (t->symbol && !form->symbolic()) {
+          t->value = t->value.replaceSymbols(
+              SmallVector<AffineExpr>(symbols.size(), zero));
+          t->symbol = false;
+        }
+      }
+    }
     __int128 bound = mul ? x->bound * y->bound : x->bound + y->bound;
-    if (bound > INT64_MAX ||
-        (mul && ((x->dimension && y->dimension) || (x->symbol && y->symbol))))
+    if (bound > INT64_MAX || (mul && conflict()))
       return {};
     AffineExpr v = mul              ? x->value * y->value
                    : name == "subi" ? x->value - y->value

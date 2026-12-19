@@ -152,6 +152,21 @@ int main() {
   auto symbolic = prove(scaled, Profile::Parameter);
   assert(symbolic && symbolic->symbolic() && symbolic->terms.size() == 1);
   assert(!prove(scaled, Profile::Integer));
+  auto mixedSum = guard::arithmetic("addi", 64, pid, arg);
+  auto cancel = [&](ArrayAttr a, ArrayAttr b) {
+    return prove(mul(guard::arithmetic("subi", 64, mixedSum, a), b),
+                 Profile::Parameter);
+  };
+  for (auto reduced : {cancel(pid, pid), cancel(arg, arg)}) {
+    assert(reduced && reduced->offset.is(0) && reduced->terms.size() == 1);
+    assert(reduced->lookup({"pid", 0, 0}) == symbolic->lookup({"pid", 0, 0}));
+  }
+  assert(!cancel(pid, arg) && !cancel(arg, pid));
+  auto biased = guard::arithmetic("addi", 64, scaled, arg);
+  auto onlyArg = guard::arithmetic("subi", 64, biased, scaled);
+  assert(prove(mul(onlyArg, pid), Profile::Parameter)->terms ==
+         symbolic->terms);
+  assert(!prove(mul(onlyArg, arg), Profile::Parameter));
   assert(!prove(guard::arithmetic("muli", 64, arg, arg), Profile::Parameter));
   assert(!prove(guard::leaf(&context, "arg", 1, 16), Profile::Parameter));
   assert(prove(guard::leaf(&context, "arg", 1, 16), Profile::Integer));
