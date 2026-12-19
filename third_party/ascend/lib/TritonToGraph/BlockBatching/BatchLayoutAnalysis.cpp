@@ -138,7 +138,7 @@ const char *planElementLayout(const BatchFacts::Access &fact,
                               const BatchCoefficient &byteStride,
                               SmallVector<E> masks, int64_t factor,
                               int64_t total, BatchLayoutPlan &plan) {
-  plan.maskClass = "linear_prefix";
+  plan.maskClass = BatchLayoutPlan::LinearPrefix;
   auto origin = address.offset.divide(fact.bytes);
   auto stride = byteStride.divide(fact.bytes);
   if (!origin || !stride)
@@ -250,7 +250,7 @@ const char *planAccess(Forms &directions, Forms &addresses,
     }
   }
   if (!(offsetUses.programs & bit)) {
-    plan.maskClass = "shared";
+    plan.maskClass = BatchLayoutPlan::Shared;
     return "SHARED_ACCESS";
   }
   if (unknown)
@@ -258,7 +258,7 @@ const char *planAccess(Forms &directions, Forms &addresses,
   if (bound == predicates.end()) {
     if (ir.uses(mask).programs & bit)
       return "DIRECTION_UNPROVEN";
-    plan.maskClass = "independent_axes";
+    plan.maskClass = BatchLayoutPlan::Independent;
     return "ALREADY_STRUCTURED";
   }
   int64_t total;
@@ -344,30 +344,24 @@ SmallVector<BatchLayoutPlan, 0> BatchLayoutPlanner::plan(int axis,
   }
   return plans;
 }
-SmallVector<BatchLayoutResult, 0>
-initialBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans) {
-  SmallVector<BatchLayoutResult, 0> results;
-  for (const auto &plan : plans)
-    results.push_back({plan.accessID, plan.action, plan.reason, {}});
-  return results;
-}
-std::string serializeBatchLayouts(ArrayRef<BatchLayoutPlan> plans) {
-  return serializeBatchLayoutResults(plans, initialBatchLayoutResults(plans));
-}
-std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
-                                        ArrayRef<BatchLayoutResult> results) {
+std::string serializeBatchLayouts(ArrayRef<BatchLayoutPlan> plans,
+                                  ArrayRef<BatchLayoutResult> results) {
+  static constexpr StringLiteral masks[] = {
+      "unknown", "shared", "independent_axes", "linear_prefix"};
   llvm::json::Array rows;
-  for (auto [plan, result] : llvm::zip_equal(plans, results)) {
+  for (const auto &plan : plans) {
     using Array = llvm::json::Array;
-    bool rewritten = result.projection.has_value();
+    auto *outcome = results.empty() ? nullptr : &results[plan.accessID];
+    bool rewritten = outcome && outcome->projection;
+    bool refused = outcome && !outcome->refusal.empty();
+    auto action = refused ? BatchLayoutPlan::Keep : plan.action;
     auto effectiveShape = llvm::make_filter_range(
         plan.shape, [](int64_t extent) { return extent != 1; });
     rows.push_back(llvm::json::Object{
         {"access_id", plan.accessID},
-        {"action", result.action == BatchLayoutPlan::Keep ? "Keep"
-                   : result.action == BatchLayoutPlan::MemoryView
-                       ? "MemoryView"
-                       : "PointwiseRegion"},
+        {"action", action == BatchLayoutPlan::Keep         ? "Keep"
+                   : action == BatchLayoutPlan::MemoryView ? "MemoryView"
+                                                           : "PointwiseRegion"},
         {"selected_grid_axis", plan.gridAxis},
         {"local_axes", Array(plan.localAxes)},
         {"original_shape", Array(plan.shape)},
@@ -375,12 +369,12 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
         {"control_flow_independent", plan.controlFlowIndependent},
         {"tile_extent", plan.tileExtent},
         {"origin", plan.origin},
-        {"reason", result.reason},
-        {"mask_class", plan.maskClass},
+        {"reason", refused ? outcome->refusal : plan.reason},
+        {"mask_class", masks[plan.maskClass]},
         {"source_location", plan.location},
         {"rewritten", rewritten},
         {"bridge", !rewritten ? "not_applied"
-                   : result.action == BatchLayoutPlan::PointwiseRegion
+                   : action == BatchLayoutPlan::PointwiseRegion
                        ? "direct_pointwise"
                        : "ordered_view"},
         {"expected_memory_form",
@@ -397,8 +391,8 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
          plan.action != BatchLayoutPlan::Keep && plan.linearMemoryView},
         {"element_stride", guardJSON(*plan.projection, plan.elementStride)},
         // A materialized view also needs absolute pointer bounds.
-        {"proof_scope", result.projection ? "original_and_layout_runtime_guard"
-                                          : "existing_guard_no_wrap"}});
+        {"proof_scope", rewritten ? "original_and_layout_runtime_guard"
+                                  : "existing_guard_no_wrap"}});
   }
   return llvm::formatv("{0}",
                        llvm::json::Value(llvm::json::Object{

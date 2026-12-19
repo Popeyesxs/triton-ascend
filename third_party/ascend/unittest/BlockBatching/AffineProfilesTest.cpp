@@ -153,7 +153,9 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   assert(plans[3].action == BatchLayoutPlan::Keep);
   assert(plans[4].reason == "MASK_NOT_INTERVAL_OR_RECTANGLE");
   assert(plans[5].reason == "MULTI_AXIS_PROVENANCE_UNPROVEN");
-  assert(planner.plan(1, 2).front().reason == "SHARED_ACCESS");
+  auto shared = planner.plan(1, 2);
+  assert(shared.front().reason == "SHARED_ACCESS" &&
+         shared.front().maskClass == BatchLayoutPlan::Shared);
   assert(planner.plan(0, 1 << 20).front().reason == "ANALYSIS_BUDGET_EXCEEDED");
 }
 

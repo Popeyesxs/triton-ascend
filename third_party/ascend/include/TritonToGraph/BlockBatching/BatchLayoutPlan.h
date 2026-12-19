@@ -5,12 +5,6 @@
 #include "TritonToGraph/BlockBatching/BatchFacts.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutFacts.h"
 namespace mlir::triton::cfg {
-SmallVector<BatchLayoutResult, 0>
-initialBatchLayoutResults(llvm::ArrayRef<BatchLayoutPlan> plans);
-std::string
-serializeBatchLayoutResults(llvm::ArrayRef<BatchLayoutPlan> plans,
-                            llvm::ArrayRef<BatchLayoutResult> results);
-
 // Prepare once per source. Axis selection only consumes immutable facts.
 class BatchLayoutPlanner {
   struct Input {
@@ -28,6 +22,7 @@ public:
   explicit BatchLayoutPlanner(const BatchFacts &facts);
   SmallVector<BatchLayoutPlan, 0> plan(int axis, int64_t factor);
 };
-std::string serializeBatchLayouts(llvm::ArrayRef<BatchLayoutPlan> plans);
+std::string serializeBatchLayouts(ArrayRef<BatchLayoutPlan> plans,
+                                  ArrayRef<BatchLayoutResult> results = {});
 } // namespace mlir::triton::cfg
 #endif

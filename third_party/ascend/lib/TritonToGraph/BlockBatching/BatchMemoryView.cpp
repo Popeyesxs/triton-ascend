@@ -296,7 +296,7 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
   bool columnRegion = false;
   for (auto [id, op] : llvm::enumerate(accesses)) {
     if (!isa_and_nonnull<triton::LoadOp, triton::StoreOp>(op) ||
-        plans[id].accessID != id || results[id].accessID != id)
+        plans[id].accessID != id)
       return function.emitError("invalid memory view access mapping");
     columnRegion |= plans[id].linearMemoryView &&
                     plans[id].action == BatchLayoutPlan::PointwiseRegion;
@@ -305,28 +305,21 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
   BatchMemoryRewriter edit(function, originalArgCount);
   edit.iterationLanes = scope.iterationLanes;
   edit.projection = &batch.facts().projection();
-  if (columnRegion &&
-      !edit.proveClosedRegion(plans, accesses, batch.factor())) {
-    for (auto &result : results)
-      if (result.action == BatchLayoutPlan::PointwiseRegion) {
-        result.action = BatchLayoutPlan::Keep;
-        result.reason = "EXPENSIVE_LAYOUT_BRIDGE";
-      }
-    columnRegion = false;
-  }
+  bool closed =
+      columnRegion && edit.proveClosedRegion(plans, accesses, batch.factor());
   // Each access may decline only before its first insertion. A hard failure
   // aborts the enclosing candidate, including mutations to earlier accesses.
   for (auto [plan, result, op] : llvm::zip_equal(plans, results, accesses)) {
-    bool materialize = result.action == BatchLayoutPlan::PointwiseRegion
-                           ? columnRegion
-                           : result.action == BatchLayoutPlan::MemoryView &&
-                                 plan.canMaterialize();
-    if (!materialize)
+    if (plan.action == BatchLayoutPlan::PointwiseRegion && !closed) {
+      if (columnRegion)
+        result.refusal = "EXPENSIVE_LAYOUT_BRIDGE";
       continue;
-    if (failed(edit.rewriteMemoryView(op, batch, plan, result, group)))
+    }
+    if (plan.action != BatchLayoutPlan::Keep && plan.canMaterialize() &&
+        failed(edit.rewriteMemoryView(op, batch, plan, result, group)))
       return failure();
   }
-  return columnRegion ? edit.eraseColumnSources() : success();
+  return closed ? edit.eraseColumnSources() : success();
 }
 
 LogicalResult
@@ -344,14 +337,10 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
   for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
        loop = loop->getParentOfType<scf::ForOp>())
     enclosing.push_back(loop);
-  if (enclosing.size() != fact.loopIDs.size()) {
-    result.action = BatchLayoutPlan::Keep;
-    result.reason = "LOOP_NESTING_MISMATCH";
-    return success();
-  }
-  if (!plan.loopUnitsMatch) {
-    result.action = BatchLayoutPlan::Keep;
-    result.reason = "LOOP_MASK_UNIT_MISMATCH";
+  bool mismatch = enclosing.size() != fact.loopIDs.size();
+  if (mismatch || !plan.loopUnitsMatch) {
+    result.refusal =
+        mismatch ? "LOOP_NESTING_MISMATCH" : "LOOP_MASK_UNIT_MISMATCH";
     return success();
   }
   // Both endpoints can fit i32 even when their difference does not.

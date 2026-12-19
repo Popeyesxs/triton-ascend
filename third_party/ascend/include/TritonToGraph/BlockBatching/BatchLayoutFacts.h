@@ -38,16 +38,17 @@ struct BatchLayoutPlan {
   SmallVector<std::pair<Value, int64_t>, 0> maskInductions;
   bool loopUnitsMatch = true;
   SmallVector<Value> residualMasks;
-  std::string reason = "DIRECTION_UNPROVEN", maskClass = "unknown";
+  enum MaskClass { Unknown, Shared, Independent, LinearPrefix };
+  MaskClass maskClass = Unknown;
+  StringRef reason = "DIRECTION_UNPROVEN";
   std::string location;
   Value upper;
   bool controlFlowIndependent = false;
 };
-// The accepted plan owns its proof. An attempt records only its outcome.
+// Results occupy the same immutable access slots as the accepted plan.
+// Only a refused view overrides the planned action and reason.
 struct BatchLayoutResult {
-  unsigned accessID;
-  BatchLayoutPlan::Action action;
-  std::string reason;
+  StringRef refusal;
   // The enclosing plan owns the projected block, independently of the source.
   struct Projection {
     SmallVector<Value, 0> checks;

@@ -621,10 +621,8 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
       !report.operations.count("tt.dot") && !layouts.empty() &&
       llvm::all_of(layouts, [&](const BatchLayoutPlan &layout) {
         const auto &fact = workspace.facts->accesses()[layout.accessID];
-        return layout.action == BatchLayoutPlan::Keep &&
-               layout.reason == "ALREADY_STRUCTURED" &&
-               layout.maskClass == "independent_axes" && !fact.deviceAddress &&
-               !fact.isVolatile && !fact.shape.empty() &&
+        return layout.maskClass == BatchLayoutPlan::Independent &&
+               !fact.deviceAddress && !fact.isVolatile && !fact.shape.empty() &&
                llvm::count_if(fact.shape,
                               [](int64_t size) { return size != 1; }) <= 1 &&
                fact.loopIDs.size() == 1 &&
@@ -708,7 +706,7 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
     return failure();
   if (!request.cv && failed(markBatchEffects(workspace.semanticAccesses)))
     return module.emitError("missing generated VV effect"), failure();
-  auto layoutResults = initialBatchLayoutResults(plan->layouts());
+  SmallVector<BatchLayoutResult, 0> layoutResults(plan->layouts().size());
   if (!request.semanticOnly &&
       failed(BatchMemoryRewriter::rewriteViews(
           function, workspace, *plan, layoutResults, group, originalArgCount)))

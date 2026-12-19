@@ -126,12 +126,10 @@ BatchRewriteFinalizer::encodeGuard(const BatchPlan &plan,
                              plan.factor(), extensions, layouts);
   auto &object = *wire.getAsObject();
   llvm::json::Array layoutChecks;
-  for (const auto &layout : layouts) {
-    const auto &planned = plan.layouts()[layout.accessID];
-    if (layout.projection)
+  for (auto [planned, result] : llvm::zip_equal(plan.layouts(), layouts))
+    if (result.projection)
       layoutChecks.push_back(
-          layoutRuntimeGuard(plan, planned, *layout.projection));
-  }
+          layoutRuntimeGuard(plan, planned, *result.projection));
   if (plan.preservesGrid())
     object["loop_schedule"] =
         llvm::json::Object{{"version", 1},

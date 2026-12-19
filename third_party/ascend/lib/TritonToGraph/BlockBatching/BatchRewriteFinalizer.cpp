@@ -37,14 +37,11 @@ LogicalResult BatchRewriteFinalizer::publish(
     return fail("invalid finalized batch strategy");
   if (layouts.size() != plan->layouts().size())
     return fail("incomplete finalized batch layouts");
-  for (auto [id, layout] : llvm::enumerate(layouts)) {
-    auto planned = plan->layouts()[id].action;
-    if (layout.accessID != id ||
-        (layout.action != planned && layout.action != BatchLayoutPlan::Keep) ||
-        (layout.projection && (layout.action == BatchLayoutPlan::Keep ||
-                               !plan->layouts()[id].canMaterialize())))
+  for (auto [planned, result] : llvm::zip_equal(plan->layouts(), layouts))
+    if (result.projection &&
+        (!result.refusal.empty() || planned.action == BatchLayoutPlan::Keep ||
+         !planned.canMaterialize()))
       return fail("invalid finalized batch layout outcome");
-  }
   triton::FuncOp function;
   for (auto candidate : module.getOps<triton::FuncOp>())
     if (candidate.isPublic()) {
@@ -106,7 +103,7 @@ LogicalResult BatchRewriteFinalizer::publish(
   }
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");
-  report.layoutJSON = serializeBatchLayoutResults(plan->layouts(), layouts);
+  report.layoutJSON = serializeBatchLayouts(plan->layouts(), layouts);
   report.guardJSON = encodeGuard(*plan, layouts, extensions);
   report.status = "REWRITTEN";
   report.reason.clear();
