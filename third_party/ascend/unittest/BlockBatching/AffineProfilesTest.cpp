@@ -9,28 +9,10 @@ using namespace mlir::triton::cfg;
 using mlir::ArrayAttr;
 using Profile = BatchAffineForm::Profile;
 
-// The reusable coefficient accepts arbitrary symbols and a caller-chosen cap.
 static void checkCoefficients() {
-  using C = mlir::triton::graph::AffineCoefficient<unsigned, 1>;
-  C stride{6, {{7, -4}}}, half{3, {{7, -2}}};
+  BatchCoefficient stride{6, {{{7, 32}, -4}}};
+  BatchCoefficient half{3, {{{7, 32}, -2}}};
   assert(stride.divide(2) == half && !stride.divide(3) && !stride.divide(0));
-  assert(half.multiply(C{2, {}}) == stride && !half.multiply(half));
-  assert(stride.addScaled(half, -2) && stride.isZero());
-  C alias = half;
-  assert(alias.addScaled(alias, -1) && alias.isZero());
-  assert(!half.addScaled(C{0, {{8, 1}}}, 1));
-  C large{0, {{7, INT64_MAX}}};
-  assert(!large.multiply(C{2, {}}));
-
-  using Form = mlir::triton::graph::AffineForm<char, C>;
-  Form x{{1, {}}, {{'x', {2, {}}}}};
-  Form scale{{0, {{7, 3}}}, {}};
-  assert(scale.multiply(x, true) && scale.symbolic());
-  assert(scale.offset.parameters.at(7) == 3);
-  assert(scale.terms.at('x').parameters.at(7) == 6);
-  assert(!x.multiply(x, true));
-  assert(x.addScaled(x, -1, false) && x.terms.at('x').isZero());
-  assert(x.multiply(Form{}, true) && x.terms.empty());
 }
 
 static void checkLoopDistributions(mlir::MLIRContext &context) {
@@ -124,7 +106,7 @@ int main() {
   assert(!normalizeBatchAccessOnLogicalAxis(iv, loop));
   auto prove = [](ArrayAttr expr, Profile profile) {
     unsigned budget = 256;
-    return BatchAffineForm::fromExpr(expr, budget, kAddressLeaves, profile, 0);
+    return BatchAffineForm::fromExpr(expr, budget, kAddressLeaves, profile);
   };
   // At zero weight, integer loop proofs still observe the key. Parameter
   // layout proofs cancel it before multiplying sparse coordinate expressions.
@@ -153,14 +135,24 @@ int main() {
   // contract.
   assert(prove(quotient, Profile::Integer)->terms.count({"pid_div", 1, 0}) ==
          1);
-  assert(
-      !prove(guard::leaf(&context, "pid_div", 0, 32, 4), Profile::Parameter));
+  // Axis legality belongs to the planner, before mathematical cancellation.
+  auto split = guard::leaf(&context, "pid_div", 0, 32, 4);
+  auto cancelled = guard::arithmetic("subi", 32, split, split);
+  assert(guard::contains(cancelled, "pid_div", 0));
+  assert(prove(cancelled, Profile::Parameter)->terms.empty());
+  auto pitch = guard::arithmetic("addi", 64, arg, value(3));
+  auto product = guard::arithmetic(
+      "muli", 64, pitch, guard::arithmetic("addi", 64, pid, value(4)));
+  auto affine = prove(product, Profile::Parameter);
+  assert(affine && affine->offset.constant == 12);
+  assert(affine->offset.parameters.at({1, 32}) == 4);
+  auto &coefficient = affine->lookup({"pid", 0, 0});
+  assert(coefficient.constant == 3 && coefficient.parameters.at({1, 32}) == 1);
   assert(
       !prove(guard::leaf(&context, "pid_rem", 1, 32, 0), Profile::Parameter));
   for (auto profile : {Profile::Integer, Profile::Parameter}) {
     unsigned budget = 2;
-    assert(
-        !BatchAffineForm::fromExpr(sub, budget, kBatchLoopLeaves, profile, 0));
+    assert(!BatchAffineForm::fromExpr(sub, budget, kBatchLoopLeaves, profile));
     assert(budget == 0);
     assert(!prove(guard::arithmetic("subi", 64, value(-1), value(INT64_MIN)),
                   profile));

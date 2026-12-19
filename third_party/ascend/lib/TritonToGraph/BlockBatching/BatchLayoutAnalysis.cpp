@@ -4,6 +4,7 @@
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchLoopSchedule.h"
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
+#include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
@@ -11,14 +12,29 @@
 #include <utility>
 namespace mlir::triton::cfg {
 namespace {
+using Forms = DenseMap<ArrayAttr, std::optional<BatchAffineForm>>;
+const BatchAffineForm *lookup(Forms &forms, ArrayAttr e,
+                              BatchAffineForm::Profile profile) {
+  auto [it, fresh] = forms.try_emplace(e);
+  if (fresh) {
+    bool address = profile == BatchAffineForm::Profile::Parameter;
+    unsigned budget = address ? 512 : 256;
+    it->second = BatchAffineForm::fromExpr(
+        e, budget,
+        address ? ArrayRef<StringLiteral>(kAddressLeaves)
+                : ArrayRef<StringLiteral>(kBatchLoopLeaves),
+        profile);
+  }
+  return it->second ? &*it->second : nullptr;
+}
 using E = ArrayAttr;
 using Key = BatchAffineForm::Key;
 using Coefficient = BatchAffineForm::Coefficient;
 E asGuard(MLIRContext *ctx, const Coefficient &c) {
   E result = guard::leaf(ctx, "const", c.constant, 64);
   for (const auto &[atom, coefficient] : c.parameters) {
-    auto [kind, id, bits] = atom;
-    E term = guard::leaf(ctx, kind, id, bits);
+    auto [id, bits] = atom;
+    E term = guard::leaf(ctx, "arg", id, bits);
     if (bits != 64)
       term = guard::extend("extsi", 64, term, bits);
     if (coefficient != 1)
@@ -44,7 +60,7 @@ bool redundantNonnegativeBound(E predicate) {
   unsigned budget = 256;
   auto form = BatchAffineForm::fromExpr(guard::input(predicate, 1), budget,
                                         {"pid", "coord", "grid"},
-                                        BatchAffineForm::Profile::Integer, -1);
+                                        BatchAffineForm::Profile::Integer);
   return form && form->offset.constant >= 0 &&
          llvm::all_of(form->terms, [](const auto &term) {
            return term.second.constant >= 0;
@@ -84,17 +100,15 @@ bool rangeGroup(E e, ArrayRef<int64_t> axes) {
 // A bound on a coordinate, before byte scaling, associates that coordinate's
 // local projections with the selected program direction. It excludes all
 // other program directions, even if their strides happen to be equal.
-bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
-                          BatchLayoutPlan &plan,
+bool bindProgramDirection(Forms &directions, E predicate,
+                          const BatchFacts::Access &fact, BatchLayoutPlan &plan,
                           SmallVectorImpl<int64_t> &weights) {
   if (guard::op(predicate) != "slt" ||
       guard::contains(guard::input(predicate, 1), "coord") ||
       guard::contains(guard::input(predicate, 1), "pid"))
     return false;
-  unsigned budget = 256;
-  auto form = BatchAffineForm::fromExpr(guard::input(predicate), budget,
-                                        kBatchLoopLeaves,
-                                        BatchAffineForm::Profile::Integer, -1);
+  auto *form = lookup(directions, guard::input(predicate),
+                      BatchAffineForm::Profile::Integer);
   if (!form)
     return false;
   SmallVector<int64_t> axes;
@@ -114,15 +128,20 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
   if (axes.empty())
     return false;
   int64_t extent = 1;
-  for (int64_t axis : llvm::reverse(axes)) {
-    weights.push_back(extent);
+  SmallVector<int64_t> shape;
+  for (int64_t axis : axes) {
     if (axis < 0 || axis >= static_cast<int64_t>(fact.shape.size()) ||
-        form->terms[{"coord", axis, 0}].constant != extent ||
         fact.shape[axis] <= 0 ||
         llvm::MulOverflow(extent, fact.shape[axis], extent))
       return false;
+    shape.push_back(fact.shape[axis]);
   }
-  if (form->terms[{"pid", plan.gridAxis, 0}].constant != extent)
+  auto strides = mlir::computeStrides(shape);
+  weights.assign(strides.begin(), strides.end());
+  for (auto [axis, weight] : llvm::zip_equal(axes, weights))
+    if (form->lookup({"coord", axis, 0}).constant != weight)
+      return false;
+  if (form->lookup({"pid", plan.gridAxis, 0}).constant != extent)
     return false;
   plan.localAxes = std::move(axes);
   plan.tileExtent = extent;
@@ -132,17 +151,15 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
 }
 // The last local dimension sets the byte stride. Every other local
 // dimension and the grid axis must continue that same mixed-radix chain.
-bool hasStrideChain(BatchAffineForm &address, const BatchLayoutPlan &plan,
+bool hasStrideChain(const BatchAffineForm &address, const BatchLayoutPlan &plan,
                     ArrayRef<int64_t> weights) {
-  const auto &stride = address.terms[{"coord", plan.localAxes.back(), 0}];
+  const auto &stride = address.lookup({"coord", plan.localAxes.back(), 0});
   if (stride.parameters.empty() && stride.constant <= 0)
     return false;
   auto matches = [&](Key key, int64_t weight) {
-    auto expected = stride.multiply(Coefficient{weight, {}});
-    return expected && address.terms[key] == *expected;
+    return address.lookup(key).divide(weight) == stride;
   };
-  for (auto [local, weight] :
-       llvm::zip_equal(llvm::reverse(plan.localAxes), weights))
+  for (auto [local, weight] : llvm::zip_equal(plan.localAxes, weights))
     if (!matches({"coord", local, 0}, weight))
       return false;
   return matches({"pid", plan.gridAxis, 0}, plan.tileExtent);
@@ -151,12 +168,13 @@ bool hasStrideChain(BatchAffineForm &address, const BatchLayoutPlan &plan,
 // Only after the direction and stride checks can byte coefficients become
 // element offsets. Preserve the reason, action and partial proof on refusal.
 const char *planElementLayout(const BatchFacts::Access &fact,
-                              BatchAffineForm &address, SmallVector<E> masks,
-                              int64_t factor, BatchLayoutPlan &plan) {
+                              const BatchAffineForm &address,
+                              SmallVector<E> masks, int64_t factor,
+                              BatchLayoutPlan &plan) {
   plan.maskClass = "linear_prefix";
   auto origin = address.offset.divide(fact.bytes);
   auto stride =
-      address.terms[{"coord", plan.localAxes.back(), 0}].divide(fact.bytes);
+      address.lookup({"coord", plan.localAxes.back(), 0}).divide(fact.bytes);
   if (!origin || !stride)
     return "NON_ELEMENT_ALIGNED_LAYOUT";
   plan.symbolic = address.symbolic();
@@ -233,7 +251,8 @@ const char *planElementLayout(const BatchFacts::Access &fact,
                        : "PROVEN_DIRECTION_AND_STRIDE_CHAIN";
 }
 
-const char *planAccess(const BatchFacts::Access &fact, E offset, E mask,
+const char *planAccess(Forms &directions, Forms &addresses,
+                       const BatchFacts::Access &fact, E offset, E mask,
                        ArrayRef<E> predicates, int64_t factor,
                        BatchLayoutPlan &plan) {
   const int axis = plan.gridAxis;
@@ -244,7 +263,7 @@ const char *planAccess(const BatchFacts::Access &fact, E offset, E mask,
     unknown |= guard::op(predicate) == "unknown";
     if (guard::contains(predicate, "pid", axis)) {
       if (bound != predicates.end() ||
-          !bindProgramDirection(predicate, fact, plan, weights))
+          !bindProgramDirection(directions, predicate, fact, plan, weights))
         unknown = true;
       else
         bound = &predicate;
@@ -269,11 +288,13 @@ const char *planAccess(const BatchFacts::Access &fact, E offset, E mask,
   if (plan.localAxes.size() > 1 &&
       !rangeGroup(guard::input(*bound), plan.localAxes))
     return "MULTI_AXIS_PROVENANCE_UNPROVEN";
-  unsigned budget = 512;
-  auto address =
-      BatchAffineForm::fromExpr(offset, budget, kAddressLeaves,
-                                BatchAffineForm::Profile::Parameter, axis);
-  if (!address || !hasStrideChain(*address, plan, weights))
+  // Reject selected-axis splits before cancellation, independently of the
+  // shared mathematical decomposition.
+  auto *address =
+      lookup(addresses, offset, BatchAffineForm::Profile::Parameter);
+  if (!address || guard::contains(offset, "pid_div", axis) ||
+      guard::contains(offset, "pid_rem", axis) ||
+      !hasStrideChain(*address, plan, weights))
     return "STRIDE_CHAIN_UNPROVEN";
 
   // Remove only the exact bound consumed by the direction proof. A second
@@ -301,7 +322,7 @@ BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts) {
 }
 
 SmallVector<BatchLayoutPlan, 0> BatchLayoutPlanner::plan(int axis,
-                                                         int64_t factor) const {
+                                                         int64_t factor) {
   SmallVector<BatchLayoutPlan, 0> plans;
   plans.reserve(inputs.size());
   for (auto [id, input] : llvm::enumerate(inputs)) {
@@ -309,10 +330,11 @@ SmallVector<BatchLayoutPlan, 0> BatchLayoutPlanner::plan(int axis,
     plan.accessID = id;
     plan.gridAxis = axis;
     plan.shape = input.fact.shape;
-    plan.reason = !input.fact.loopIDs.empty() && !input.offset
-                      ? "LOOP_ORIGIN_UNPROVEN"
-                      : planAccess(input.fact, input.offset, input.mask,
-                                   input.predicates, factor, plan);
+    plan.reason =
+        !input.fact.loopIDs.empty() && !input.offset
+            ? "LOOP_ORIGIN_UNPROVEN"
+            : planAccess(directions, addresses, input.fact, input.offset,
+                         input.mask, input.predicates, factor, plan);
   }
   return plans;
 }

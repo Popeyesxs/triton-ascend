@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_PLAN_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_PLAN_H
+#include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "TritonToGraph/BlockBatching/BatchFacts.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutFacts.h"
 namespace mlir::triton::cfg {
@@ -18,10 +19,12 @@ class BatchLayoutPlanner {
     SmallVector<ArrayAttr> predicates;
   };
   SmallVector<Input, 0> inputs;
+  // Per planner, keyed by the full projection, widths and range provenance.
+  DenseMap<ArrayAttr, std::optional<BatchAffineForm>> directions, addresses;
 
 public:
   explicit BatchLayoutPlanner(const BatchFacts &facts);
-  SmallVector<BatchLayoutPlan, 0> plan(int axis, int64_t factor) const;
+  SmallVector<BatchLayoutPlan, 0> plan(int axis, int64_t factor);
 };
 std::string serializeBatchLayouts(llvm::ArrayRef<BatchLayoutPlan> plans);
 } // namespace mlir::triton::cfg

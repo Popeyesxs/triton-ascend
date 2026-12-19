@@ -94,8 +94,8 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
   unsigned budget = kBudget;
   auto soleCoefficient = [&](ArrayAttr e,
                              StringRef kind) -> std::optional<int64_t> {
-    auto form = BatchAffineForm::fromExpr(
-        e, budget, kBatchLoopLeaves, BatchAffineForm::Profile::Integer, -1);
+    auto form = BatchAffineForm::fromExpr(e, budget, kBatchLoopLeaves,
+                                          BatchAffineForm::Profile::Integer);
     if (!form || !form->offset.isZero() || form->terms.size() != 1)
       return std::nullopt;
     const auto &[key, coefficient] = *form->terms.begin();
