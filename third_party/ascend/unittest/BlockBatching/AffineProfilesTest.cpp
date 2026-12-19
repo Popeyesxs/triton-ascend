@@ -214,6 +214,15 @@ int main() {
   assert(pid != next.input(K::Program, 0));
   assert(ir.input(K::Coordinate, 1, 32, 8) !=
          ir.input(K::Coordinate, 1, 32, 16));
+  auto x = ir.input(K::Coordinate, 0, 32, 16);
+  auto y = ir.input(K::Coordinate, 1, 32, 16);
+  auto both = ir.range(0, ir.make<arith::AddIOp>(x, y));
+  assert(ir.uses(both).group == 3);
+  assert(ir.uses(ir.make<arith::SubIOp>(both, both)).group == 3);
+  assert(ir.uses(ir.make<arith::SubIOp>(both, x)).group == 0);
+  assert(ir.uses(ir.make<arith::AddIOp>(y, both)).group == 0);
+  assert(ir.binding(ir.input(K::Argument, 1, 64)).id == 1 &&
+         ir.input(K::Argument, 1, 64) != arg);
   auto sub = ir.combine<arith::SubIOp>(pid, pid);
   auto range = ir.range(0, pid);
   assert(range != ir.make<arith::AddIOp>(ir.constant(0, 32), pid));

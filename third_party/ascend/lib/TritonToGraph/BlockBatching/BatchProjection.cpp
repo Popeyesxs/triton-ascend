@@ -7,7 +7,6 @@ void BatchUses::merge(const BatchUses &o) {
   programs |= o.programs;
   splits |= o.splits;
   coordinates |= o.coordinates;
-  bare |= o.bare;
   if (o.group)
     group = group && group != o.group ? 0 : *o.group;
   parameter |= o.parameter;
@@ -25,7 +24,6 @@ Value BatchProjection::input(BatchInput::Kind kind, int64_t id, unsigned bits,
     return it->second;
   Value v =
       block.addArgument(builder.getIntegerType(bits), builder.getUnknownLoc());
-  inputs.push_back({kind, id, extent});
   auto &u = occurrences[v];
   using K = BatchInput;
   u.upper = kind == K::Argument || kind == K::Grid;
@@ -40,8 +38,10 @@ Value BatchProjection::input(BatchInput::Kind kind, int64_t id, unsigned bits,
     u.programs = 1u << id;
   if (kind == K::Quotient || kind == K::Remainder)
     u.splits = 1u << id;
-  if (kind == K::Coordinate)
-    u.bare = u.coordinates = 1u << id;
+  if (kind == K::Coordinate) {
+    u.coordinates = 1u << id;
+    u.group = 0;
+  }
   return it->second = v;
 }
 
@@ -53,10 +53,8 @@ Value BatchProjection::record(Operation *op) {
   auto &use = it->second;
   for (Value operand : op->getOperands())
     use.merge(uses(operand));
-  if (op->hasAttr("batch.range")) {
+  if (op->hasAttr("batch.range"))
     use.group = use.coordinates;
-    use.bare = 0;
-  }
   if (isa<arith::ExtUIOp, arith::TruncIOp>(op) &&
       !op->hasAttr("batch.implicit"))
     use.upper = use.predicate = false;

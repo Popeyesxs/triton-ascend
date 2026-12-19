@@ -258,7 +258,7 @@ const char *planAccess(Forms &directions, Forms &addresses,
     fused |= 1u << local;
   if (plan.localAxes.size() > 1) {
     auto uses = ir.uses(bound.getDefiningOp<arith::CmpIOp>().getLhs());
-    if (uses.bare || (uses.group && *uses.group != fused))
+    if (uses.group != fused)
       return "MULTI_AXIS_PROVENANCE_UNPROVEN";
   }
   // Reject selected-axis splits before cancellation, independently of the

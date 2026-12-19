@@ -5,7 +5,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
-#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include <memory>
 #include <optional>
 namespace mlir::triton::cfg {
@@ -32,7 +32,8 @@ struct BatchInput {
 // A range group is valid only when every contributing make_range covers
 // precisely the same coordinates, with no bare coordinates outside it.
 struct BatchUses {
-  unsigned programs = 0, splits = 0, coordinates = 0, bare = 0;
+  unsigned programs = 0, splits = 0, coordinates = 0;
+  // Empty means no range. Zero means mixed groups or a bare coordinate.
   std::optional<unsigned> group;
   bool parameter = false, induction = false, unknown = false;
   bool upper = true, predicate = true;
@@ -56,9 +57,9 @@ struct BatchIntegerFacts {
 class BatchProjection {
   Block block;
   graph::BlockValueBuilder builder;
-  SmallVector<BatchInput> inputs;
-  DenseMap<std::tuple<BatchInput::Kind, int64_t, unsigned, int64_t>, Value>
-      bindings;
+  // Argument numbers are insertion indices, including each distinct width.
+  using InputKey = std::tuple<BatchInput::Kind, int64_t, unsigned, int64_t>;
+  llvm::SmallMapVector<InputKey, Value, 8> bindings;
   DenseMap<Value, BatchUses> occurrences;
   mutable DenseMap<Value, BatchIntegerFacts> integers;
   Value record(Operation *op);
@@ -70,10 +71,11 @@ public:
   }
   Value input(BatchInput::Kind kind, int64_t id, unsigned bits = 32,
               int64_t extent = 0);
-  const BatchInput &binding(Value value) const {
+  BatchInput binding(Value value) const {
     auto arg = cast<BlockArgument>(value);
     assert(arg.getOwner() == &block);
-    return inputs[arg.getArgNumber()];
+    auto [kind, id, bits, extent] = bindings.begin()[arg.getArgNumber()].first;
+    return {kind, id, extent};
   }
   BatchIntegerFacts integerFacts(Value v) const;
   bool isLaneUniform(Value v, unsigned axis) const;
