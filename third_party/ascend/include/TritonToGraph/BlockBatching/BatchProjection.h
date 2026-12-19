@@ -60,6 +60,8 @@ class BatchProjection {
   // Argument numbers are insertion indices, including each distinct width.
   using InputKey = std::tuple<BatchInput::Kind, int64_t, unsigned, int64_t>;
   llvm::SmallMapVector<InputKey, Value, 8> bindings;
+  // MLIR uniques the typed attribute, including its bit width.
+  DenseMap<IntegerAttr, Value> constants;
   DenseMap<Value, BatchUses> occurrences;
   mutable DenseMap<Value, BatchIntegerFacts> integers;
   Value record(Operation *op);
@@ -87,7 +89,11 @@ public:
                                      std::forward<Args>(args)...));
   }
   Value constant(int64_t n, unsigned bits = 64) {
-    return make<arith::ConstantIntOp>(n, bits);
+    auto attr = builder.getIntegerAttr(builder.getIntegerType(bits), n);
+    Value &v = constants[attr];
+    if (!v)
+      v = make<arith::ConstantOp>(attr);
+    return v;
   }
   Value castWidth(Value v, unsigned width, bool sign = true,
                   bool implicit = false);

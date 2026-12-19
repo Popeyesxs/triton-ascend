@@ -205,6 +205,11 @@ int main() {
   checkCoefficients(ir);
   checkLoopDistributions(storage);
   auto value = [&](int64_t n) { return ir.constant(n, 64); };
+  assert(ir.constant(1, 1) == ir.constant(-1, 1));
+  assert(ir.constant(-1, 32) == ir.constant(UINT32_MAX, 32));
+  assert(ir.constant(-1, 32) != ir.constant(-1, 64));
+  assert(!ir.uses(ir.constant(1, 1)).upper);
+  assert(ir.uses(ir.constant(1, 32)).upper);
   auto arg = ir.input(K::Argument, 1, 32);
   auto pid = ir.input(K::Program, 0, 32);
   auto ordered = ir.make<arith::AddIOp>(pid, arg);
