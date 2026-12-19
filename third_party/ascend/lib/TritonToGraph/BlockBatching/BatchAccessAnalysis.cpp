@@ -75,10 +75,8 @@ void jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
 bool BatchAnalyzer::spend(Value value) {
   if (!reason.empty())
     return false;
-  if (budget) {
-    --budget;
+  if (charge(1))
     return true;
-  }
   fail(value, "ANALYSIS_BUDGET_EXCEEDED");
   return false;
 }
@@ -153,11 +151,9 @@ E BatchAnalyzer::evaluate(Value value, const Axes &axes,
     return project();
   for (const Summary &s : summaries[value]) {
     if (s.maskDepth == maskDepth && s.scalarBounds == scalarBounds &&
-        s.deviceAddress == allowDeviceAddress && budget >= s.cost &&
-        axes == s.axes) {
-      budget -= s.cost;
+        s.deviceAddress == allowDeviceAddress && axes == s.axes &&
+        charge(s.cost))
       return s.result;
-    }
   }
   // Replay a short budget to preserve the first failing operand. Recursive
   // evaluation may grow the table, so reacquire the bucket afterwards.
@@ -420,13 +416,8 @@ BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
       return {};
     auto child = [&](Value operand) {
       auto summary = byteSummary(operand, depth + 1);
-      // Replay short budgets in source order instead of rejecting at a
-      // cached parent, which would change the diagnostic operation.
-      if (summary.cost && (!axes || budget >= summary.cost)) {
-        if (axes)
-          budget -= summary.cost;
+      if (summary.cost && (!axes || charge(summary.cost)))
         return Match{};
-      }
       if (axes || operand.hasOneUse())
         return self(self, operand, projection, depth + 1);
       auto key = std::make_pair(operand, depth);
@@ -530,11 +521,8 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
   using Result = BatchResult<std::shared_ptr<const BatchFacts>>;
   pointerRecurrences = recurrences;
   SmallVector<BatchFacts::Access, 0> accesses;
-  struct LoopSummary {
-    BatchLoopFact fact;
-    unsigned cost;
-  };
-  llvm::DenseMap<unsigned, LoopSummary> loopsByID;
+  SmallVector<BatchLoopFact, 0> table;
+  DenseMap<unsigned, unsigned> loopCosts;
   for (Operation *op : workspace.sourceAccesses()) {
     auto load = dyn_cast<triton::LoadOp>(op);
     auto store = dyn_cast<triton::StoreOp>(op);
@@ -595,12 +583,9 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
       if (!id)
         break;
       loops.push_back(*id);
-      auto found = loopsByID.find(*id);
-      if (found != loopsByID.end() && budget >= found->second.cost) {
-        budget -= found->second.cost;
+      auto [entry, fresh] = loopCosts.try_emplace(*id);
+      if (!fresh && charge(entry->second))
         continue;
-      }
-      // Replay a short budget to preserve the exact failing operand.
       unsigned before = budget;
       BatchLoopFact fact{*id,
                          bits(loop.getInductionVar()),
@@ -609,7 +594,10 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
                          evaluate(loop.getStep(), {}),
                          batchLoopCarriesValues(loop),
                          storage};
-      loopsByID.try_emplace(*id, LoopSummary{std::move(fact), before - budget});
+      if (fresh) {
+        entry->second = before - budget;
+        table.push_back(std::move(fact));
+      }
     }
     if (missingLoop)
       break;
@@ -640,8 +628,6 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
     if (!entry.second.base)
       addressInteger(entry.first, nullptr);
   jointScalarStoreEffects(function, ir, accesses, workspace.sourceAccesses());
-  SmallVector<BatchLoopFact, 0> table(llvm::map_range(
-      loopsByID, [](auto &entry) { return std::move(entry.second.fact); }));
   auto frozen =
       BatchFacts::createChecked(std::move(accesses), std::move(table), storage);
   if (!frozen)

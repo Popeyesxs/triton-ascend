@@ -24,6 +24,13 @@ class BatchAnalyzer {
   unsigned indexBits, budget = kBudget;
   bool scalarBounds = false, allowDeviceAddress = false,
        normalizedPointer = false, pointerRecurrences = false;
+  // A short budget must replay in source order to name the failing op.
+  bool charge(unsigned cost) {
+    if (budget < cost)
+      return false;
+    budget -= cost;
+    return true;
+  }
   bool spend(Value);
   Value fail(Value, llvm::StringLiteral);
   std::optional<unsigned> sourceLoopID(Operation *loop);
