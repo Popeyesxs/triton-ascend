@@ -42,7 +42,7 @@ LogicalResult BatchRewriteFinalizer::publish(
     if (layout.accessID != id ||
         (layout.action != planned && layout.action != BatchLayoutPlan::Keep) ||
         (layout.projection && (layout.action == BatchLayoutPlan::Keep ||
-                               !plan->layouts()[id].canMaterialize)))
+                               !plan->layouts()[id].canMaterialize())))
       return fail("invalid finalized batch layout outcome");
   }
   triton::FuncOp function;

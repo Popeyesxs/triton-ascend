@@ -3,6 +3,7 @@
 #include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchLoopLegality.h"
+#include "TritonToGraph/BlockBatching/BatchPlan.h"
 #include <cassert>
 #include <limits>
 
@@ -134,6 +135,20 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
          plans[0].tileExtent == 8);
   assert(plans[0].accessID == 0 && plans[1].accessID == 1 &&
          plans[0].elementStride == plans[1].elementStride);
+  assert(plans[0].targetShape == SmallVector<int64_t>({16}) &&
+         plans[0].targetShape == plans[1].targetShape &&
+         !plans[0].mappedAxis(0) && !plans[0].mappedAxis(1) &&
+         !plans[0].mappedAxis(2) && !plans[2].canMaterialize());
+  BatchEffects effects;
+  effects.invariantLoads.assign(plans.size(), false);
+  auto wrong =
+      BatchPlan::createChecked(std::make_shared<const BatchFacts>(*facts), 0, 3,
+                               BatchStrategy::VectorLanes, std::nullopt,
+                               std::move(plans), std::move(effects));
+  assert(!wrong.hasValue() &&
+         wrong.diagnostic().reason == "INVALID_BATCH_LAYOUT_GEOMETRY");
+  plans = planner.plan(0, 2);
+  assert(planner.plan(0, 3).front().targetShape == SmallVector<int64_t>({24}));
   assert(plans[2].reason == "NON_ELEMENT_ALIGNED_LAYOUT");
   assert(plans[3].action == BatchLayoutPlan::Keep);
   assert(plans[4].reason == "MASK_NOT_INTERVAL_OR_RECTANGLE");

@@ -137,7 +137,7 @@ const char *planElementLayout(const BatchFacts::Access &fact,
                               const BatchAffineForm &address,
                               const BatchCoefficient &byteStride,
                               SmallVector<E> masks, int64_t factor,
-                              BatchLayoutPlan &plan) {
+                              int64_t total, BatchLayoutPlan &plan) {
   plan.maskClass = "linear_prefix";
   auto origin = address.offset.divide(fact.bytes);
   auto stride = byteStride.divide(fact.bytes);
@@ -211,11 +211,15 @@ const char *planElementLayout(const BatchFacts::Access &fact,
     plan.symbolicBridge = Bridge::Proven;
   }
   plan.linearMemoryView = simple;
-  plan.canMaterialize = simple && ir.uses(plan.upper).upper &&
-                        llvm::all_of(plan.residualMasks, [&](Value mask) {
-                          auto u = ir.uses(mask);
-                          return u.predicate && !u.usesProgram(plan.gridAxis);
-                        });
+  if (simple && ir.uses(plan.upper).upper &&
+      llvm::all_of(plan.residualMasks, [&](Value mask) {
+        auto u = ir.uses(mask);
+        return u.predicate && !u.usesProgram(plan.gridAxis);
+      })) {
+    plan.targetShape.assign(fact.shape.begin() + (plan.localAxes.size() - 1),
+                            fact.shape.end());
+    plan.targetShape[plan.localAxes.front()] = total;
+  }
   plan.action = plan.localAxes.front() == 0 && !(rowVector && contiguous)
                     ? BatchLayoutPlan::MemoryView
                     : BatchLayoutPlan::PointwiseRegion;
@@ -292,7 +296,7 @@ const char *planAccess(Forms &directions, Forms &addresses,
     if (ir.uses(predicate).coordinates & fused)
       return "MASK_NOT_INTERVAL_OR_RECTANGLE";
   return planElementLayout(fact, *address, stride, std::move(residual), factor,
-                           plan);
+                           total, plan);
 }
 } // namespace
 

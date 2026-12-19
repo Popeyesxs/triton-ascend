@@ -22,7 +22,17 @@ struct BatchLayoutPlan {
   enum class Bridge { NotRequired, Proven, Unsupported, Unknown };
   Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;
-  bool linearMemoryView = false, canMaterialize = false;
+  bool linearMemoryView = false;
+  // Only a leading group can collapse multiple axes. A column view widens
+  // just the last dimension. An empty shape leaves the access semantic.
+  SmallVector<int64_t, 3> targetShape;
+  bool canMaterialize() const { return !targetShape.empty(); }
+  std::optional<unsigned> mappedAxis(unsigned id) const {
+    if (!canMaterialize() || id >= shape.size() ||
+        llvm::is_contained(localAxes, id))
+      return {};
+    return id - (shape.size() - targetShape.size());
+  }
   // Original SSA inputs paired with their element or mask coefficients.
   SmallVector<std::pair<Value, Value>> restTerms;
   SmallVector<std::pair<Value, int64_t>, 0> maskInductions;
@@ -40,7 +50,6 @@ struct BatchLayoutResult {
   std::string reason;
   // The enclosing plan owns the projected block, independently of the source.
   struct Projection {
-    SmallVector<int64_t> shape;
     SmallVector<Value, 0> checks;
     Value byteBase, byteOffset;
   };

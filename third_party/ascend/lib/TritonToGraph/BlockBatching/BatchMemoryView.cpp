@@ -15,15 +15,6 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
 namespace mlir::triton::cfg {
-namespace {
-// The same closed map covers [N] and [M, N]. Only the final contiguous
-// dimension is widened; other dimensions and scalar row origins are kept.
-bool pointwiseTile(const BatchLayoutPlan &plan) {
-  return (plan.shape.size() == 1 || plan.shape.size() == 2) &&
-         plan.localAxes.size() == 1 &&
-         plan.localAxes.front() == static_cast<int64_t>(plan.shape.size() - 1);
-}
-} // namespace
 Value BatchMemoryRewriter::constant(int64_t n) {
   return r.make<arith::ConstantIntOp>(loc, n, 64);
 }
@@ -113,15 +104,6 @@ Value BatchMemoryRewriter::flatRange(int64_t extent) {
   Value indices = r.make<triton::MakeRangeOp>(loc, type, 0, extent);
   return r.make<arith::ExtSIOp>(loc, type.clone(r.getI64Type()), indices);
 }
-std::optional<unsigned> BatchMemoryRewriter::mappedAxis(int64_t id) const {
-  if (id < 0 || static_cast<uint64_t>(id) >= coordinateMap.size())
-    return {};
-  int64_t dim = coordinateMap[id];
-  if (dim < 0 || static_cast<uint64_t>(dim) >= targetShape.size())
-    return {};
-  return static_cast<unsigned>(dim);
-}
-
 Value BatchMemoryRewriter::predicate(Value expr, const BatchLayoutPlan &plan) {
   IRMapping operands;
   unsigned coords = projection->uses(expr).coordinates;
@@ -129,7 +111,7 @@ Value BatchMemoryRewriter::predicate(Value expr, const BatchLayoutPlan &plan) {
   unsigned dim = 0;
   for (unsigned bits = coords; bits; bits &= bits - 1) {
     unsigned id = llvm::countr_zero(bits);
-    auto axis = mappedAxis(id);
+    auto axis = plan.mappedAxis(id);
     if (!axis)
       return {};
     dim = *axis;
@@ -200,8 +182,7 @@ bool BatchMemoryRewriter::proveClosedRegion(ArrayRef<BatchLayoutPlan> plans,
     if (plan.action != BatchLayoutPlan::PointwiseRegion)
       continue;
     Operation *op = accesses[plan.accessID];
-    if (!op || op->getBlock() != block || !plan.canMaterialize ||
-        !pointwiseTile(plan))
+    if (!op || op->getBlock() != block || !plan.canMaterialize())
       return false;
     if (semanticShape.empty())
       semanticShape = plan.shape;
@@ -339,7 +320,7 @@ LogicalResult BatchMemoryRewriter::rewriteViews(
     bool materialize = result.action == BatchLayoutPlan::PointwiseRegion
                            ? columnRegion
                            : result.action == BatchLayoutPlan::MemoryView &&
-                                 plan.canMaterialize;
+                                 plan.canMaterialize();
     if (!materialize)
       continue;
     if (failed(edit.rewriteMemoryView(op, batch, plan, result, group)))
@@ -353,35 +334,12 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
                                        const BatchLayoutPlan &plan,
                                        BatchLayoutResult &result, Value group) {
   const auto &fact = batch.facts().access(plan.accessID);
-  int axis = batch.axis();
-  int64_t factor = batch.factor();
-  r.setInsertionPoint(op);
-  int64_t count;
-  if (plan.localAxes.empty() || plan.shape != fact.shape || factor <= 1 ||
-      plan.tileExtent <= 0 ||
-      llvm::MulOverflow(factor, plan.tileExtent, count) || count > INT32_MAX ||
-      axis < 0 || axis >= 3 ||
-      originalArgs + axis >= function.getNumArguments() || fact.root < 0 ||
-      static_cast<unsigned>(fact.root) >= originalArgs ||
-      llvm::any_of(
-          plan.localAxes,
-          [&](int64_t dim) {
-            return dim < 0 || static_cast<uint64_t>(dim) >= plan.shape.size();
-          }))
+  if (originalArgs + batch.axis() >= function.getNumArguments() ||
+      fact.root < 0 || static_cast<unsigned>(fact.root) >= originalArgs)
     return function.emitError("invalid planned memory shape or ABI");
-  targetShape.clear();
-  coordinateMap.assign(plan.shape.size(), -1);
+  r.setInsertionPoint(op);
   loc = op->getLoc();
-  unsigned fusedTarget = 0;
-  for (auto [local, extent] : llvm::enumerate(plan.shape)) {
-    if (static_cast<int64_t>(local) == plan.localAxes.front()) {
-      fusedTarget = targetShape.size();
-      targetShape.push_back(count);
-    } else if (!llvm::is_contained(plan.localAxes, local)) {
-      coordinateMap[local] = targetShape.size();
-      targetShape.push_back(extent);
-    }
-  }
+  targetShape = plan.targetShape;
   SmallVector<scf::ForOp, 4> enclosing;
   for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
        loop = loop->getParentOfType<scf::ForOp>())
@@ -406,16 +364,17 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
     Value lower = wide(loop.getLowerBound());
     inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
   }
-  return emitView(op, batch, plan, result, group, fusedTarget);
+  return emitView(op, batch, plan, result, group);
 }
 
 LogicalResult BatchMemoryRewriter::emitView(Operation *op,
                                             const BatchPlan &batch,
                                             const BatchLayoutPlan &plan,
                                             BatchLayoutResult &result,
-                                            Value group, unsigned fusedTarget) {
+                                            Value group) {
   const auto &fact = batch.facts().access(plan.accessID);
   int axis = batch.axis();
+  unsigned fusedTarget = plan.localAxes.front();
   int64_t count = targetShape[fusedTarget];
   auto &ir = *projection;
   using K = BatchInput;
@@ -499,7 +458,7 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   for (auto [v, weight] : plan.restTerms) {
     auto [kind, id, divisor] = ir.binding(v);
     if (kind == K::Coordinate) {
-      auto axis = mappedAxis(id);
+      auto axis = plan.mappedAxis(id);
       if (!axis)
         return function.emitError("invalid projected axis");
       v = coordinate(*axis);
@@ -518,7 +477,6 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
       failed(replaceAccess(op, *pointer, mask, plan, batch.factor())))
     return failure();
   auto &proof = result.projection.emplace();
-  proof.shape = std::move(targetShape);
   Value bytes = ir.constant(fact.bytes);
   proof.byteBase = mul(base, bytes);
   proof.byteOffset = mul(add(base, offset), bytes);

@@ -36,7 +36,7 @@ private:
   triton::FuncOp function;
   BatchProjection *projection = nullptr;
   unsigned originalArgs;
-  SmallVector<int64_t> targetShape, coordinateMap;
+  ArrayRef<int64_t> targetShape;
   llvm::DenseMap<int64_t, Value> inductionVars;
   Value iterationLanes;
   Block *block;
@@ -57,7 +57,7 @@ private:
                                   BatchLayoutResult &result, Value group);
   LogicalResult emitView(Operation *op, const BatchPlan &batch,
                          const BatchLayoutPlan &plan, BatchLayoutResult &result,
-                         Value group, unsigned fusedTarget);
+                         Value group);
   FailureOr<Value> buildPointer(Operation *op, Value root, Value base,
                                 Value offset, unsigned bytes);
   Value lower(Value value, IRMapping &values);
@@ -66,7 +66,6 @@ private:
   LogicalResult eraseColumnSources();
   Value constant(int64_t n);
   Value wide(Value value);
-  std::optional<unsigned> mappedAxis(int64_t id) const;
   Value splat(Value v, Type peer = {});
   Value expandAxis(Value value, unsigned axis);
   Value flatRange(int64_t extent);

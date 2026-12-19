@@ -64,10 +64,18 @@ public:
     case BatchStrategy::MatrixBatch:
       if (layouts.size() != facts->accesses().size())
         return invalid("INCOMPLETE_BATCH_LAYOUT_MAPPING");
-      for (unsigned id = 0; id < layouts.size(); ++id)
-        if (layouts[id].accessID != id ||
-            layouts[id].projection != &facts->projection())
+      for (auto [id, layout] : llvm::enumerate(layouts)) {
+        if (layout.accessID != id || layout.projection != &facts->projection())
           return invalid("INVALID_BATCH_LAYOUT_MAPPING", id);
+        if (layout.canMaterialize() &&
+            (layout.gridAxis != axis ||
+             layout.shape != facts->access(id).shape ||
+             layout.localAxes.empty() ||
+             uint64_t(layout.localAxes.front()) >= layout.targetShape.size() ||
+             layout.targetShape[layout.localAxes.front()] !=
+                 __int128(layout.tileExtent) * factor))
+          return invalid("INVALID_BATCH_LAYOUT_GEOMETRY", id);
+      }
       break;
     case BatchStrategy::SequentialLoop:
       if (!logicalAxis)
