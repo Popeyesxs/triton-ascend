@@ -9,22 +9,12 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 namespace mlir::triton::cfg {
-enum class BatchVariation { Unknown, Uniform, Varying };
 class BatchRewriteWorkspace {
-public:
-  struct GeneratedBinding {
-    Value value;
-    bool varying = false;
-  };
-
-private:
-  struct ValueState {
-    BatchVariation source = BatchVariation::Unknown;
-    GeneratedBinding generated;
-    bool aggregationUnknown = false;
-    llvm::SmallBitVector aggregationRows;
-  };
-  llvm::DenseMap<Value, ValueState> values;
+  // These tables have different lifetimes. A new axis invalidates variation,
+  // while reduction provenance and generated SSA bindings remain unchanged.
+  DenseMap<Value, bool> variation;
+  using Domain = std::pair<llvm::SmallBitVector, bool>;
+  DenseMap<Value, Domain> domains;
   Operation *indexedRoot = nullptr;
   SmallVector<Operation *> sources;
   llvm::DenseMap<Operation *, SmallVector<Value, 0>> captures;
@@ -32,6 +22,7 @@ private:
 
 public:
   std::shared_ptr<const BatchFacts> facts;
+  IRMapping generated;
   SmallVector<Operation *> semanticAccesses, aggregations;
   llvm::DenseMap<Value, BatchPointerPlan> integerAddresses;
   void indexSource(
@@ -54,7 +45,8 @@ public:
   void recordAccess(Operation *op) {
     // Preserve frozen facts for diagnostics until a new source is recorded.
     facts.reset();
-    sourceIDs[op] = sources.size();
+    if (op)
+      sourceIDs.try_emplace(op, sources.size());
     sources.push_back(op);
   }
   void recordLoop(Operation *op, unsigned id) { loopIDs[op] = id; }
@@ -64,70 +56,36 @@ public:
                               : std::optional<unsigned>(i->second);
   }
   bool validSourceMapping(size_t count) const {
-    if (sources.size() != count || sourceIDs.size() != count)
-      return false;
-    for (auto [id, source] : llvm::enumerate(sources)) {
-      auto it = sourceIDs.find(source);
-      if (!source || it == sourceIDs.end() || it->second != id)
-        return false;
-    }
-    return true;
+    // recordAccess appends in ID order. A duplicate or missing op leaves
+    // the reverse index strictly smaller than the source list.
+    return sources.size() == count && sourceIDs.size() == count;
   }
-  void beginVariationScope() {
-    for (auto &item : values)
-      item.second.source = BatchVariation::Unknown;
-  }
-  bool known(Value v) const {
-    auto i = values.find(v);
-    return i != values.end() && i->second.source != BatchVariation::Unknown;
-  }
-  bool isVarying(Value v) const {
-    auto i = values.find(v);
-    return i != values.end() && i->second.source == BatchVariation::Varying;
-  }
-  void recordVariation(Value v, bool varies) {
-    auto &state = values[v].source;
-    if (varies || state == BatchVariation::Unknown)
-      state = varies ? BatchVariation::Varying : BatchVariation::Uniform;
-  }
+  void beginVariationScope() { variation.clear(); }
+  bool known(Value v) const { return variation.contains(v); }
+  bool isVarying(Value v) const { return variation.lookup(v); }
+  void recordVariation(Value v, bool varies) { variation[v] |= varies; }
+
   bool mergeRows(Value v, const llvm::SmallBitVector &rows, bool unknown) {
     if (rows.none() && !unknown)
       return false;
-    auto &state = values[v];
-    auto old = state.aggregationRows;
-    bool changed = unknown && !state.aggregationUnknown;
-    state.aggregationUnknown |= unknown;
-    // operator|= widens to the longer operand by itself. Resizing to
-    // rows.size() first would let a narrower later merge truncate the
-    // recorded domain, silently dropping rows and reporting that loss as a
-    // change. Widening only keeps the merge monotone.
-    state.aggregationRows |= rows;
-    return changed || old != state.aggregationRows;
+    auto &domain = domains[v];
+    auto old = domain;
+    // SmallBitVector union grows to the longer input, never losing rows.
+    domain.first |= rows;
+    domain.second |= unknown;
+    return old != domain;
   }
-  std::optional<std::pair<llvm::SmallBitVector, bool>>
-  aggregation(Value v) const {
-    auto i = values.find(v);
-    if (i == values.end() ||
-        (!i->second.aggregationUnknown && i->second.aggregationRows.none()))
-      return std::nullopt;
-    return std::make_pair(i->second.aggregationRows,
-                          i->second.aggregationUnknown);
+  std::optional<Domain> aggregation(Value v) const {
+    auto it = domains.find(v);
+    return it == domains.end() ? std::nullopt : std::optional(it->second);
   }
-  void bindGenerated(Value v, Value generated, bool varies) {
-    values[v].generated = {generated, varies};
-  }
-  GeneratedBinding generatedBinding(Value v) const {
-    auto i = values.find(v);
-    return i == values.end() ? GeneratedBinding{} : i->second.generated;
-  }
-  Value lookupGenerated(Value v) const { return generatedBinding(v).value; }
   // An omitted entry would leave the original SSA value in the clone.
   std::optional<IRMapping>
   cloneOperands(ValueRange inputs,
                 llvm::function_ref<Value(Value)> remap = nullptr) const {
     IRMapping mapped;
     for (Value input : inputs) {
-      Value value = remap ? remap(input) : lookupGenerated(input);
+      Value value = remap ? remap(input) : generated.lookupOrNull(input);
       if (!value)
         return std::nullopt;
       mapped.map(input, value);
@@ -142,13 +100,14 @@ public:
     integerAddresses.clear();
     sourceIDs.clear();
     loopIDs.clear();
-    values.clear();
+    variation.clear();
+    domains.clear();
+    generated.clear();
   }
   void invalidateGenerated() {
     semanticAccesses.clear();
     iterationLanes = {};
-    for (auto &entry : values)
-      entry.second.generated = {};
+    generated.clear();
   }
 };
 } // namespace mlir::triton::cfg

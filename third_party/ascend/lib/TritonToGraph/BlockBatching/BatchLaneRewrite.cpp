@@ -124,7 +124,7 @@ private:
     Value base32Vec = rewriter.create<triton::SplatOp>(loc, lane32, base32);
     pid = rewriter.create<arith::AddIOp>(loc, base32Vec, lane);
     for (Value arg : function.getArguments())
-      workspace.bindGenerated(arg, arg, false);
+      workspace.generated.map(arg, arg);
 
     return group;
   }
@@ -154,11 +154,11 @@ private:
   }
 
   Value lift(Value old, Type target) {
-    auto binding = workspace.generatedBinding(old);
+    Value value = workspace.generated.lookupOrNull(old);
     auto type = dyn_cast<RankedTensorType>(target);
-    if (!binding.value || !type || binding.value.getType() == target)
-      return binding.value;
-    return broadcast(old, binding.value, type, binding.varying);
+    if (!value || !type || value.getType() == target)
+      return value;
+    return broadcast(old, value, type, old.getType() != value.getType());
   }
 
   Value liftLike(Value operand, RankedTensorType type) {
@@ -188,15 +188,14 @@ private:
     loc = op->getLoc();
     if (auto oldPid = dyn_cast<triton::GetProgramIdOp>(op);
         oldPid && static_cast<int>(oldPid.getAxis()) == axis) {
-      workspace.bindGenerated(op->getResult(0), pid, true);
+      workspace.generated.map(oldPid.getResult(), pid);
       return success();
     }
     if (auto programs = dyn_cast<triton::GetNumProgramsOp>(op)) {
-      workspace.bindGenerated(
+      workspace.generated.map(
           op->getResult(0),
           function.getArgument(originalArgCount +
-                               static_cast<unsigned>(programs.getAxis())),
-          false);
+                               static_cast<unsigned>(programs.getAxis())));
       return success();
     }
     if (!isa<scf::YieldOp, scf::IfOp, scf::ForOp>(op))
@@ -212,7 +211,7 @@ private:
         if (value.getType() != type)
           return reject("REGION_YIELD_TYPE_MISMATCH");
         if (workspace.iterationLanes && yield->getParentOp() == programLoopOp) {
-          Value previous = workspace.lookupGenerated(
+          Value previous = workspace.generated.lookupOrNull(
               programLoopOp.getRegionIterArg(yielded.size()));
           if (!previous)
             return bindingError();
@@ -232,7 +231,7 @@ private:
     auto emit = [&](Operation *child) { return emitOp(child, resultTypes); };
     FailureOr<ResultRange> replacement;
     if (auto branch = dyn_cast<scf::IfOp>(op)) {
-      Value condition = workspace.lookupGenerated(branch.getCondition());
+      Value condition = workspace.generated.lookupOrNull(branch.getCondition());
       if (!condition)
         return bindingError();
       replacement =
@@ -242,7 +241,7 @@ private:
     if (failed(replacement))
       return failure();
     for (auto [old, result] : llvm::zip_equal(op->getResults(), *replacement))
-      workspace.bindGenerated(old, result, workspace.isVarying(old));
+      workspace.generated.map(old, result);
     return success();
   }
 
@@ -250,9 +249,9 @@ private:
                                   graph::EmitSCFOp emit) {
     // scf.for needs scalar bounds even when the body uses per-lane program IDs.
     Value rows;
-    std::array bounds{workspace.lookupGenerated(loop.getLowerBound()),
-                      workspace.lookupGenerated(loop.getUpperBound()),
-                      workspace.lookupGenerated(loop.getStep())};
+    std::array bounds{workspace.generated.lookupOrNull(loop.getLowerBound()),
+                      workspace.generated.lookupOrNull(loop.getUpperBound()),
+                      workspace.generated.lookupOrNull(loop.getStep())};
     if (llvm::is_contained(bounds, Value{}))
       return bindingError();
     if (loop == programLoopOp) {
@@ -260,11 +259,12 @@ private:
       auto retiled = retileBatchLoopBounds(
           rewriter, loop, *plan.logicalAxis(), pidSource->getResult(0), folded,
           [&](Value old) {
-            Value value = workspace.lookupGenerated(old);
+            Value value = workspace.generated.lookupOrNull(old);
             missing |= !value;
             return value;
           },
-          [&](Value v) { return workspace.lookupGenerated(v) == pid; }, &rows);
+          [&](Value v) { return workspace.generated.lookupOrNull(v) == pid; },
+          &rows);
       if (missing)
         return bindingError();
       if (!retiled.hasValue())
@@ -288,7 +288,7 @@ private:
           if (Value affine = matrix->pointerRecurrence(from, initial, yielded,
                                                        created, rewriter))
             mapped = affine;
-        workspace.bindGenerated(from, mapped, workspace.isVarying(from));
+        workspace.generated.map(from, mapped);
       }
       return success();
     };
@@ -299,8 +299,8 @@ private:
 
   LogicalResult bindInduction(scf::ForOp loop, scf::ForOp created, Value rows) {
     if (loop != programLoopOp) {
-      workspace.bindGenerated(loop.getInductionVar(), created.getInductionVar(),
-                              false);
+      workspace.generated.map(loop.getInductionVar(),
+                              created.getInductionVar());
       return success();
     }
     // The induction variable may be i64 after
@@ -351,9 +351,9 @@ private:
         loc, laneIndex, rewriter.create<triton::SplatOp>(loc, rowVec, rows));
     Value base = rewriter.create<triton::SplatOp>(loc, rowVec,
                                                   created.getInductionVar());
-    workspace.bindGenerated(loop.getInductionVar(),
-                            rewriter.create<arith::AddIOp>(loc, base, laneRows),
-                            true);
+    workspace.generated.map(
+        loop.getInductionVar(),
+        rewriter.create<arith::AddIOp>(loc, base, laneRows));
 
     return success();
   }
@@ -376,23 +376,23 @@ private:
       // Preserve each operand's domain, including MxK, KxN and MxN for dot.
       inputs = workspace.cloneOperands(op->getOperands(), [&](Value v) {
         return var ? lift(v, liftedType(v.getType()))
-                   : workspace.lookupGenerated(v);
+                   : workspace.generated.lookupOrNull(v);
       });
       if (!inputs)
         return bindingError();
     } else if (isa<triton::IntToPtrOp>(op) &&
-               !workspace.lookupGenerated(op->getOperand(0)))
+               !workspace.generated.lookupOrNull(op->getOperand(0)))
       return bindingError();
     // Only validated reduce/scan leaves have regions. Their captures
     // stay scalar even when the explicit tensor operands are lifted.
     if (inputs && op->getNumRegions())
       for (Value capture : workspace.combinerCaptures(op)) {
-        auto binding = workspace.generatedBinding(capture);
-        if (!binding.value)
+        Value value = workspace.generated.lookupOrNull(capture);
+        if (!value)
           return bindingError();
-        if (binding.varying)
+        if (capture.getType() != value.getType())
           return reject("UNSUPPORTED_REGION_CAPTURE");
-        inputs->map(capture, binding.value);
+        inputs->map(capture, value);
       }
     auto index = [](Type type) { return getElementTypeOrSelf(type).isIndex(); };
     if (var && (llvm::any_of(op->getOperandTypes(), index) ||
@@ -408,7 +408,7 @@ private:
         Value value = lift(splat.getSrc(), liftedType(splat.getType()));
         if (!value)
           return bindingError();
-        workspace.bindGenerated(splat.getResult(), value, true);
+        workspace.generated.map(splat.getResult(), value);
         return success();
       }
     Operation *replacement = nullptr;
@@ -456,7 +456,7 @@ private:
       Type expected = var ? Type(liftedType(old.getType())) : old.getType();
       if (result.getType() != expected)
         return bindingError("VALUE_MAPPING_TYPE_MISMATCH");
-      workspace.bindGenerated(old, result, var);
+      workspace.generated.map(old, result);
     }
 
     return success();

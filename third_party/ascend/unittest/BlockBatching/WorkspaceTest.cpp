@@ -39,13 +39,24 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   workspace.recordAccess(op);
   EXPECT_FALSE(workspace.validSourceMapping(2));
   EXPECT_FALSE(workspace.sourceFact(op));
+  workspace.invalidateSource();
+  workspace.recordAccess(nullptr);
+  EXPECT_FALSE(workspace.validSourceMapping(1));
+  workspace.invalidateSource();
+  workspace.recordLoop(op, 0);
+  EXPECT_FALSE(workspace.sourceFact(op));
 
+  workspace.recordVariation(source, false);
+  EXPECT_TRUE(workspace.known(source));
+  EXPECT_FALSE(workspace.isVarying(source));
   workspace.recordVariation(source, true);
-  workspace.bindGenerated(source, replacement, false);
+  workspace.recordVariation(source, false);
+  EXPECT_TRUE(workspace.isVarying(source));
+  workspace.generated.map(source, replacement);
   workspace.mergeRows(source, llvm::SmallBitVector(1), true);
   workspace.beginVariationScope();
   EXPECT_FALSE(workspace.known(source));
-  EXPECT_EQ(workspace.lookupGenerated(source), replacement);
+  EXPECT_EQ(workspace.generated.lookupOrNull(source), replacement);
   auto domain = workspace.aggregation(source);
   ASSERT_TRUE(domain);
   EXPECT_TRUE(domain->first.none());
@@ -56,16 +67,16 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   EXPECT_FALSE(workspace.cloneOperands({source, replacement}));
 
   workspace.invalidateGenerated();
-  EXPECT_FALSE(workspace.lookupGenerated(source));
+  EXPECT_FALSE(workspace.generated.lookupOrNull(source));
   EXPECT_FALSE(workspace.cloneOperands(op->getOperands()));
   EXPECT_TRUE(workspace.aggregation(source));
   EXPECT_EQ(workspace.loopID(op), 0u);
 
-  workspace.bindGenerated(source, replacement, false);
+  workspace.generated.map(source, replacement);
   workspace.invalidateSource();
   EXPECT_FALSE(workspace.loopID(op));
   EXPECT_FALSE(workspace.aggregation(source));
-  EXPECT_FALSE(workspace.lookupGenerated(source));
+  EXPECT_FALSE(workspace.generated.lookupOrNull(source));
   EXPECT_FALSE(workspace.cloneOperands(op->getOperands()));
 }
 
