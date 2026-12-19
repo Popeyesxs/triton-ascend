@@ -844,9 +844,10 @@ class TestFrontendSnapshot(unittest.TestCase):
 
 
 @pytest.mark.parametrize('test_name,implementations', [
-    ('EffectProjectionTest', ['BatchFactsJSON.cpp']),
+    ('EffectProjectionTest', ['BatchProjection.cpp', 'BatchFactsJSON.cpp']),
     ('AffineProfilesTest',
-     ['BatchAffine.cpp', 'BatchRangeAnalysis.cpp', 'BatchLoopSchedule.cpp', 'BatchLoopLegality.cpp']),
+     ['BatchProjection.cpp', 'BatchAffine.cpp', 'BatchRangeAnalysis.cpp', 'BatchLoopSchedule.cpp',
+      'BatchLoopLegality.cpp', 'BatchLayoutAnalysis.cpp', 'BatchFactsJSON.cpp']),
 ])
 def test_checked_batching_values_under_ubsan(tmp_path, test_name, implementations):
     import os
@@ -889,7 +890,7 @@ def test_checked_batching_values_under_ubsan(tmp_path, test_name, implementation
     # symbols which a no-RTTI LLVMSupport intentionally does not export.
     if subprocess.check_output([llvm, '--has-rtti'], text=True).strip() == 'NO':
         command.insert(1, '-fno-rtti')
-    subprocess.run(command, capture_output=True, text=True, check=True)
+    subprocess.run(command, check=True)
     result = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
     if test_name == 'EffectProjectionTest':
         assert 'owned effect projection regressions passed' in result.stdout
