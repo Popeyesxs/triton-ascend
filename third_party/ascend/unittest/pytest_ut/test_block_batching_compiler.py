@@ -910,3 +910,34 @@ def test_cv_static_clones_resolve_nested_program_queries(tmp_path, factor):
     module.walk(collect)
     assert len(pairs) == factor and len({grid for grid, _ in pairs}) == 1
     assert len({pid for _, pid in pairs}) == factor
+
+
+@pytest.mark.parametrize("factor", [2, 4])
+@pytest.mark.parametrize("initializer", ["matrix", "constant"])
+def test_cv_spatial_control_commit_or_retry(tmp_path, factor, initializer):
+    source = _shared_accumulator_ir('m', initializer)
+    source = source.replace(
+        '    %dot =', """    %ny = tt.get_num_programs y : i32
+    %ok = arith.cmpi sgt, %limit, %ny : i32
+    scf.if %ok {
+      %dot =""").replace('    tt.return', '    }\n    tt.return')
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, factor, 0, 'semantic_only', True, True)
+    assert report['compile_status'] == 'REWRITTEN' and module.verify(), report
+    _check_batch_mapping(module)
+    guard = json.loads(report['guard_json'])
+    count = factor if initializer == 'matrix' else 1
+    text = str(module)
+    assert text.count('tt.dot ') == text.count('tt.store ') == text.count('scf.if ') == count
+    assert text.count('tt.get_program_id') == 1 and 'tt.get_num_programs' not in text
+    assert len(guard['accesses']) == len(guard['obligations']) == (4 if initializer == 'matrix' else 3)
+    if initializer == 'matrix':
+        assert report['cv_lowering'] == 'static_uniform_control_lanes_v1'
+        assert guard['cv_loop_fusion_rejection'] == 'CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN'
+        assert guard['cv_control_flow_contract']['lane_semantics'] == 'original_program_clone'
+        assert 'cv_mask_contract' not in guard and 'tt.cv_batch_full_mkn' not in text
+        assert f'tensor<{factor * 4}x4xf32>' not in text
+    else:
+        assert report['cv_lowering'] == 'm_concat_matmul_uniform_control'
+        assert 'cv_loop_fusion_rejection' not in guard
+        assert guard['cv_control_flow_contract']['lane_semantics'] == 'spatial_concatenation'

@@ -34,7 +34,7 @@ public:
   BatchRewrite(ModuleOp module, BatchRequest request)
       : module(module), request(request), diagnosticOp(module.getOperation()),
         axis(request.axis) {}
-  Result run(bool fuseControlFlow = false);
+  Result run();
 
 private:
   ModuleOp module;
@@ -83,14 +83,14 @@ private:
   std::string validateSource(unsigned indexBits);
   bool collect();
   std::string validateOp(Operation &op, unsigned indexBits);
-  Result analyze(unsigned indexBits, bool fuseControlFlow);
-  Result checkLoops(bool fuseControlFlow);
+  Result analyze(unsigned indexBits);
+  Result checkLoops();
   LogicalResult planEffects();
   bool acceptPlan(BatchStrategy strategy,
                   std::optional<BatchLogicalAxis> loopAxis);
   Result rewriteVV();
   Result rewriteSequential(scf::ForOp scheduledLoop);
-  Result rewriteCV(bool fuseControlFlow);
+  Result rewriteCV();
   Result lowerLanes(const MatrixLanes *matrix = nullptr);
   LogicalResult setGridMapping();
   Result finalizeLanes(Value group, bool maskedBatch);

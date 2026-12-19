@@ -55,10 +55,13 @@ public:
 
   BatchResult<Value> emit() {
     auto &entry = function.getBody().front();
-    Block *source = rewriter.splitBlock(&entry, entry.begin());
+    // Build out of line. A declined matrix attempt leaves the source intact
+    // for the static-lane strategy, including captured values in SCF regions.
+    Region staged;
+    Block *output = rewriter.createBlock(&staged);
     workspace.semanticAccesses.resize(plan.facts().accesses().size(), nullptr);
     Value group = emitGrid();
-    for (Operation &op : *source) {
+    for (Operation &op : entry) {
       if (failed(emitOp(&op, {})))
         return rejection ? BatchResult<Value>::decline(std::move(*rejection))
                          : BatchResult<Value>::error({});
@@ -72,7 +75,8 @@ public:
     generated =
         {}; // Release value, block and operation bindings before erasure.
     workspace.invalidateSource();
-    rewriter.eraseBlock(source);
+    entry.clear();
+    rewriter.mergeBlocks(output, &entry);
     return BatchResult<Value>::success(group);
   }
 
@@ -93,7 +97,6 @@ private:
   }
 
   Value emitGrid() {
-    rewriter.setInsertionPointToStart(&function.getBody().front());
     auto lane64 = RankedTensorType::get({lanes}, i64);
     Value group = rewriter.clone(*pidSource)->getResult(0);
     // First original program ID covered by the folded group. Program-axis

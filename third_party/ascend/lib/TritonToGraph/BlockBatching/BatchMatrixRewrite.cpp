@@ -250,8 +250,8 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
 // original access guard proves bounds, no overflow and disjoint effects.
 LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
                                   int axis, int64_t factor,
-                                  Operation *pidSource) {
-  const unsigned originalArgCount = function.getNumArguments();
+                                  Operation *pidSource,
+                                  unsigned originalArgCount) {
   if (failed(addProgramGridHiddenExtentArguments(function, 3)))
     return failure();
   IRRewriter rewriter(module.getContext());
@@ -409,7 +409,7 @@ FailureOr<StringRef> MatrixLanes::transposeLoad(triton::LoadOp load, Value ptr,
   return StringRef{};
 }
 
-BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
+BatchRewrite::Result BatchRewrite::rewriteCV() {
   // CV lowering changes matrix dimensions and may share an operand. The
   // terminal-read relaxation for VV does not prove those transformations.
   // Keep CV on the original byte-domain contract until an opaque-address
@@ -499,132 +499,133 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
     report.cvLowering = lowering.str();
     if (!acceptPlan(BatchStrategy::MatrixStaticLanes, logicalAxis) ||
         failed(rewriteStructuredCV(module, function, axis, request.factor,
-                                   pidSources[axis])))
+                                   pidSources[axis], originalArgCount)))
       return failure();
     return finishRankTwo();
   };
 
-  if (cvControlFlow && !fuseControlFlow) {
-    std::string fusionReason = "CV_LOOP_BATCH_MATMUL_DISABLED";
-    if (sharedCV || request.cvBatchMatmul.value_or(false)) {
-      // A failed eligibility proof must not leave partly widened regions
-      // in the lane-clone fallback. Try the complete region rewrite in a
-      // nested sandbox; internal verification errors still propagate.
-      OwningOpRef<ModuleOp> fused(module.clone());
-      auto attempt = BatchRewrite(fused.get(), request).run(true);
-      if (failed(attempt))
-        return failure();
-      if (attempt->status == "REWRITTEN") {
-        ModuleOp candidate = fused.get();
-        module->setAttrs(candidate->getAttrs());
-        module.getBodyRegion().takeBody(candidate.getBodyRegion());
-        return attempt;
-      }
-      if (attempt->status != "REJECTED") {
-        module.emitError("unexpected CV fusion rewrite status: ")
-            << attempt->status;
-        return failure();
-      }
-      fusionReason = attempt->reason;
-    }
+  if (cvControlFlow && !sharedCV && !request.cvBatchMatmul.value_or(false))
     return staticLanes("static_uniform_control_lanes_v1",
-                       "cv_loop_fusion_rejection", fusionReason);
-  }
-  if (sharedCV) {
-    std::string reason;
-    if (!acceptPlan(BatchStrategy::MatrixSpatial, logicalAxis))
-      return failure();
-    if (failed(rewriteSpatialCV(module, function, axis, request.factor,
-                                report.cvLowering, reason))) {
-      if (reason.empty())
+                       "cv_loop_fusion_rejection",
+                       "CV_LOOP_BATCH_MATMUL_DISABLED");
+
+  auto tryFusion = [&]() -> Result {
+    if (sharedCV) {
+      std::string reason;
+      if (!acceptPlan(BatchStrategy::MatrixSpatial, logicalAxis))
         return failure();
-      diagnosticOp = function;
-      return reject(reason);
-    }
-    report.cvMode = "spatial_concat_v1";
-    if (cvControlFlow) {
-      report.cvLowering = report.cvLowering == "m_concat_matmul"
-                              ? "m_concat_matmul_uniform_control"
-                              : "n_concat_matmul_uniform_control";
-      extendGuard("spatial_concatenation", 2);
-    }
-    return finishRankTwo();
-  }
-  // The stock consumer has no linked int8->int32 batch-MMA implementation.
-  // Retain rank-two integer dots instead of generating a known unlowerable
-  // rank-three call. Spatial M/N above still performs a single wider dot.
-  if (integerCV) {
-    if (cvControlFlow)
-      return reject("CV_INTEGER_BATCH_MATMUL_UNAVAILABLE");
-    return staticLanes(
-        "static_integer_lanes_v1", "cv_integer_contract",
-        llvm::json::Object{{"version", 1},
-                           {"input_bits", 8},
-                           {"accumulator_bits", 32},
-                           {"lane_semantics", "original_program_clone"},
-                           {"dot_rank", 2}});
-  }
-  MatrixLanes matrix{workspace};
-  std::optional<llvm::json::Object> batchContract;
-  bool batchMatmul = request.cvBatchMatmul.value_or(false);
-  if (!request.cvBatchMatmul.has_value() && !cvControlFlow &&
-      !report.structuredMasks && llvm::none_of(validated, [&](Operation *op) {
-        return isSelectedProgramDivision(op, axis);
-      })) {
-    // Reuse the existing coordinate/footprint proof. Other shapes retain
-    // their previous lowering without a second analysis or rewrite.
-    batchContract = cvMaskContract(dots, workspace);
-    batchMatmul = batchContract.has_value();
-  }
-  if (batchMatmul) {
-    // The packaged rank-three consumer miscomputes loop-carried dot
-    // accumulators, even with a full reduction tile. Let the enclosing
-    // transactional attempt retain independent rank-two lane recurrences.
-    if (cvControlFlow)
-      for (auto dot : dots)
-        if (!constantZero(dot.getC())) {
-          diagnosticOp = dot;
-          return reject("CV_BATCH_CONTROL_ACCUMULATOR_NOT_VALIDATED");
-        }
-    // A group that crosses a quotient period needs a discontinuous lane
-    // address. The consumer's per-lane assembly before batch MMA is not
-    // validated for this path; retain the transactional lane fallback.
-    for (Operation *op : validated) {
-      if (!isSelectedProgramDivision(op, axis))
-        continue;
-      auto constant = op->getOperand(1).getDefiningOp<arith::ConstantOp>();
-      auto period =
-          constant ? dyn_cast<IntegerAttr>(constant.getValue()) : IntegerAttr{};
-      if (!period || !period.getType().isInteger(32) || period.getInt() <= 0 ||
-          period.getInt() % request.factor) {
-        diagnosticOp = op;
-        return reject("CV_BATCH_QUOTIENT_GROUP_CROSSES_PERIOD");
+      if (failed(rewriteSpatialCV(module, function, axis, request.factor,
+                                  report.cvLowering, reason))) {
+        if (reason.empty())
+          return failure();
+        diagnosticOp = function;
+        return reject(reason);
       }
-      matrix.periods[op] = period.getInt();
-    }
-    for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
-      auto &ir = workspace.facts->projection();
-      if (ir.uses(fact.mask).usesProgram(axis) ||
-          !rectangularBatchMask(ir, fact.mask, fact.shape.size())) {
-        diagnosticOp = workspace.sourceAccesses()[id];
-        return reject("CV_BATCH_MASK_RECTANGLE_NOT_PROVEN");
+      report.cvMode = "spatial_concat_v1";
+      if (cvControlFlow) {
+        report.cvLowering = report.cvLowering == "m_concat_matmul"
+                                ? "m_concat_matmul_uniform_control"
+                                : "n_concat_matmul_uniform_control";
+        extendGuard("spatial_concatenation", 2);
       }
+      return finishRankTwo();
     }
-    if (!batchContract)
+    // The stock consumer has no linked int8->int32 batch-MMA implementation.
+    // Retain rank-two integer dots instead of generating a known unlowerable
+    // rank-three call. Spatial M/N above still performs a single wider dot.
+    if (integerCV) {
+      if (cvControlFlow)
+        return reject("CV_INTEGER_BATCH_MATMUL_UNAVAILABLE");
+      return staticLanes(
+          "static_integer_lanes_v1", "cv_integer_contract",
+          llvm::json::Object{{"version", 1},
+                             {"input_bits", 8},
+                             {"accumulator_bits", 32},
+                             {"lane_semantics", "original_program_clone"},
+                             {"dot_rank", 2}});
+    }
+    MatrixLanes matrix{workspace};
+    std::optional<llvm::json::Object> batchContract;
+    bool batchMatmul = request.cvBatchMatmul.value_or(false);
+    if (!request.cvBatchMatmul.has_value() && !cvControlFlow &&
+        !report.structuredMasks && llvm::none_of(validated, [&](Operation *op) {
+          return isSelectedProgramDivision(op, axis);
+        })) {
+      // Reuse the existing coordinate/footprint proof. Other shapes retain
+      // their previous lowering without a second analysis or rewrite.
       batchContract = cvMaskContract(dots, workspace);
-    if (!batchContract)
-      return reject("CV_MASKED_DOT_COORDINATES_NOT_PROVEN");
-    extendGuard("independent_batch", 3, "cv_mask_contract",
-                std::move(*batchContract));
-    // Keep the original masked-load values and masked-store effects. There
-    // is no all-true launch proof and no mask erasure in this path.
-    report.cvLowering = cvControlFlow ? "rank3_uniform_control_batch_v1"
-                                      : "rank3_masked_batch_v1";
-  } else if (report.structuredMasks) {
-    return staticLanes("static_masked_lanes_v1");
+      batchMatmul = batchContract.has_value();
+    }
+    if (batchMatmul) {
+      // The packaged rank-three consumer miscomputes loop-carried dot
+      // accumulators, even with a full reduction tile. Let the enclosing
+      // transactional attempt retain independent rank-two lane recurrences.
+      if (cvControlFlow)
+        for (auto dot : dots)
+          if (!constantZero(dot.getC())) {
+            diagnosticOp = dot;
+            return reject("CV_BATCH_CONTROL_ACCUMULATOR_NOT_VALIDATED");
+          }
+      // A group that crosses a quotient period needs a discontinuous lane
+      // address. The consumer's per-lane assembly before batch MMA is not
+      // validated for this path; retain the transactional lane fallback.
+      for (Operation *op : validated) {
+        if (!isSelectedProgramDivision(op, axis))
+          continue;
+        auto constant = op->getOperand(1).getDefiningOp<arith::ConstantOp>();
+        auto period = constant ? dyn_cast<IntegerAttr>(constant.getValue())
+                               : IntegerAttr{};
+        if (!period || !period.getType().isInteger(32) ||
+            period.getInt() <= 0 || period.getInt() % request.factor) {
+          diagnosticOp = op;
+          return reject("CV_BATCH_QUOTIENT_GROUP_CROSSES_PERIOD");
+        }
+        matrix.periods[op] = period.getInt();
+      }
+      for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
+        auto &ir = workspace.facts->projection();
+        if (ir.uses(fact.mask).usesProgram(axis) ||
+            !rectangularBatchMask(ir, fact.mask, fact.shape.size())) {
+          diagnosticOp = workspace.sourceAccesses()[id];
+          return reject("CV_BATCH_MASK_RECTANGLE_NOT_PROVEN");
+        }
+      }
+      if (!batchContract)
+        batchContract = cvMaskContract(dots, workspace);
+      if (!batchContract)
+        return reject("CV_MASKED_DOT_COORDINATES_NOT_PROVEN");
+      extendGuard("independent_batch", 3, "cv_mask_contract",
+                  std::move(*batchContract));
+      // Keep the original masked-load values and masked-store effects. There
+      // is no all-true launch proof and no mask erasure in this path.
+      report.cvLowering = cvControlFlow ? "rank3_uniform_control_batch_v1"
+                                        : "rank3_masked_batch_v1";
+    } else if (report.structuredMasks) {
+      return staticLanes("static_masked_lanes_v1");
+    }
+    if (!acceptPlan(BatchStrategy::MatrixBatch, logicalAxis))
+      return failure();
+    return lowerLanes(batchMatmul ? &matrix : nullptr);
+  };
+  if (!cvControlFlow)
+    return tryFusion();
+
+  // Both emitters stage their IR until success. Retry only a modeled decline,
+  // reusing normalized operations, variation and the same frozen effects.
+  auto before = report;
+  auto *source = diagnosticOp;
+  auto attempt = tryFusion();
+  if (failed(attempt) || attempt->status != "REJECTED")
+    return attempt;
+  report = std::move(before);
+  diagnosticOp = source;
+  matrixExtensions = llvm::json::Object{};
+  workspace.invalidateGenerated();
+  if (plan) {
+    pendingEffects = plan->effects();
+    plan.reset();
   }
-  if (!acceptPlan(BatchStrategy::MatrixBatch, logicalAxis))
-    return failure();
-  return lowerLanes(batchMatmul ? &matrix : nullptr);
+  return staticLanes("static_uniform_control_lanes_v1",
+                     "cv_loop_fusion_rejection", attempt->reason);
 }
 } // namespace mlir::triton::cfg

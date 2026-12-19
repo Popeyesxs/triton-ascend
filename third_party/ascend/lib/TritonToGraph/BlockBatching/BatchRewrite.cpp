@@ -173,7 +173,7 @@ BatchRewrite::Result BatchRewrite::reject(StringRef reason) {
   return std::move(report);
 }
 
-BatchRewrite::Result BatchRewrite::run(bool fuseControlFlow) {
+BatchRewrite::Result BatchRewrite::run() {
   if (!request.isValid())
     return failure();
   if (request.factor == 1) {
@@ -192,8 +192,7 @@ BatchRewrite::Result BatchRewrite::run(bool fuseControlFlow) {
   request.semanticOnly |= request.cv;
   unsigned indexBits = getBatchIndexBitWidth(module);
   auto reason = validateSource(indexBits);
-  auto result =
-      reason.empty() ? analyze(indexBits, fuseControlFlow) : reject(reason);
+  auto result = reason.empty() ? analyze(indexBits) : reject(reason);
   // Keep the original description on declines. Successful VV plans add the
   // actual generated domains before this single serialization.
   if (succeeded(result) && aggregations && result->computationJSON.empty())
@@ -388,8 +387,7 @@ std::string BatchRewrite::validateOp(Operation &op, unsigned indexBits) {
   return {};
 }
 
-BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
-                                           bool fuseControlFlow) {
+BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits) {
   if (!request.cv) {
     auto reason = analyzeAggregation();
     if (failed(reason))
@@ -450,7 +448,7 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
               [&] { return analyze(candidate); })) {
         axis = candidate;
         sourceLayouts = std::move(layouts);
-        return checkLoops(fuseControlFlow);
+        return checkLoops();
       }
       if (candidate == axis)
         sourceLayouts = std::move(layouts);
@@ -463,10 +461,10 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
     applyBatchDiagnostic(report, *rejected);
     return std::move(report);
   }
-  return checkLoops(fuseControlFlow);
+  return checkLoops();
 }
 
-BatchRewrite::Result BatchRewrite::checkLoops(bool fuseControlFlow) {
+BatchRewrite::Result BatchRewrite::checkLoops() {
   // Matrix lanes retain scalar, uniform loop bounds.
   auto varies = [&](Value value) { return workspace.isVarying(value); };
   if (cvControlFlow) {
@@ -507,7 +505,7 @@ BatchRewrite::Result BatchRewrite::checkLoops(bool fuseControlFlow) {
 
   if (!request.cv && failed(planEffects()))
     return reject("UNPROVEN_MEMORY_NONINTERFERENCE");
-  auto result = request.cv ? rewriteCV(fuseControlFlow) : rewriteVV();
+  auto result = request.cv ? rewriteCV() : rewriteVV();
   // Before acceptance the candidate owns the obligations. After acceptance
   // the immutable plan owns them. Declines retain diagnostic evidence only.
   if (succeeded(result) && result->status == "REJECTED" && effectsPlanned) {

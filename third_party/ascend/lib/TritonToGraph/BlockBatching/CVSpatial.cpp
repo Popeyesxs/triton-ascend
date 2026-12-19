@@ -425,12 +425,13 @@ public:
       return reject("HIDDEN_ARGUMENT_CONFLICT");
     mapped.map(function.getArguments(), function.getArguments());
     auto &entry = function.getBody().front();
-    Block *source = rw.splitBlock(&entry, entry.begin());
-    rw.setInsertionPointToEnd(&entry);
-    for (Operation &op : *source)
+    Region staged;
+    Block *output = rw.createBlock(&staged);
+    for (Operation &op : entry)
       if (failed(rewrite(&op)))
         return failure();
-    rw.eraseBlock(source);
+    entry.clear();
+    rw.mergeBlocks(output, &entry);
     return success();
   }
 };
