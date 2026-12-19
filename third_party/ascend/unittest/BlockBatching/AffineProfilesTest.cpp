@@ -119,7 +119,7 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   source.bytes = 4;
   source.byteOffset = scale(linear, 4);
   source.mask = bound(linear);
-  llvm::SmallVector<BatchFacts::Access, 0> group(6, source);
+  llvm::SmallVector<BatchFacts::Access, 0> group(9, source);
   group[1].write = true;
   group[1].root = 1;
   group[2].bytes = 8;
@@ -127,6 +127,12 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   group[4].mask = ir.make<arith::AndIOp>(source.mask, source.mask);
   group[5].mask =
       bound(add(scale(pid, 8), add(scale(ir.range(0, x), 4), ir.range(0, y))));
+  // A missing local or program coefficient must break the chain even
+  // when the innermost stride is unchanged. A canceled term contributes zero.
+  group[6].byteOffset = scale(add(scale(pid, 8), add(scale(x, 3), y)), 4);
+  group[7].byteOffset = scale(add(scale(pid, 7), add(scale(x, 4), y)), 4);
+  auto other = ir.input(K::Program, 1);
+  group[8].mask = bound(add(linear, ir.make<arith::SubIOp>(other, other)));
   auto facts = BatchFacts::createChecked(std::move(group), {}, storage);
   assert(facts);
   BatchLayoutPlanner planner(*facts);
@@ -153,6 +159,9 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   assert(plans[3].action == BatchLayoutPlan::Keep);
   assert(plans[4].reason == "MASK_NOT_INTERVAL_OR_RECTANGLE");
   assert(plans[5].reason == "MULTI_AXIS_PROVENANCE_UNPROVEN");
+  assert(plans[6].reason == "STRIDE_CHAIN_UNPROVEN" &&
+         plans[7].reason == "STRIDE_CHAIN_UNPROVEN" &&
+         plans[8].reason == plans[0].reason && plans[8].canMaterialize());
   auto shared = planner.plan(1, 2);
   assert(shared.front().reason == "SHARED_ACCESS" &&
          shared.front().maskClass == BatchLayoutPlan::Shared);
