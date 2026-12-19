@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "TritonToGraph/Analysis/AffineCoefficient.h"
+#include "llvm/ADT/MapVector.h"
 namespace mlir::triton::cfg {
 Value BatchAffineForm::emit(BatchProjection &ir, const Coefficient &row) const {
   if (row.parameters.empty())
@@ -36,16 +37,10 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
   using K = BatchInput;
   const bool coordinates = profile == Profile::Coordinates;
   const bool parameter = profile == Profile::Parameter;
-  SmallVector<Key> dims;
-  SmallVector<Value> symbols;
-  auto intern = [](auto &slots, auto key) -> unsigned {
-    auto it = llvm::find(slots, key);
-    if (it == slots.end()) {
-      slots.push_back(key);
-      return slots.size() - 1;
-    }
-    return it - slots.begin();
-  };
+  // Keep the exact scalar SSA binding alongside its affine column. Profile
+  // keys deliberately coalesce the split divisor outside address analysis.
+  llvm::SmallMapVector<Key, Value, 8> dims;
+  llvm::SmallMapVector<Value, unsigned, 4> symbols;
   auto flattenForm = [&](AffineExpr value) -> std::optional<BatchAffineForm> {
     BatchAffineForm result;
     bool valid = true;
@@ -58,15 +53,17 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
         c.parameters.assign(row.begin(), row.end());
       if (!index)
         result.offset = std::move(c);
-      else if (profile == Profile::Integer || !c.is(0))
-        result.terms.emplace_back(dims[index - 1], std::move(c));
+      else if (profile == Profile::Integer || !c.is(0)) {
+        auto [key, input] = dims.begin()[index - 1];
+        result.terms.push_back({key, input, std::move(c)});
+      }
     };
     if (failed(graph::extractLinearCoefficients(value, dims.size(),
                                                 symbols.size(), emit)) ||
         !valid || (parameter && result.terms.size() > 32))
       return {};
     llvm::sort(result.terms,
-               [](const auto &a, const auto &b) { return a.first < b.first; });
+               [](const auto &a, const auto &b) { return a.key < b.key; });
     return result;
   };
   // Bound the absolute sum before MLIR reassociates any coefficients.
@@ -98,14 +95,14 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
       if (parameter && kind == K::Argument) {
         if (scalarBits(a) != 32 && scalarBits(a) != 64)
           return {};
-        return Term{getAffineSymbolExpr(intern(symbols, a), ctx), 1, false,
-                    true};
+        auto it = symbols.try_emplace(a, symbols.size()).first;
+        return Term{getAffineSymbolExpr(it->second, ctx), 1, false, true};
       }
       bool split = parameter && (kind == K::Quotient || kind == K::Remainder);
       if (split && extent <= 0)
         return {};
-      unsigned pos = intern(dims, Key{kind, id, split ? extent : 0});
-      return Term{getAffineDimExpr(pos, ctx), 1, true, false};
+      auto it = dims.try_emplace(Key{kind, id, split ? extent : 0}, a).first;
+      return Term{getAffineDimExpr(it - dims.begin(), ctx), 1, true, false};
     }
     auto operand = [&](unsigned i) { return sourceOperand(op->getOperand(i)); };
     if (isa<arith::ExtSIOp>(op))
@@ -210,7 +207,7 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
     return {};
   auto form = flattenForm(term->value);
   if (form && form->symbolic()) {
-    for (auto [i, symbol] : llvm::enumerate(symbols))
+    for (auto [symbol, i] : symbols)
       form->columns.emplace_back(i, symbol);
     auto key = [&](Value v) {
       return std::make_pair(ir.binding(v).id, scalarBits(v));

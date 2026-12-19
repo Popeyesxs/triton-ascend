@@ -167,7 +167,7 @@ bool rectangularBatchMask(const BatchProjection &ir, Value expr,
     return false;
   if (left->terms.empty())
     return nonnegative;
-  return left->terms.size() == 1 && left->terms.begin()->second.is(1);
+  return left->terms.size() == 1 && left->terms.front().coefficient.is(1);
 }
 
 bool constantTrueMask(Value mask) {

@@ -28,16 +28,22 @@ struct BatchAffineForm {
   SmallVector<std::pair<unsigned, Value>, 0> columns;
   Value emit(BatchProjection &ir, const Coefficient &row) const;
   Coefficient offset;
-  SmallVector<std::pair<Key, Coefficient>, 1> terms;
+  struct Dimension {
+    Key key;
+    Value input;
+    Coefficient coefficient;
+  };
+  SmallVector<Dimension, 1> terms;
   const Coefficient &lookup(Key key) const {
     static const Coefficient zero;
-    auto it = llvm::find_if(
-        terms, [&](const auto &term) { return term.first == key; });
-    return it == terms.end() ? zero : it->second;
+    auto it = llvm::lower_bound(terms, key, [](const auto &term, Key wanted) {
+      return term.key < wanted;
+    });
+    return it != terms.end() && it->key == key ? it->coefficient : zero;
   }
   bool symbolic() const {
     return !offset.parameters.empty() || llvm::any_of(terms, [](const auto &t) {
-      return !t.second.parameters.empty();
+      return !t.coefficient.parameters.empty();
     });
   }
   enum class Profile { Integer, Parameter, Coordinates };

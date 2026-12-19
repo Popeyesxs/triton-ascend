@@ -104,10 +104,10 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
                                  BatchAffineForm::Profile::Integer);
     if (!form || !form->offset.is(0) || form->terms.size() != 1)
       return std::nullopt;
-    const auto &[key, coefficient] = *form->terms.begin();
-    if (key != BatchAffineForm::Key{kind, gridAxis, 0})
+    const auto &term = form->terms.front();
+    if (term.key != BatchAffineForm::Key{kind, gridAxis, 0})
       return std::nullopt;
-    return coefficient.constant;
+    return term.coefficient.constant;
   };
   auto perProgram = soleCoefficient(loop.lower, BatchInput::Program);
   auto perStep = soleCoefficient(loop.step, BatchInput::Grid);

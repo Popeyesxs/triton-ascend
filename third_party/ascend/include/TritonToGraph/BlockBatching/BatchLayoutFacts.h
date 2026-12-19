@@ -10,12 +10,6 @@
 namespace mlir::triton::cfg {
 using llvm::SmallVector;
 inline constexpr unsigned kBatchLayoutPlannerVersion = 3;
-struct BatchLayoutTerm {
-  BatchInput::Kind kind;
-  int64_t id;
-  Value coefficient;
-  int64_t divisor = 0;
-};
 struct BatchLayoutPlan {
   enum Action { Keep, MemoryView, PointwiseRegion };
   Action action = Keep;
@@ -29,9 +23,10 @@ struct BatchLayoutPlan {
   Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;
   bool linearMemoryView = false, canMaterialize = false;
-  SmallVector<BatchLayoutTerm> restTerms;
-  // Loop ID and signed coefficient in the source mask's logical coordinate.
-  SmallVector<std::pair<int64_t, int64_t>, 0> maskInductions;
+  // Original SSA inputs paired with their element or mask coefficients.
+  SmallVector<std::pair<Value, Value>> restTerms;
+  SmallVector<std::pair<Value, int64_t>, 0> maskInductions;
+  bool loopUnitsMatch = true;
   SmallVector<Value> residualMasks;
   std::string reason = "DIRECTION_UNPROVEN", maskClass = "unknown";
   std::string location;

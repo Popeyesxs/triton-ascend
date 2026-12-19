@@ -54,7 +54,7 @@ bool redundantNonnegativeBound(const BatchProjection &ir, Forms &directions,
       lookup(ir, directions, cmp.getRhs(), BatchAffineForm::Profile::Integer);
   return form && form->offset.constant >= 0 &&
          llvm::all_of(form->terms, [](const auto &term) {
-           return term.second.constant >= 0;
+           return term.coefficient.constant >= 0;
          });
 }
 void conjuncts(const BatchProjection &ir, Forms &directions, E mask,
@@ -84,37 +84,30 @@ bool bindProgramDirection(Forms &directions, E predicate,
       lookup(ir, directions, cmp.getLhs(), BatchAffineForm::Profile::Integer);
   if (!form)
     return false;
-  SmallVector<int64_t> axes;
-  for (const auto &[key, coefficient] : form->terms) {
+  int64_t extent = 1;
+  SmallVector<int64_t> axes, shape;
+  weights.clear();
+  for (const auto &[key, input, coefficient] : form->terms) {
+    auto [kind, id, divisor] = key;
     int64_t value = coefficient.constant;
     if (!value)
       continue;
-    if (std::get<0>(key) == K::Coordinate && value > 0)
-      axes.push_back(std::get<1>(key));
-    // The mask may advance independently of the pointer (e.g. a fixed
-    // column bound shared by successive rows).
-    else if (std::get<0>(key) == K::Induction)
-      plan.maskInductions.emplace_back(std::get<1>(key), value);
+    if (kind == K::Coordinate && value > 0) {
+      if (id < 0 || static_cast<uint64_t>(id) >= fact.shape.size() ||
+          fact.shape[id] <= 0 ||
+          llvm::MulOverflow(extent, fact.shape[id], extent))
+        return false;
+      axes.push_back(id);
+      shape.push_back(fact.shape[id]);
+      weights.push_back(value);
+    } else if (kind == K::Induction)
+      // The mask can move independently of the pointer.
+      plan.maskInductions.emplace_back(input, value);
     else if (key != Key{K::Program, plan.gridAxis, 0})
       return false;
   }
-  if (axes.empty())
-    return false;
-  int64_t extent = 1;
-  SmallVector<int64_t> shape;
-  for (int64_t axis : axes) {
-    if (axis < 0 || axis >= static_cast<int64_t>(fact.shape.size()) ||
-        fact.shape[axis] <= 0 ||
-        llvm::MulOverflow(extent, fact.shape[axis], extent))
-      return false;
-    shape.push_back(fact.shape[axis]);
-  }
-  auto strides = mlir::computeStrides(shape);
-  weights.assign(strides.begin(), strides.end());
-  for (auto [axis, weight] : llvm::zip_equal(axes, weights))
-    if (form->lookup({K::Coordinate, axis, 0}).constant != weight)
-      return false;
-  if (form->lookup({K::Program, plan.gridAxis, 0}).constant != extent)
+  if (axes.empty() || weights != mlir::computeStrides(shape) ||
+      form->lookup({K::Program, plan.gridAxis, 0}).constant != extent)
     return false;
   plan.localAxes = std::move(axes);
   plan.tileExtent = extent;
@@ -125,15 +118,14 @@ bool bindProgramDirection(Forms &directions, E predicate,
 // The last local dimension sets the byte stride. Every other local
 // dimension and the grid axis must continue that same mixed-radix chain.
 bool hasStrideChain(const BatchAffineForm &address, const BatchLayoutPlan &plan,
-                    ArrayRef<int64_t> weights) {
-  const auto &stride =
-      address.lookup({K::Coordinate, plan.localAxes.back(), 0});
+                    ArrayRef<int64_t> weights, const BatchCoefficient &stride) {
   if (stride.parameters.empty() && stride.constant <= 0)
     return false;
   auto matches = [&](Key key, int64_t weight) {
     return address.lookup(key).divide(weight) == stride;
   };
-  for (auto [local, weight] : llvm::zip_equal(plan.localAxes, weights))
+  for (auto [local, weight] : llvm::zip_equal(
+           ArrayRef<int64_t>(plan.localAxes).drop_back(), weights.drop_back()))
     if (!matches({K::Coordinate, local, 0}, weight))
       return false;
   return matches({K::Program, plan.gridAxis, 0}, plan.tileExtent);
@@ -143,12 +135,12 @@ bool hasStrideChain(const BatchAffineForm &address, const BatchLayoutPlan &plan,
 // element offsets. Preserve the reason, action and partial proof on refusal.
 const char *planElementLayout(const BatchFacts::Access &fact,
                               const BatchAffineForm &address,
+                              const BatchCoefficient &byteStride,
                               SmallVector<E> masks, int64_t factor,
                               BatchLayoutPlan &plan) {
   plan.maskClass = "linear_prefix";
   auto origin = address.offset.divide(fact.bytes);
-  auto stride = address.lookup({K::Coordinate, plan.localAxes.back(), 0})
-                    .divide(fact.bytes);
+  auto stride = byteStride.divide(fact.bytes);
   if (!origin || !stride)
     return "NON_ELEMENT_ALIGNED_LAYOUT";
   plan.symbolic = address.symbolic();
@@ -156,13 +148,13 @@ const char *planElementLayout(const BatchFacts::Access &fact,
   bool column =
       fact.shape.size() == 2 && plan.localAxes == SmallVector<int64_t>{1};
   // A rank-one tile can have a separate, uniform grid row origin.
-  bool rowVector =
-      fact.shape.size() == 1 && fact.loopIDs.empty() &&
-      plan.localAxes == SmallVector<int64_t>{0} &&
-      llvm::any_of(address.terms, [&](const auto &term) {
-        auto [kind, id, divisor] = term.first;
-        return kind == K::Program && id != plan.gridAxis && !term.second.is(0);
-      });
+  bool rowVector = fact.shape.size() == 1 && fact.loopIDs.empty() &&
+                   plan.localAxes == SmallVector<int64_t>{0} &&
+                   llvm::any_of(address.terms, [&](const auto &term) {
+                     auto [kind, id, divisor] = term.key;
+                     return kind == K::Program && id != plan.gridAxis &&
+                            !term.coefficient.is(0);
+                   });
   auto &ir = *plan.projection;
   plan.elementOrigin = address.emit(ir, *origin);
   plan.elementStride = address.emit(ir, *stride);
@@ -182,7 +174,7 @@ const char *planElementLayout(const BatchFacts::Access &fact,
   __int128 magnitude =
       maxCoordinate * stride->constant + magnitudeOf(origin->constant);
   bool simple = (leading || column) && fact.shape.size() <= 3;
-  for (const auto &[key, coefficient] : address.terms) {
+  for (const auto &[key, input, coefficient] : address.terms) {
     auto [kind, id, divisor] = key;
     if (coefficient.is(0) || key == Key{K::Program, plan.gridAxis, 0} ||
         (kind == K::Coordinate && llvm::is_contained(plan.localAxes, id)))
@@ -201,7 +193,11 @@ const char *planElementLayout(const BatchFacts::Access &fact,
       simple = false;
     plan.symbolic |= division;
     magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
-    plan.restTerms.push_back({kind, id, address.emit(ir, *scaled), divisor});
+    Value weight = address.emit(ir, *scaled);
+    if (kind == K::Induction)
+      plan.loopUnitsMatch &=
+          origin->is(0) && (stride->is(1) || weight == plan.elementStride);
+    plan.restTerms.emplace_back(input, weight);
   }
   // BatchInput order fixes the ABI order, then axis and divisor.
   plan.residualMasks = std::move(masks);
@@ -281,8 +277,11 @@ const char *planAccess(Forms &directions, Forms &addresses,
   // safely fall back to a full-tile read/select/write.
   if (!address && !leadingAxes(plan.localAxes) && offsetUses.parameter)
     plan.symbolicBridge = Bridge::Unknown;
-  if (!address || (offsetUses.splits & bit) ||
-      !hasStrideChain(*address, plan, weights))
+  if (!address || (offsetUses.splits & bit))
+    return "STRIDE_CHAIN_UNPROVEN";
+  const auto &stride =
+      address->lookup({K::Coordinate, plan.localAxes.back(), 0});
+  if (!hasStrideChain(*address, plan, weights, stride))
     return "STRIDE_CHAIN_UNPROVEN";
 
   // Remove only the exact bound consumed by the direction proof. A second
@@ -292,7 +291,8 @@ const char *planAccess(Forms &directions, Forms &addresses,
   for (Value predicate : residual)
     if (ir.uses(predicate).coordinates & fused)
       return "MASK_NOT_INTERVAL_OR_RECTANGLE";
-  return planElementLayout(fact, *address, std::move(residual), factor, plan);
+  return planElementLayout(fact, *address, stride, std::move(residual), factor,
+                           plan);
 }
 } // namespace
 

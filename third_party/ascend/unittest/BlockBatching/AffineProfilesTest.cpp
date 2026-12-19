@@ -272,8 +272,12 @@ int main() {
   assert(!cancel(pid, arg) && !cancel(arg, pid));
   auto biased = ir.combine<arith::AddIOp>(scaled, arg);
   auto onlyArg = ir.combine<arith::SubIOp>(biased, scaled);
-  assert(prove(mul(onlyArg, pid), Profile::Parameter)->terms ==
-         symbolic->terms);
+  auto restored = prove(mul(onlyArg, pid), Profile::Parameter);
+  assert(restored && restored->terms.size() == 1 &&
+         restored->terms.front().input == pid &&
+         restored->terms.front().key == symbolic->terms.front().key &&
+         restored->terms.front().coefficient ==
+             symbolic->terms.front().coefficient);
   assert(!prove(mul(onlyArg, arg), Profile::Parameter));
   assert(!prove(ir.combine<arith::MulIOp>(arg, arg), Profile::Parameter));
   assert(!prove(ir.input(K::Argument, 1, 16), Profile::Parameter));

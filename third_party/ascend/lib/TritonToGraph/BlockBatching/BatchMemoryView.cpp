@@ -393,15 +393,11 @@ BatchMemoryRewriter::rewriteMemoryView(Operation *op, const BatchPlan &batch,
     result.reason = "LOOP_NESTING_MISMATCH";
     return success();
   }
-  for (const auto &term : plan.restTerms)
-    if (term.kind == BatchInput::Induction &&
-        ((cfg::literal(plan.elementStride) != 1 &&
-          term.coefficient != plan.elementStride) ||
-         cfg::literal(plan.elementOrigin) != 0)) {
-      result.action = BatchLayoutPlan::Keep;
-      result.reason = "LOOP_MASK_UNIT_MISMATCH";
-      return success();
-    }
+  if (!plan.loopUnitsMatch) {
+    result.action = BatchLayoutPlan::Keep;
+    result.reason = "LOOP_MASK_UNIT_MISMATCH";
+    return success();
+  }
   // Both endpoints can fit i32 even when their difference does not.
   for (auto [id, loop] : llvm::zip_equal(fact.loopIDs, enclosing)) {
     if (inductionVars.contains(id))
@@ -431,9 +427,9 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   auto origin = [&](Value v) {
     return plan.origin ? add(v, ir.constant(plan.origin)) : v;
   };
-  auto iv = [&](unsigned id) {
+  auto iv = [&](Value v) {
+    unsigned id = ir.binding(v).id;
     const auto &loop = *batch.facts().findLoop(id);
-    Value v = ir.input(K::Induction, id, loop.bits);
     // The cyclic domain already absorbs pid*R. The actual difference was
     // widened and materialized in the loop body before this access.
     const auto &logical = batch.logicalAxis();
@@ -451,9 +447,9 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   values.map(pid, group);
   Value base = mul(pid, ir.constant(count)), local = coordinate(fusedTarget);
   Value logical = origin(base), shifted = logical;
-  for (auto [id, weight] : plan.maskInductions)
-    shifted =
-        add(shifted, weight == 1 ? iv(id) : mul(iv(id), ir.constant(weight)));
+  for (auto [input, weight] : plan.maskInductions)
+    shifted = add(shifted, weight == 1 ? iv(input)
+                                       : mul(iv(input), ir.constant(weight)));
   Value endpoint =
       origin(mul(ir.input(K::Grid, axis), ir.constant(plan.tileExtent)));
   Value limit = ir.combine<arith::MinSIOp>(plan.upper, endpoint);
@@ -502,20 +498,18 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   }
   if (literal(plan.elementOrigin) != 0)
     base = add(base, plan.elementOrigin);
-  for (const auto &t : plan.restTerms) {
-    bool tensor = t.kind == K::Coordinate;
-    Value v;
-    if (tensor) {
-      auto axis = mappedAxis(t.id);
+  for (auto [v, weight] : plan.restTerms) {
+    auto [kind, id, divisor] = ir.binding(v);
+    if (kind == K::Coordinate) {
+      auto axis = mappedAxis(id);
       if (!axis)
         return function.emitError("invalid projected axis");
       v = coordinate(*axis);
       values.map(v, range(*axis));
-    } else
-      v = t.kind == K::Induction ? iv(t.id)
-                                 : ir.input(t.kind, t.id, 32, t.divisor);
-    Value &part = tensor ? offset : base;
-    part = add(part, literal(t.coefficient) == 1 ? v : mul(v, t.coefficient));
+    } else if (kind == K::Induction)
+      v = iv(v);
+    Value &part = kind == K::Coordinate ? offset : base;
+    part = add(part, literal(weight) == 1 ? v : mul(v, weight));
   }
   Value scalar = lower(base, values), tensor = lower(offset, values);
   if (!scalar || !tensor || !mask)
