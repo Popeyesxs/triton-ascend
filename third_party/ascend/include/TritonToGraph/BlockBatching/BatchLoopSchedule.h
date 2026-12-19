@@ -8,10 +8,8 @@
 #include <optional>
 #include <string>
 namespace mlir::triton::cfg {
-// Layer 2 contract: every entry point in this header is a pure predicate.
-// It takes facts and returns a verdict. It must not take a ModuleOp, must not
-// create or erase any operation, and must be callable before any rewrite has
-// happened. Mirrors llvm::isSafeToUnrollAndJam.
+// Loop decisions and substitutions operate on owned facts. They never
+// modify the source function or inspect a candidate rewrite.
 
 // Original program coordinates, independent of the selected lowering.
 // Cyclic: lower = p*R, step = G*R. Program-lane batching retains each
@@ -45,6 +43,10 @@ BatchSchedule selectBatchLoopLowering(const BatchLoopFact *loop,
 // F <= R belong to the main legality predicate.
 BatchResult<BatchLogicalAxis>
 normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis);
+
+// Bind outer loops first. Reuse one mapping across the nest, including
+// bounds that themselves refer to an enclosing induction variable.
+void bindBatchLogicalAxis(const BatchLoopFact &loop, IRMapping &mapping);
 
 // Replace this loop's induction variable in an access expression with its
 // lower bound plus an iteration offset:

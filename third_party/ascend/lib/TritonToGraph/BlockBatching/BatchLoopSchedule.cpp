@@ -129,10 +129,20 @@ Value normalizeBatchAccessOnLogicalAxis(Value e, const BatchLoopFact &loop) {
 std::pair<Value, Value>
 normalizeBatchAccessOnLogicalAxis(Value offset, Value mask,
                                   const BatchLoopFact &loop) {
+  if (!loop.projection)
+    return {};
+  auto &ir = *loop.projection;
+  IRMapping substitution;
+  bindBatchLogicalAxis(loop, substitution);
+  return {ir.remap(offset, substitution), ir.remap(mask, substitution)};
+}
+
+void bindBatchLogicalAxis(const BatchLoopFact &loop, IRMapping &mapping) {
   auto &ir = *loop.projection;
   auto iv = ir.input(BatchInput::Induction, loop.id, loop.bits);
-  IRMapping substitution;
-  substitution.map(iv, ir.combine<arith::AddIOp>(loop.lower, iv, loop.bits));
-  return {ir.remap(offset, substitution), ir.remap(mask, substitution)};
+  if (!mapping.contains(iv)) {
+    Value lower = ir.remap(loop.lower, mapping);
+    mapping.map(iv, ir.combine<arith::AddIOp>(lower, iv, loop.bits));
+  }
 }
 } // namespace mlir::triton::cfg

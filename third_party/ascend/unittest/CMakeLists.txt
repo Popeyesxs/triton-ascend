@@ -56,10 +56,14 @@ add_executable(TestAscendBatchEffectProjection
 add_executable(TestAscendBatchAffineProfiles
   BlockBatching/AffineProfilesTest.cpp
   ${_BLOCK_BATCHING_LIB}/BatchAffine.cpp
+  ${_BLOCK_BATCHING_LIB}/BatchLayoutAnalysis.cpp
+  ${_BLOCK_BATCHING_LIB}/BatchFactsJSON.cpp
   ${_BLOCK_BATCHING_LIB}/BatchRangeAnalysis.cpp
   ${_BLOCK_BATCHING_LIB}/BatchLoopSchedule.cpp
   ${_BLOCK_BATCHING_LIB}/BatchLoopLegality.cpp
 )
+
+target_link_libraries(TestAscendBatchAffineProfiles PRIVATE MLIRDialectUtils)
 
 foreach(_batch_check TestAscendBatchEffectProjection TestAscendBatchAffineProfiles)
   target_sources(${_batch_check} PRIVATE ${_BLOCK_BATCHING_LIB}/BatchProjection.cpp)

@@ -36,8 +36,9 @@ public:
       return std::nullopt;
     BatchFacts facts(std::move(accesses), std::move(slots), std::move(loops));
     facts.storage = std::move(projection);
-    for (unsigned i = 1; i < facts.loopFacts.size(); ++i)
-      if (facts.loopFacts[i - 1].id == facts.loopFacts[i].id)
+    for (auto [i, loop] : llvm::enumerate(facts.loopFacts))
+      if (loop.projection != facts.storage ||
+          (i && facts.loopFacts[i - 1].id == loop.id))
         return std::nullopt;
     for (const auto &access : facts.accessFacts)
       for (unsigned id : access.loopIDs)

@@ -41,27 +41,30 @@ bool leadingAxes(ArrayRef<int64_t> axes) {
 // from layout matching only when exact affine algebra proves it redundant.
 // The original access mask and its no-wrap guard remain unchanged; arbitrary
 // scalar parameters, induction variables and negative origins are not proven.
-bool redundantNonnegativeBound(const BatchProjection &ir, E predicate) {
+bool redundantNonnegativeBound(const BatchProjection &ir, Forms &directions,
+                               E predicate) {
   auto cmp = predicate.getDefiningOp<arith::CmpIOp>();
   if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
       literal(cmp.getLhs()) != -1)
     return false;
-  unsigned budget = 256;
-  auto form = BatchAffineForm::project(ir, cmp.getRhs(), budget,
-                                       {K::Program, K::Coordinate, K::Grid},
-                                       BatchAffineForm::Profile::Integer);
+  auto uses = ir.uses(cmp.getRhs());
+  if (uses.induction || uses.parameter)
+    return false;
+  auto *form =
+      lookup(ir, directions, cmp.getRhs(), BatchAffineForm::Profile::Integer);
   return form && form->offset.constant >= 0 &&
          llvm::all_of(form->terms, [](const auto &term) {
            return term.second.constant >= 0;
          });
 }
-void conjuncts(const BatchProjection &ir, E mask, SmallVectorImpl<E> &out) {
+void conjuncts(const BatchProjection &ir, Forms &directions, E mask,
+               SmallVectorImpl<E> &out) {
   if (!mask)
     return;
   if (auto both = mask.getDefiningOp<arith::AndIOp>()) {
-    conjuncts(ir, both.getLhs(), out);
-    conjuncts(ir, both.getRhs(), out);
-  } else if (!redundantNonnegativeBound(ir, mask))
+    conjuncts(ir, directions, both.getLhs(), out);
+    conjuncts(ir, directions, both.getRhs(), out);
+  } else if (!redundantNonnegativeBound(ir, directions, mask))
     out.push_back(mask);
 }
 // A bound on a coordinate, before byte scaling, associates that coordinate's
@@ -295,32 +298,45 @@ const char *planAccess(Forms &directions, Forms &addresses,
 
 BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts)
     : ir(facts.projection()) {
-  inputs.reserve(facts.accesses().size());
+  // Axis and factor are common to one plan() call. Effect identity, source
+  // location and control context stay per access, outside the geometry key.
+  using Geometry =
+      std::tuple<Value, Value, ArrayRef<int64_t>, unsigned, ArrayRef<unsigned>>;
+  DenseMap<Geometry, unsigned> first;
+  IRMapping logical;
   for (const auto &fact : facts.accesses()) {
-    Input input{fact, fact.byteOffset, fact.mask, {}};
-    for (unsigned id : fact.loopIDs)
-      std::tie(input.offset, input.mask) = normalizeBatchAccessOnLogicalAxis(
-          input.offset, input.mask, *facts.findLoop(id));
-    conjuncts(ir, input.mask, input.predicates);
-    inputs.push_back(std::move(input));
+    for (unsigned id : llvm::reverse(fact.loopIDs))
+      bindBatchLogicalAxis(*facts.findLoop(id), logical);
+    Value offset = ir.remap(fact.byteOffset, logical);
+    Value mask = ir.remap(fact.mask, logical);
+    auto [entry, fresh] = clauses.try_emplace(mask);
+    if (fresh)
+      conjuncts(ir, directions, mask, entry->second);
+    Geometry key{offset, mask, fact.shape, fact.bytes, fact.loopIDs};
+    unsigned owner = first.try_emplace(key, inputs.size()).first->second;
+    inputs.push_back({fact, offset, mask, owner});
   }
 }
 
 SmallVector<BatchLayoutPlan, 0> BatchLayoutPlanner::plan(int axis,
                                                          int64_t factor) {
-  SmallVector<BatchLayoutPlan, 0> plans;
-  plans.reserve(inputs.size());
+  SmallVector<BatchLayoutPlan, 0> plans(inputs.size());
   for (auto [id, input] : llvm::enumerate(inputs)) {
-    auto &plan = plans.emplace_back();
-    plan.projection = &ir;
+    auto &plan = plans[id];
+    if (id != input.first) {
+      plan = plans[input.first];
+    } else {
+      plan.projection = &ir;
+      plan.gridAxis = axis;
+      plan.shape = input.fact.shape;
+      plan.reason =
+          !input.fact.loopIDs.empty() && !input.offset
+              ? "LOOP_ORIGIN_UNPROVEN"
+              : planAccess(directions, addresses, input.fact, input.offset,
+                           input.mask, clauses.find(input.mask)->second, factor,
+                           plan);
+    }
     plan.accessID = id;
-    plan.gridAxis = axis;
-    plan.shape = input.fact.shape;
-    plan.reason =
-        !input.fact.loopIDs.empty() && !input.offset
-            ? "LOOP_ORIGIN_UNPROVEN"
-            : planAccess(directions, addresses, input.fact, input.offset,
-                         input.mask, input.predicates, factor, plan);
   }
   return plans;
 }

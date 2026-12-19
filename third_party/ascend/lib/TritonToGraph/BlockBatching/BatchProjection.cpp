@@ -120,14 +120,12 @@ Value BatchProjection::remap(Value v, IRMapping &mapping) {
   Operation *op = v.getDefiningOp();
   if (!op)
     return v;
-  bool changed = false;
-  for (auto operand : op->getOperands()) {
-    auto replacement = remap(operand, mapping);
-    if (!replacement)
+  for (Value operand : op->getOperands())
+    if (!remap(operand, mapping))
       return {};
-    changed |= operand != replacement;
-  }
-  auto value = changed ? record(builder.cloneWithoutRegions(*op, mapping)) : v;
+  Value value = record(builder.cloneWithoutRegions(*op, mapping));
+  // Interning may have erased the clone. Only the value binding survives.
+  mapping.erase(op);
   mapping.map(v, value);
   return value;
 }

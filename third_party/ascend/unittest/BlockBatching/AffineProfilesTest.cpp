@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/Analysis/AffineCoefficient.h"
 #include "TritonToGraph/BlockBatching/BatchAffine.h"
+#include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchLoopLegality.h"
 #include <cassert>
 #include <limits>
@@ -98,11 +99,57 @@ static void checkLoopArithmetic(std::shared_ptr<BatchProjection> storage) {
          static_cast<int64_t>(UINT64_MAX / 3));
 }
 
+static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
+  auto &ir = *storage;
+  auto x = ir.input(K::Coordinate, 0, 32, 2),
+       y = ir.input(K::Coordinate, 1, 32, 4);
+  auto pid = ir.input(K::Program, 0);
+  auto add = [&](Value a, Value b) { return ir.make<arith::AddIOp>(a, b); };
+  auto scale = [&](Value v, int n) {
+    return ir.make<arith::MulIOp>(v, ir.constant(n, 32));
+  };
+  auto bound = [&](Value v) {
+    return ir.make<arith::CmpIOp>(arith::CmpIPredicate::slt, v,
+                                  ir.input(K::Argument, 2));
+  };
+  auto linear = add(scale(pid, 8), ir.range(0, add(scale(x, 4), y)));
+  BatchFacts::Access source;
+  source.shape = {2, 4};
+  source.bytes = 4;
+  source.byteOffset = scale(linear, 4);
+  source.mask = bound(linear);
+  llvm::SmallVector<BatchFacts::Access, 0> group(6, source);
+  group[1].write = true;
+  group[1].root = 1;
+  group[2].bytes = 8;
+  group[3].shape = {4, 2};
+  group[4].mask = ir.make<arith::AndIOp>(source.mask, source.mask);
+  group[5].mask =
+      bound(add(scale(pid, 8), add(scale(ir.range(0, x), 4), ir.range(0, y))));
+  auto facts = BatchFacts::createChecked(
+      std::move(group), llvm::SmallVector<BatchFacts::EffectSlot, 0>(6), {},
+      storage);
+  assert(facts);
+  BatchLayoutPlanner planner(*facts);
+  auto plans = planner.plan(0, 2);
+  assert(plans[0].action == BatchLayoutPlan::MemoryView &&
+         plans[0].tileExtent == 8);
+  assert(plans[0].accessID == 0 && plans[1].accessID == 1 &&
+         plans[0].elementStride == plans[1].elementStride);
+  assert(plans[2].reason == "NON_ELEMENT_ALIGNED_LAYOUT");
+  assert(plans[3].action == BatchLayoutPlan::Keep);
+  assert(plans[4].reason == "MASK_NOT_INTERVAL_OR_RECTANGLE");
+  assert(plans[5].reason == "MULTI_AXIS_PROVENANCE_UNPROVEN");
+  assert(planner.plan(1, 2).front().reason == "SHARED_ACCESS");
+  assert(planner.plan(0, 1 << 20).front().reason == "ANALYSIS_BUDGET_EXCEEDED");
+}
+
 int main() {
   mlir::MLIRContext context;
   auto storage = std::make_shared<BatchProjection>(&context);
   auto &ir = *storage;
   checkLoopArithmetic(storage);
+  checkSharedGeometry(storage);
   checkCoefficients(ir);
   checkLoopDistributions(storage);
   auto value = [&](int64_t n) { return ir.constant(n, 64); };
@@ -124,6 +171,18 @@ int main() {
   auto normalized = normalizeBatchAccessOnLogicalAxis(iv, iv, loop);
   assert(normalized.first == normalized.second &&
          normalized.first == ir.make<arith::AddIOp>(pid, iv));
+  auto nested = ir.input(K::Induction, 1, 32);
+  BatchLoopFact child{1, 32, iv, value(12), value(1), true, storage};
+  mlir::IRMapping nest;
+  bindBatchLogicalAxis(loop, nest);
+  bindBatchLogicalAxis(child, nest);
+  // The inner bound is the logical outer IV. Repeating the binding cannot
+  // add a second copy of either lower bound.
+  bindBatchLogicalAxis(child, nest);
+  auto logicalChild = ir.make<arith::AddIOp>(normalized.first, nested);
+  assert(ir.remap(nested, nest) == logicalChild);
+  assert(ir.remap(ir.make<arith::SubIOp>(nested, iv), nest) ==
+         ir.make<arith::SubIOp>(logicalChild, normalized.first));
   loop.lower = {};
   assert(!normalizeBatchAccessOnLogicalAxis(iv, loop));
   auto prove = [&](Value expr, Profile profile) {

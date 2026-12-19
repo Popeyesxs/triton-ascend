@@ -16,10 +16,11 @@ class BatchLayoutPlanner {
   struct Input {
     const BatchFacts::Access &fact;
     Value offset, mask;
-    SmallVector<Value> predicates;
+    unsigned first;
   };
   BatchProjection &ir;
   SmallVector<Input, 0> inputs;
+  DenseMap<Value, SmallVector<Value>> clauses;
   // Per planner, keyed by the full projection, widths and range provenance.
   DenseMap<Value, std::optional<BatchAffineForm>> directions, addresses;
 
