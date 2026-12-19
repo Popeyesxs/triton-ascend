@@ -725,27 +725,18 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
     return failure();
   workspace.invalidateGenerated();
 
-  return publish(BatchSchedule::ProgramLanes, std::move(layoutResults));
+  return publish(BatchSchedule::ProgramLanes, layoutResults);
 }
 
 // Check the emitted schedule and requested domain against the accepted plan
 // before publishing an executable runtime guard.
 BatchRewrite::Result
 BatchRewrite::publish(BatchSchedule emitted,
-                      SmallVector<BatchLayoutResult, 0> layouts) {
-  auto applied = BatchRewriteFinalizer::createChecked(
-      module, plan, originalArgCount, std::move(layouts),
-      request.cv ? BatchVerification::StructuredMatrix
-                 : BatchVerification::EffectCorrespondence,
-      emitted, std::move(matrixExtensions));
-  if (!applied.hasValue())
-    return module.emitError(applied.diagnostic().reason), failure();
-  auto verified = std::move(applied).takeValue();
-  report.layoutJSON = serializeBatchLayoutResults(verified.plan().layouts(),
-                                                  verified.layouts());
-  report.guardJSON = encodeBatchGuard(verified);
-  report.status = "REWRITTEN";
-  report.reason = "";
+                      ArrayRef<BatchLayoutResult> layouts) {
+  if (failed(BatchRewriteFinalizer::publish(
+          module, plan.get(), originalArgCount, layouts, request.cv, emitted,
+          matrixExtensions, report)))
+    return failure();
   return std::move(report);
 }
 

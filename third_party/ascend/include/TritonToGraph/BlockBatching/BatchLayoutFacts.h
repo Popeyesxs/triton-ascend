@@ -43,7 +43,6 @@ struct BatchLayoutResult {
   unsigned accessID;
   BatchLayoutPlan::Action action;
   std::string reason;
-  bool rewritten = false;
   // The enclosing plan owns the projected block, independently of the source.
   struct Projection {
     SmallVector<int64_t> shape;

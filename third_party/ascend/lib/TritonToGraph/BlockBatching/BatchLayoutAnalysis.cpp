@@ -344,7 +344,7 @@ SmallVector<BatchLayoutResult, 0>
 initialBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans) {
   SmallVector<BatchLayoutResult, 0> results;
   for (const auto &plan : plans)
-    results.push_back({plan.accessID, plan.action, plan.reason, false, {}});
+    results.push_back({plan.accessID, plan.action, plan.reason, {}});
   return results;
 }
 std::string serializeBatchLayouts(ArrayRef<BatchLayoutPlan> plans) {
@@ -355,6 +355,7 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
   llvm::json::Array rows;
   for (auto [plan, result] : llvm::zip_equal(plans, results)) {
     using Array = llvm::json::Array;
+    bool rewritten = result.projection.has_value();
     auto effectiveShape = llvm::make_filter_range(
         plan.shape, [](int64_t extent) { return extent != 1; });
     rows.push_back(llvm::json::Object{
@@ -373,13 +374,13 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
         {"reason", result.reason},
         {"mask_class", plan.maskClass},
         {"source_location", plan.location},
-        {"rewritten", result.rewritten},
-        {"bridge", !result.rewritten ? "not_applied"
+        {"rewritten", rewritten},
+        {"bridge", !rewritten ? "not_applied"
                    : result.action == BatchLayoutPlan::PointwiseRegion
                        ? "direct_pointwise"
                        : "ordered_view"},
         {"expected_memory_form",
-         result.rewritten ? "strided_block_candidate" : "semantic"},
+         rewritten ? "strided_block_candidate" : "semantic"},
         {"symbolic_bridge",
          plan.symbolicBridge == Bridge::Proven        ? "proven"
          : plan.symbolicBridge == Bridge::Unsupported ? "unsupported"

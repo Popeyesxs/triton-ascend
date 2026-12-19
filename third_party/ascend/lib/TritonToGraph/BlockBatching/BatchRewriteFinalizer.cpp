@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
+#include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/IR/Verifier.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -24,31 +25,25 @@ LogicalResult markBatchEffects(ArrayRef<Operation *> effects) {
   return success();
 }
 
-BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
-    ModuleOp module, std::shared_ptr<const BatchPlan> plan,
-    unsigned originalArgCount, SmallVector<BatchLayoutResult, 0> layouts,
-    BatchVerification verification, BatchSchedule schedule,
-    llvm::json::Object extensions) {
-  using Result = BatchResult<BatchAppliedRewrite>;
-  auto fail = [](StringRef reason) {
-    return Result::error({reason.str(), "finalize", {}, {}, {}, {}});
+LogicalResult BatchRewriteFinalizer::publish(
+    ModuleOp module, const BatchPlan *plan, unsigned originalArgCount,
+    ArrayRef<BatchLayoutResult> layouts, bool matrix, BatchSchedule schedule,
+    const llvm::json::Object &extensions, BatchRewriteReport &report) {
+  auto fail = [&](StringRef reason) -> LogicalResult {
+    return module.emitError(reason);
   };
-  bool matrix = verification == BatchVerification::StructuredMatrix;
   if (!plan || plan->schedule() != schedule || plan->isMatrix() != matrix ||
       (!matrix && !extensions.empty()))
     return fail("invalid finalized batch strategy");
   if (layouts.size() != plan->layouts().size())
     return fail("incomplete finalized batch layouts");
-  auto effects = llvm::to_vector<0>(plan->effects());
   for (auto [id, layout] : llvm::enumerate(layouts)) {
     auto planned = plan->layouts()[id].action;
     if (layout.accessID != id ||
         (layout.action != planned && layout.action != BatchLayoutPlan::Keep) ||
-        layout.rewritten != layout.projection.has_value() ||
-        (layout.rewritten && layout.action == BatchLayoutPlan::Keep))
+        (layout.projection && (layout.action == BatchLayoutPlan::Keep ||
+                               !plan->layouts()[id].canMaterialize)))
       return fail("invalid finalized batch layout outcome");
-    if (layout.rewritten)
-      effects[id].proof = BatchEffectProof::ByteDomain;
   }
   triton::FuncOp function;
   for (auto candidate : module.getOps<triton::FuncOp>())
@@ -111,8 +106,10 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
   }
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");
-  return Result::success(
-      BatchAppliedRewrite(std::move(plan), std::move(effects),
-                          std::move(layouts), std::move(extensions)));
+  report.layoutJSON = serializeBatchLayoutResults(plan->layouts(), layouts);
+  report.guardJSON = encodeGuard(*plan, layouts, extensions);
+  report.status = "REWRITTEN";
+  report.reason.clear();
+  return success();
 }
 } // namespace mlir::triton::cfg

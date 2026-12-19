@@ -540,7 +540,6 @@ LogicalResult BatchMemoryRewriter::emitView(Operation *op,
   proof.checks = {logical, index, endpoint, limit, base, offset};
   if (moves)
     proof.checks.push_back(shiftedIndex);
-  result.rewritten = true;
   return success();
 }
 

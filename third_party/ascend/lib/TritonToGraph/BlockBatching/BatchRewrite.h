@@ -3,6 +3,8 @@
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_BATCH_REWRITE_H
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
+#include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/Support/JSON.h"
@@ -92,7 +94,7 @@ private:
   LogicalResult setGridMapping();
   Result finalizeLanes(Value group, bool maskedBatch);
   Result publish(BatchSchedule emitted,
-                 SmallVector<BatchLayoutResult, 0> layouts = {});
+                 ArrayRef<BatchLayoutResult> layouts = {});
 };
 } // namespace mlir::triton::cfg
 #endif
