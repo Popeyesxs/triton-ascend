@@ -941,3 +941,41 @@ def test_typed_loop_proofs_and_guard_error_order():
     access['offset'][2] = access['offset']
     assert not guard_module.validate_plan_binding(spec)
     check('ANALYSIS_BUDGET_EXCEEDED')
+
+
+def test_private_proof_interns_operands_without_aliasing_public_report():
+    from copy import deepcopy
+    leaf = ['arg', 4, 32]
+    shared = ['addi', 32, leaf, ['const', 0, 32]]
+    nodes = [shared, deepcopy(shared), ['arg', 4.0, 32], ['arg', False, 32], ['arg', 0, 32]]
+    public = guard_module.copy_report(nodes)
+    dependencies = set()
+    private = guard_module.copy_report(public, dependencies)
+    assert dependencies == {0, 4}
+    assert private[0] is private[1] and public[0] is not public[1]
+    assert private[0][2] is not private[2] and private[3] is not private[4]
+    assert private[0] is not guard_module.copy_report(nodes, set())[0]
+    public[0][2][1] = 99
+    shared.clear()
+    assert private[0][2][1] == public[1][2][1] == 4
+
+
+def test_runtime_guard_defers_failed_read_without_rereading_pointers():
+    access = dict(root=0, bytes=4, write=False, shape=[], mask=None, offset=['arg', 1, 32], pointer_checks=[])
+    spec = _guard_spec(2, [access])
+    spec['layout_checks'] = [dict(access_id=-1, positive=[['arg', 2, 32]])]
+    cached = guard_module.RuntimeGuard(spec, 2)
+    calls = []
+
+    class Pointer:
+
+        def data_ptr(self):
+            calls.append(1)
+            return 4096
+
+    grid = (2, 1, 1)
+    assert cached([Pointer()], grid) == (False, 'list index out of range')
+    assert cached([Pointer(), 0], grid) == (False, 'INVALID_LAYOUT_GUARD')
+    assert cached([Pointer(), 0], (0, 1, 1)) == (False, 'EMPTY_GRID')
+    assert len(calls) == 2
+    assert cached._prove.cache_info().currsize == 0

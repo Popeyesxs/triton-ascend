@@ -837,9 +837,8 @@ def iteration_schedule(guard, factor):
             or type(schedule['factor']) is not int or schedule['factor'] != factor):
         raise GuardFailure('INVALID_LOOP_SCHEDULE')
     loop = schedule['loop']
-    if (type(loop) is not dict or set(loop) != {'id', 'bits', 'lower', 'upper', 'step'}
-            or not any(_same_expression(loop, fact) for access in guard.get('accesses', [])
-                       for fact in access.get('loops', []))
+    if (type(loop) is not dict or set(loop) != {'id', 'bits', 'lower', 'upper', 'step'} or not any(
+            _same_expression(loop, fact) for access in guard.get('accesses', []) for fact in access.get('loops', []))
             or guard.get('layout_checks')):
         raise GuardFailure('INVALID_LOOP_SCHEDULE')
     return loop
@@ -1036,30 +1035,51 @@ def validate_plan_binding(guard):
 
 
 def copy_report(root, dependencies=None):
-    """Copy nested proof containers without spending two stack frames per operand."""
+    """Keep public containers independent. Only a private proof interns operands."""
     from copy import deepcopy
-    memo, pending = {}, []
-
-    def copy(value):
-        if type(value) not in (list, dict):
-            return value if value is None or type(value) in (str, int, bool, float) else deepcopy(value, memo)
-        if id(value) not in memo:
-            memo[id(value)] = [] if type(value) is list else {}
-            pending.append(value)
-        return memo[id(value)]
-
-    result = copy(root)
+    if type(root) not in (list, dict):
+        return deepcopy(root)
+    memo, pool, result = {}, {}, [root]
+    pending = [(root, result, 0, False)]
     while pending:
-        node = pending.pop()
-        target = memo[id(node)]
-        if type(node) is list:
-            if (dependencies is not None and len(node) >= 2 and node[0] == "arg" and type(node[1]) is int
-                    and node[1] >= 0):
-                dependencies.add(node[1])
-            target.extend(map(copy, node))
+        value, parent, index, ready = pending.pop()
+        if ready:
+            # Children are canonical. Only exact int and str compare by value:
+            # e.g. True and 1.0 must never become a valid argument index.
+            node = parent[index]
+            key = tuple(v if type(v) in (int, str) else (type(v), id(v)) for v in node)
+            parent[index] = memo[id(value)] = pool.setdefault(key, node)
+            continue
+        if id(value) in memo:
+            parent[index] = memo[id(value)]
+            continue
+        parent[index] = memo[id(value)] = node = value.copy()
+        if type(value) is list:
+            if dependencies is not None and node and type(node[0]) is str:
+                if node[0] == "arg" and len(node) >= 2 and type(node[1]) is int and node[1] >= 0:
+                    dependencies.add(node[1])
+                pending.append((value, parent, index, True))
+            items = enumerate(value)
         else:
-            target.update((k, copy(v)) for k, v in node.items())
-    return result
+            items = value.items()
+        for k, child in items:
+            if type(child) is int or type(child) is str:
+                continue
+            if type(child) in (list, dict):
+                pending.append((child, node, k, False))
+            elif child is not None and type(child) not in (bool, float):
+                node[k] = deepcopy(child, memo)
+    return result[0]
+
+
+class _BoundArguments(dict):
+    """Report a failed argument read only when the original proof reaches it."""
+
+    def __getitem__(self, index):
+        value = super().__getitem__(index)
+        if type(value) is str:
+            raise GuardFailure(value)
+        return value
 
 
 class RuntimeGuard:
@@ -1072,16 +1092,16 @@ class RuntimeGuard:
 
     def __init__(self, guard, factor):
         from functools import lru_cache
-        self._roots = frozenset(a["root"] for a in guard["accesses"]
+        self._roots = frozenset(a["root"]
+                                for a in guard["accesses"]
                                 if isinstance(a, dict) and type(a.get("root")) is int and a["root"] >= 0)
         dependencies = set(self._roots)
         specification = copy_report(guard, dependencies)
-        self._unbound = lambda args, grid: check_guard(specification, args, grid, factor)
         self._indices = indices = tuple(sorted(dependencies))
 
         @lru_cache(maxsize=64)
         def prove(values, grid):
-            return check_guard(specification, dict(zip(indices, values)), grid, factor)
+            return check_guard(specification, _BoundArguments(zip(indices, values)), grid, factor)
 
         self._prove = prove
 
@@ -1090,14 +1110,15 @@ class RuntimeGuard:
             grid = _grid(grid)
             if any(x == 0 for x in grid):
                 return False, "EMPTY_GRID"
-            values = []
-            for index in self._indices:
+        except (GuardFailure, IndexError, KeyError, TypeError, OverflowError) as error:
+            return False, str(error)
+        values = []
+        prove = self._prove
+        for index in self._indices:
+            try:
                 value = arguments[index]
-                if index in self._roots and hasattr(value, "data_ptr"):
-                    value = value.data_ptr()
-                values.append(integer(value))
-            return self._prove(tuple(values), grid)
-        except (GuardFailure, IndexError, KeyError, TypeError, OverflowError):
-            # Dependency collection can encounter a missing argument before
-            # the first invalid effect or layout. Use the normal check order.
-            return self._unbound(arguments, grid)
+                values.append(_pointer(value) if index in self._roots else integer(value))
+            except (GuardFailure, IndexError, KeyError, TypeError, OverflowError) as error:
+                values.append(str(error))
+                prove = self._prove.__wrapped__  # Keep the cache integer-only.
+        return prove(tuple(values), grid)
