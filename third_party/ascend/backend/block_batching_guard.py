@@ -542,7 +542,7 @@ class ByteDomain(_Expressions):
         for node in self._conjuncts(mask, "CV_FULL_TILE_MASK_NOT_PROVEN"):
             self._check_full(node, self.expression(node[1]), self.expression(node[2]))
 
-    def require_same_fractal_bounds(self):
+    def require_same_fractal_bounds(self, axes):
         """Allow tails only inside the final 32-byte padding quantum per axis.
 
         Evaluate prefixes over the original program grid. Retained masks still
@@ -552,7 +552,7 @@ class ByteDomain(_Expressions):
         including before/after a normalized transpose. Never reduce original K.
         """
         mask = self.access.get("mask")
-        if self.access["write"] or mask is None or mask == ["true"]:
+        if self.access["write"]:
             return
         reason = "CV_BATCH_PADDING_NOT_PROVEN"
         width = self.access["bytes"]
@@ -561,6 +561,12 @@ class ByteDomain(_Expressions):
                 self.require_full_mask(mask)
             except GuardFailure:
                 raise GuardFailure(reason)
+            if axes:
+                if len(self.shape) != 2:
+                    raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
+                self._cv_prefix(mask, "CV_BATCH_REDUCTION_MASK_NOT_PROVEN", axes)
+            return
+        if mask is None or mask == ["true"]:
             return
         address = self.expression(self.access["offset"])
         strides = address.coefficients[3:5]
@@ -573,7 +579,16 @@ class ByteDomain(_Expressions):
         active = self._cv_prefix(mask, reason)
         if _cv_padding_incomplete(self.shape, active, width):
             raise GuardFailure(reason)
-        return active, before - self.budget
+        if axes:
+            # Preserve both charges. Replay a short budget in predicate order.
+            cost = before - self.budget
+            reason = "CV_BATCH_REDUCTION_MASK_NOT_PROVEN"
+            if self.budget < cost:
+                self._cv_prefix(mask, reason, axes)
+            elif _cv_reduction_incomplete(self.shape, active, axes):
+                raise GuardFailure(reason)
+            else:
+                self.budget -= cost
 
     def _cv_limit(self, node, lhs, rhs, reason):
         if node[0] == "ult":
@@ -609,26 +624,6 @@ class ByteDomain(_Expressions):
 
         self.validate()
         return active
-
-    def require_full_axes(self, axes, prefix=None):
-        if not axes:
-            return  # Auxiliary rank-one accesses are not dot reduction inputs.
-        if len(self.shape) != 2 or not all(type(axis) is int and axis in (0, 1) for axis in axes):
-            raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-        mask = self.access.get("mask")
-        if mask is None or mask == ["true"]:
-            return
-        reason = "CV_BATCH_REDUCTION_MASK_NOT_PROVEN"
-
-        # Reuse the untrimmed padding proof, charging both obligations.
-        # A short budget needs the original order of predicate failures.
-        if prefix is None or self.budget < prefix[1]:
-            self._cv_prefix(mask, reason, axes)
-            return
-        active, cost = prefix
-        self.budget -= cost
-        if _cv_reduction_incomplete(self.shape, active, axes):
-            raise GuardFailure(reason)
 
     def interval(self, pointer):
         if any(count == 0 for count in self.loop_counts):
@@ -775,13 +770,31 @@ def check_layout_guards(guard, arguments, grid, factor, bounds=None):
         domain.check_pointers(arguments[root], layout["pointer_checks"], layout["bytes"] - 1)
 
 
-def _cv_reduction_axes(inputs):
-    # One load can feed both operands. Keep all K axes in load coordinates.
-    axes = {}
-    for item in inputs:
-        axis = item["axes"][1 if item["operand"] == 0 else 0]
-        axes.setdefault(item["access"], set()).add(axis)
-    return axes
+def cv_reduction_axes(guard):
+    """Validate dot operands once per contract and retain every K axis per load."""
+    contract = guard.get("cv_mask_contract")
+    accesses = guard.get("accesses")
+    if (type(contract) is not dict or type(contract.get("version")) is not int or contract["version"] != 1
+            or type(contract.get("inputs")) is not list or len(contract["inputs"]) != 2
+            or type(contract.get("outputs")) is not list or not contract["outputs"]
+            or not isinstance(accesses, (tuple, list))):
+        return None
+
+    def matches(index, write):
+        return (type(index) is int and 0 <= index < len(accesses) and isinstance(accesses[index], dict)
+                and accesses[index].get("write") is write)
+
+    axes, operands = {}, {0, 1}
+    for item in contract["inputs"]:
+        if type(item) is not dict:
+            return None
+        aid, operand, order = item.get("access"), item.get("operand"), item.get("axes")
+        if (not matches(aid, False) or type(operand) is not int or operand not in operands or type(order) is not list
+                or order not in ([0, 1], [1, 0]) or any(type(i) is not int for i in order)):
+            return None
+        operands.remove(operand)
+        axes.setdefault(aid, set()).add(order[1 - operand])
+    return axes if all(matches(i, True) for i in contract["outputs"]) else None
 
 
 def static_cv_mask_refusal(guard):
@@ -794,8 +807,9 @@ def static_cv_mask_refusal(guard):
     """
     if guard.get("require_same_fractal_bounds") is not True:
         return None
-    inputs = guard.get("cv_mask_contract", {}).get("inputs", [])
-    reduction_axes = _cv_reduction_axes(inputs)
+    reduction_axes = cv_reduction_axes(guard)
+    if reduction_axes is None:
+        return "CV_BATCH_DOT_CONTRACT_NOT_PROVEN"
     for aid, access in enumerate(guard.get("accesses", [])):
         shape, width = access.get("shape", []), access.get("bytes")
         if access.get("write") or len(shape) != 2 or width not in (2, 4):
@@ -870,36 +884,6 @@ def check_iteration_arithmetic(loop, arguments, grid, factor, bounds=None):
     checked(0, max(ub - lo + stride - 1, factor * stride, ub + factor * stride), bits)
 
 
-def _cv_requirements(guard):
-    require_full_masks = guard.get("require_full_masks", False)
-    require_same_fractal_bounds = guard.get("require_same_fractal_bounds", False)
-    if type(require_full_masks) is not bool or type(require_same_fractal_bounds) is not bool:
-        raise GuardFailure("INVALID_GUARD_SCHEMA")
-    cv_contract = guard.get("cv_mask_contract") if require_same_fractal_bounds else None
-    if require_same_fractal_bounds:
-        if (type(cv_contract) is not dict or cv_contract.get("version") != 1
-                or type(cv_contract.get("inputs")) is not list or len(cv_contract["inputs"]) != 2
-                or type(cv_contract.get("outputs")) is not list or not cv_contract["outputs"]):
-            raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-        if any(type(x) is not dict for x in cv_contract["inputs"]):
-            raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-        if {x.get("operand") for x in cv_contract["inputs"]} != {0, 1}:
-            raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-        for item in cv_contract["inputs"]:
-            aid, axes = item.get("access"), item.get("axes")
-            if (type(aid) is not int or not 0 <= aid < len(guard["accesses"]) or type(axes) is not list
-                    or sorted(axes) != [0, 1] or guard["accesses"][aid]["write"]):
-                raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-        input_axes = _cv_reduction_axes(cv_contract["inputs"])
-        if (any(
-                type(aid) is not int or not 0 <= aid < len(guard["accesses"]) or not guard["accesses"][aid]["write"]
-                for aid in cv_contract["outputs"])):
-            raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-    else:
-        input_axes = {}
-    return require_full_masks, require_same_fractal_bounds, input_axes
-
-
 def _effect_needs_interval(access, proof, identity, has_writes):
     if (not isinstance(proof, dict) or set(proof) != {"access_id", "rule", "proof"}
             or type(proof["access_id"]) is not int or proof["access_id"] != identity
@@ -950,7 +934,14 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
         terminal = guard["terminal_read_ids"]
         if not isinstance(terminal, list) or any(type(i) is not int for i in terminal):
             raise GuardFailure("INVALID_EFFECT_DEPENDENCY")
-    full_masks, same_bounds, input_axes = _cv_requirements(guard)
+    full_masks = guard.get("require_full_masks", False)
+    same_bounds = guard.get("require_same_fractal_bounds", False)
+    if type(full_masks) is not bool or type(same_bounds) is not bool:
+        raise GuardFailure("INVALID_GUARD_SCHEMA")
+    if same_bounds:
+        input_axes = cv_reduction_axes(guard)
+        if input_axes is None:
+            raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
     ranges = []
     for identity, access in enumerate(accesses):
         needs_interval = not unified or _effect_needs_interval(access, obligations[identity], identity, bool(write_ids))
@@ -968,8 +959,7 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
         if full_masks:
             domain.require_full_mask(access.get("mask"))
         if same_bounds:
-            prefix = domain.require_same_fractal_bounds()
-            domain.require_full_axes(input_axes.get(identity, ()), prefix)
+            domain.require_same_fractal_bounds(input_axes.get(identity))
         interval = domain.interval(pointer)
         if interval is not None:
             ranges.append(interval)

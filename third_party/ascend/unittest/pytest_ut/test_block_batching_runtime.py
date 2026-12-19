@@ -1073,3 +1073,20 @@ def test_guard_never_caches_untracked_or_dual_role_arguments():
     cached = guard_module.RuntimeGuard(spec, 2)
     for args in ([4096], [Pointer()]):
         assert cached(args, grid) == guard_module.check_guard(spec, args, grid, 2)
+
+
+@pytest.mark.parametrize("field,value", [("access", False), ("operand", False), ("operand", 1), ("axes", [False, 1]),
+                                         ("axes", [0.0, 1]), ("axes", [0, 0]), ("axes", [0, "1"])])
+def test_cv_dot_contract_has_one_typed_reduction_mapping(field, value):
+    access = dict(root=0, bytes=4, write=False, shape=[32, 32], mask=None, offset=['const', 0, 32], pointer_checks=[],
+                  loops=[], volatile=False, device_address=False)
+    spec = _guard_spec(3, [access, dict(access, root=1, write=True)])
+    inputs = [dict(access=0, operand=i, axes=[0, 1]) for i in (0, 1)]
+    spec.update(require_same_fractal_bounds=True, cv_mask_contract=dict(version=1, inputs=inputs, outputs=[1]))
+    assert guard_module.cv_reduction_axes(spec) == {0: {0, 1}}
+    inputs[0][field] = value
+    reason = 'CV_BATCH_DOT_CONTRACT_NOT_PROVEN'
+    assert guard_module.static_cv_mask_refusal(spec) == reason
+    args, grid = [4096, 8192], (2, 1, 1)
+    assert guard_module.RuntimeGuard(spec, 2)(args, grid) == (False, reason)
+    assert guard_module.check_guard(spec, args, grid, 2) == (False, reason)
