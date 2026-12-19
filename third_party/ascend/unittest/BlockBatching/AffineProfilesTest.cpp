@@ -330,48 +330,47 @@ int main() {
     assert(
         !prove(ir.combine<arith::MulIOp>(value(INT64_MAX), value(2)), profile));
   }
-  assert(!guard::isLaneUniform(ir, scaled, 0));
-  assert(guard::isLaneUniform(ir, scaled, 1));
+  assert(!ir.isLaneUniform(scaled, 0));
+  assert(ir.isLaneUniform(scaled, 1));
   for (auto kind : {K::Unknown, K::Coordinate, K::Quotient, K::Remainder})
-    assert(!guard::isLaneUniform(ir, ir.input(kind, 1, 32), 0));
+    assert(!ir.isLaneUniform(ir.input(kind, 1, 32), 0));
   for (bool bit : {false, true})
-    assert(!guard::isLaneUniform(ir, ir.constant(bit, 1), 0));
-  assert(guard::isLaneUniform(ir, iv, 0));
+    assert(!ir.isLaneUniform(ir.constant(bit, 1), 0));
+  assert(ir.isLaneUniform(iv, 0));
   // A shared DAG must not expand into 2^64 visits for any one query.
   auto shared = ir.input(K::Program, 1, 32);
   for (unsigned i = 0; i < 64; ++i)
     shared = ir.make<arith::MinSIOp>(shared, shared);
-  assert(guard::isLaneUniform(ir, shared, 0) &&
-         !guard::isLaneUniform(ir, shared, 1));
-  assert(guard::rangeOf(ir, shared) && !guard::constant(ir, shared));
-  assert(guard::largestKnownDivisor(ir, shared) == 1);
-  assert(!guard::constant(
-      ir, ir.combine<arith::AddIOp>(value(INT64_MAX), value(1))));
-  assert(guard::largestKnownDivisor(ir, value(-24)) == 24);
-  assert(guard::largestKnownDivisor(ir, value(INT64_MIN)) == 1);
+  assert(ir.isLaneUniform(shared, 0) && !ir.isLaneUniform(shared, 1));
+  assert(ir.integerFacts(shared).range && !ir.integerFacts(shared).constant);
+  assert(ir.integerFacts(shared).divisor == 1);
+  assert(!ir.integerFacts(ir.combine<arith::AddIOp>(value(INT64_MAX), value(1)))
+              .constant);
+  assert(ir.integerFacts(value(-24)).divisor == 24);
+  assert(ir.integerFacts(value(INT64_MIN)).divisor == 1);
   auto dynamic = mul(arg, value(12));
   auto mixed = ir.combine<arith::MinSIOp>(dynamic, value(18));
-  assert(!guard::constant(ir, mixed) &&
-         guard::largestKnownDivisor(ir, mixed) == 6);
-  assert(guard::largestKnownDivisor(ir, mul(dynamic, value(INT64_MAX))) ==
-         INT64_MAX);
+  assert(!ir.integerFacts(mixed).constant &&
+         ir.integerFacts(mixed).divisor == 6);
+  assert(ir.integerFacts(mul(dynamic, value(INT64_MAX))).divisor == INT64_MAX);
   auto negative = ir.castWidth(ir.constant(-1, 32), 64, false);
-  assert(guard::constant(ir, negative) == UINT32_MAX);
-  assert(guard::rangeOf(ir, negative) ==
+  assert(ir.integerFacts(negative).constant == UINT32_MAX);
+  assert(ir.integerFacts(negative).range ==
          std::make_optional(std::pair<int64_t, int64_t>{0, UINT32_MAX}));
   auto narrow = ir.castWidth(value(UINT32_MAX), 32);
-  assert(!guard::rangeOf(ir, narrow) && guard::constant(ir, narrow) == -1);
-  assert(guard::rangeOf(ir, ir.input(K::Coordinate, 0, 32, 8)) ==
+  assert(!ir.integerFacts(narrow).range &&
+         ir.integerFacts(narrow).constant == -1);
+  assert(ir.integerFacts(ir.input(K::Coordinate, 0, 32, 8)).range ==
          std::make_optional(std::pair<int64_t, int64_t>{0, 7}));
   auto singleton = ir.input(K::Coordinate, 1, 32, 1);
-  assert(!guard::constant(ir, singleton));
+  assert(!ir.integerFacts(singleton).constant);
   auto span = ir.input(K::Coordinate, 1, 32, 13);
   for (int64_t a = -9; a <= 9; ++a) {
     auto x = ir.combine<arith::SubIOp>(span, value(5));
     auto y = ir.combine<arith::AddIOp>(span, value(a));
     auto check = [&](Value v, int64_t lo, int64_t hi) {
-      assert(!guard::constant(ir, v));
-      assert(guard::rangeOf(ir, v) ==
+      assert(!ir.integerFacts(v).constant);
+      assert(ir.integerFacts(v).range ==
              std::make_optional(std::make_pair(lo, hi)));
     };
     check(ir.combine<arith::AddIOp>(x, y), a - 5, 19 + a);
@@ -383,12 +382,13 @@ int main() {
     auto endpoints = std::minmax({-5 * a, -5 * (a + 12), 7 * a, 7 * (a + 12)});
     check(mul(x, y), endpoints.first, endpoints.second);
   }
-  assert(!guard::rangeOf(ir, mul(value(INT64_MIN), value(-1))));
+  assert(!ir.integerFacts(mul(value(INT64_MIN), value(-1))).range);
   auto wide = ir.combine<arith::AddIOp>(ir.constant(INT32_MAX, 32),
                                         ir.constant(1, 32), 32);
-  assert(guard::constant(ir, wide) == int64_t(INT32_MAX) + 1);
-  assert(guard::constant(ir, mul(narrow, value(5))) == -5);
-  assert(guard::constant(ir, mul(negative, value(-1))) == -int64_t(UINT32_MAX));
+  assert(ir.integerFacts(wide).constant == int64_t(INT32_MAX) + 1);
+  assert(ir.integerFacts(mul(narrow, value(5))).constant == -5);
+  assert(ir.integerFacts(mul(negative, value(-1))).constant ==
+         -int64_t(UINT32_MAX));
   auto straight = isSafeToBatchLoop(nullptr, 0);
   assert(straight.hasValue() && !std::move(straight).takeValue());
   BatchLoopFact invalid;

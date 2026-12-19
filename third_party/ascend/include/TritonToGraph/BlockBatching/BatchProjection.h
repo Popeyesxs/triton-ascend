@@ -76,6 +76,7 @@ public:
     return inputs[arg.getArgNumber()];
   }
   BatchIntegerFacts integerFacts(Value v) const;
+  bool isLaneUniform(Value v, unsigned axis) const;
   BatchUses uses(Value v) const {
     return v ? occurrences.lookup(v) : BatchUses{};
   }

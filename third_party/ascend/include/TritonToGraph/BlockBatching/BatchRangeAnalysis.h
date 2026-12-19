@@ -8,14 +8,6 @@
 
 namespace mlir::triton::cfg {
 
-namespace guard {
-std::optional<int64_t> constant(const BatchProjection &ir, Value);
-std::optional<std::pair<int64_t, int64_t>> rangeOf(const BatchProjection &ir,
-                                                   Value);
-int64_t largestKnownDivisor(const BatchProjection &ir, Value);
-bool isLaneUniform(const BatchProjection &ir, Value, unsigned mergeAxis);
-} // namespace guard
-
 std::optional<int64_t> batchLoopConstantStep(const BatchLoopFact &loop);
 bool batchLoopHasProvenPositiveStep(const BatchLoopFact &loop);
 bool batchLoopBoundsAreLaneUniform(const BatchLoopFact &loop,

@@ -38,7 +38,7 @@ Value otherOperand(Value e, Matches matches) {
 // A uniform upper bound is also legal with a per-program lower bound.
 bool hasBlockedBounds(const BatchLoopFact &loop, int axis) {
   auto &ir = *loop.projection;
-  auto uniform = [&](Value v) { return guard::isLaneUniform(ir, v, axis); };
+  auto uniform = [&](Value v) { return ir.isLaneUniform(v, axis); };
   auto program = [&](Value v) {
     auto p = stripWidening(v);
     return p && isa<BlockArgument>(p) &&
@@ -116,7 +116,7 @@ normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
 
   // Cyclic batching folds F programs' rows into one shared loop, so its
   // upper bound must be uniform across lanes.
-  if (!guard::isLaneUniform(*loop.projection, loop.upper, gridAxis))
+  if (!loop.projection->isLaneUniform(loop.upper, gridAxis))
     return reject("VARYING_LOOP_BOUND");
 
   return BatchResult<BatchLogicalAxis>::success(

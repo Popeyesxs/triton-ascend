@@ -92,44 +92,32 @@ BatchIntegerFacts BatchProjection::integerFacts(Value v) const {
   return integers[v] = out;
 }
 
-std::optional<int64_t> guard::constant(const BatchProjection &ir, Value e) {
-  return ir.integerFacts(e).constant;
-}
-
-std::optional<Interval> guard::rangeOf(const BatchProjection &ir, Value e) {
-  return ir.integerFacts(e).range;
-}
-
-int64_t guard::largestKnownDivisor(const BatchProjection &ir, Value e) {
-  return ir.integerFacts(e).divisor;
-}
-
-bool guard::isLaneUniform(const BatchProjection &ir, Value e, unsigned axis) {
-  auto u = ir.uses(e);
+bool BatchProjection::isLaneUniform(Value e, unsigned axis) const {
+  auto u = uses(e);
   return e && !e.getType().isInteger(1) && !u.coordinates && !u.unknown &&
          !u.splits && !u.usesProgram(axis);
 }
 
 std::optional<int64_t> batchLoopConstantStep(const BatchLoopFact &loop) {
-  return guard::constant(*loop.projection, loop.step);
+  return loop.projection->integerFacts(loop.step).constant;
 }
 
 bool batchLoopHasProvenPositiveStep(const BatchLoopFact &loop) {
-  auto stepRange = guard::rangeOf(*loop.projection, loop.step);
+  auto stepRange = loop.projection->integerFacts(loop.step).range;
   return stepRange && stepRange->first > 0;
 }
 
 bool batchLoopBoundsAreLaneUniform(const BatchLoopFact &loop,
                                    unsigned mergeAxis) {
-  return guard::isLaneUniform(*loop.projection, loop.lower, mergeAxis) &&
-         guard::isLaneUniform(*loop.projection, loop.upper, mergeAxis) &&
-         guard::isLaneUniform(*loop.projection, loop.step, mergeAxis);
+  return llvm::all_of(
+      ArrayRef<Value>{loop.lower, loop.upper, loop.step},
+      [&](Value v) { return loop.projection->isLaneUniform(v, mergeAxis); });
 }
 
 BatchLoopConstants BatchLoopConstants::get(const BatchLoopFact &loop) {
-  return {loop.bits, guard::constant(*loop.projection, loop.lower),
-          guard::constant(*loop.projection, loop.upper),
-          guard::constant(*loop.projection, loop.step)};
+  auto &ir = *loop.projection;
+  return {loop.bits, ir.integerFacts(loop.lower).constant,
+          ir.integerFacts(loop.upper).constant, batchLoopConstantStep(loop)};
 }
 
 std::optional<int64_t> BatchLoopConstants::tripCount() const {
@@ -194,8 +182,8 @@ int64_t batchLoopTripCountDivisor(const BatchLoopFact &loop) {
   // trip = ceildiv(upper - lower, step). When step divides a factor common to
   // both ends, every trip count is a multiple of that factor over step.
   const int64_t spanDivisor =
-      std::gcd(guard::largestKnownDivisor(*loop.projection, loop.lower),
-               guard::largestKnownDivisor(*loop.projection, loop.upper));
+      std::gcd(loop.projection->integerFacts(loop.lower).divisor,
+               loop.projection->integerFacts(loop.upper).divisor);
   if (spanDivisor <= 0 || spanDivisor % *step != 0)
     return 1;
   return std::max<int64_t>(1, spanDivisor / *step);
