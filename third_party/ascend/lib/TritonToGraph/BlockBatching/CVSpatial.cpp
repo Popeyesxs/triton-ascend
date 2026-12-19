@@ -55,7 +55,7 @@ class SpatialBuilder {
       return {};
     SmallVector<int64_t> shape(t.getShape());
     shape[d] *= factor; // caller's tensor budget already bounds this product
-    return RankedTensorType::get(shape, t.getElementType());
+    return t.clone(shape);
   }
   bool elementwise(Operation *op) {
     auto desc = lookupBatchOp(op->getName().getStringRef());
@@ -189,23 +189,21 @@ class SpatialBuilder {
     auto mark = [&](Value value, int d) -> LogicalResult {
       if (d < 0)
         return success();
-      if (!wider(value.getType(), d))
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      if (!type || d >= type.getRank())
         return reject("CV_SPATIAL_SCALAR_RESULT_NOT_SUPPORTED");
-      int old = dim(value);
-      if (old >= 0 && old != d)
+      auto [it, inserted] = expanded.try_emplace(value, d);
+      if (it->second != d)
         return reject("CV_SPATIAL_MIXED_AXES");
-      if (old < 0) {
-        expanded[value] = d;
-        changed = true;
-      }
+      changed |= inserted;
       return success();
     };
     auto join = [&](ValueRange values, int &d) -> LogicalResult {
       for (Value value : values)
-        if (dim(value) >= 0) {
-          if (d >= 0 && d != dim(value))
+        if (int other = dim(value); other >= 0) {
+          if (d >= 0 && d != other)
             return reject("CV_SPATIAL_MIXED_AXES");
-          d = dim(value);
+          d = other;
         }
       return success();
     };
@@ -339,7 +337,6 @@ class SpatialBuilder {
       Value range = rw.create<triton::MakeRangeOp>(loc, t, 0, tile * factor);
       mapped.map(coordinate.getResult(),
                  rw.create<arith::AddIOp>(loc, start, range));
-      expanded[coordinate.getResult()] = 0;
       return success();
     }
     if (auto count = dyn_cast<triton::GetNumProgramsOp>(op)) {
@@ -363,20 +360,12 @@ class SpatialBuilder {
       rw.create<scf::YieldOp>(op->getLoc(), operands);
       return success();
     }
-    int d = NoMergeDim;
-    for (Value v : op->getOperands())
-      if (dim(v) != NoMergeDim) {
-        if (d != NoMergeDim && d != dim(v))
-          return reject("CV_SPATIAL_MIXED_AXES");
-        d = dim(v);
-      }
+    // The fixed point already selected each result axis, including shape
+    // changes. Only a store needs the axis of its pointer instead.
+    int d = op->getNumResults() ? dim(op->getResult(0)) : NoMergeDim;
     if (auto dot = dyn_cast<triton::DotOp>(op)) {
-      int a = dim(dot.getA()), b = dim(dot.getB());
-      if (!((a == 0 && b == NoMergeDim) || (a == NoMergeDim && b == 1)))
+      if (d == NoMergeDim)
         return reject("CV_SPATIAL_DOT_AXIS_NOT_PROVEN");
-      d = a == 0 ? 0 : 1;
-      if (dim(dot.getC()) != NoMergeDim && dim(dot.getC()) != d)
-        return reject("CV_SPATIAL_ACCUMULATOR_AXIS_NOT_PROVEN");
       // A shared initial value must be proved invariant along the concatenated
       // axis by materialize before it can be widened.
       Value acc = materialize(dot.getC(), d);
@@ -386,34 +375,17 @@ class SpatialBuilder {
           rw, op, {mapped.lookup(dot.getA()), mapped.lookup(dot.getB()), acc},
           wider(dot.getType(), d));
       mapped.map(dot.getResult(), copy->getResult(0));
-      expanded[dot.getResult()] = d;
       lowering = d == 0 ? "m_concat_matmul" : "n_concat_matmul";
       return success();
     }
-    if (auto store = dyn_cast<triton::StoreOp>(op);
-        store && dim(store.getPtr()) == NoMergeDim)
-      return reject("CV_SPATIAL_STORE_NOT_CONCATENATED");
+    if (auto store = dyn_cast<triton::StoreOp>(op)) {
+      d = dim(store.getPtr());
+      if (d == NoMergeDim)
+        return reject("CV_SPATIAL_STORE_NOT_CONCATENATED");
+    }
     if (d == NoMergeDim) {
       rw.clone(*op, mapped);
       return success();
-    }
-    int resultDim = d;
-    bool shape = false;
-    if (auto e = dyn_cast<triton::ExpandDimsOp>(op)) {
-      resultDim += e.getAxis() <= d;
-      shape = true;
-    } else if (auto t = dyn_cast<triton::TransOp>(op)) {
-      auto order = t.getOrder();
-      resultDim = std::find(order.begin(), order.end(), d) - order.begin();
-      shape = true;
-    } else if (auto b = dyn_cast<triton::BroadcastOp>(op)) {
-      if (cast<RankedTensorType>(b.getSrc().getType()).getShape()[d] !=
-          b.getType().getShape()[d])
-        return reject("CV_SPATIAL_BROADCAST_AXIS_NOT_PROVEN");
-      shape = true;
-    } else if (!(elementwise(op) || isa<triton::LoadOp, triton::StoreOp>(op))) {
-      // In particular, reductions must not silently cross original programs.
-      return reject("CV_SPATIAL_OPERATION_NOT_SUPPORTED");
     }
     if (auto load = dyn_cast<triton::LoadOp>(op);
         load && dim(load.getPtr()) != d)
@@ -421,7 +393,7 @@ class SpatialBuilder {
     SmallVector<Value> operands;
     for (Value v : op->getOperands()) {
       Value next = mapped.lookup(v);
-      if (!shape && isa<RankedTensorType>(v.getType()) && dim(v) == NoMergeDim)
+      if (isa<RankedTensorType>(v.getType()) && dim(v) == NoMergeDim)
         next = widenUniform(v, d);
       if (!next)
         return reject("CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN");
@@ -429,16 +401,12 @@ class SpatialBuilder {
     }
     if (op->getNumResults() > 1)
       return reject("CV_SPATIAL_OPERATION_NOT_SUPPORTED");
-    Type result = op->getNumResults()
-                      ? wider(op->getResult(0).getType(), resultDim)
-                      : Type{};
+    Type result =
+        op->getNumResults() ? wider(op->getResult(0).getType(), d) : Type{};
     if (op->getNumResults() && !result)
       return reject("CV_SPATIAL_SCALAR_RESULT_NOT_SUPPORTED");
     auto copy = cloneBatchLeaf(rw, op, operands, result);
-    if (result) {
-      mapped.map(op->getResult(0), copy->getResult(0));
-      expanded[op->getResult(0)] = resultDim;
-    }
+    mapped.map(op->getResults(), copy->getResults());
     return success();
   }
 

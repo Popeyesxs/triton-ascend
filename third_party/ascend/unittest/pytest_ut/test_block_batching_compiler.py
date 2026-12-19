@@ -118,6 +118,19 @@ def test_shared_accumulator_keeps_unproven_paths_rejected(tmp_path, direction, i
     assert str(module) == before
 
 
+@pytest.mark.parametrize('old,new,reason', [
+    ('tt.dot %a,', 'tt.dot %zero,', 'CV_SPATIAL_DOT_AXIS_NOT_PROVEN'),
+    ('tt.store %cp,', 'tt.store %bp,', 'CV_SPATIAL_STORE_NOT_CONCATENATED'),
+])
+def test_spatial_requires_an_inferred_dot_and_store_axis(tmp_path, old, new, reason):
+    source = _shared_accumulator_ir('m', 'same_operand').replace(old, new)
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None)
+    assert (report['compile_status'], report['reason']) == ('REJECTED', reason)
+    assert str(module) == before
+
+
 def test_default_batch_mma_keeps_control_flow_on_existing_lowering(tmp_path):
     path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/cv.mlir'
     source = path.read_text().split('//--- cv-batch-loop.mlir\n')[1]
