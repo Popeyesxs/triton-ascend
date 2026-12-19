@@ -39,12 +39,16 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
     return fail("invalid finalized batch strategy");
   if (layouts.size() != plan->layouts().size())
     return fail("incomplete finalized batch layouts");
+  auto effects = llvm::to_vector<0>(plan->effects());
   for (auto [id, layout] : llvm::enumerate(layouts)) {
     auto planned = plan->layouts()[id].action;
     if (layout.accessID != id ||
         (layout.action != planned && layout.action != BatchLayoutPlan::Keep) ||
+        layout.rewritten != layout.projection.has_value() ||
         (layout.rewritten && layout.action == BatchLayoutPlan::Keep))
       return fail("invalid finalized batch layout outcome");
+    if (layout.rewritten)
+      effects[id].proof = BatchEffectProof::ByteDomain;
   }
   triton::FuncOp function;
   for (auto candidate : module.getOps<triton::FuncOp>())
@@ -73,7 +77,6 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
         transform.gridStrideAbiVerified)
       return fail("invalid finalized batch grid transform");
   }
-  llvm::SmallVector<BatchMappedEffect, 0> mappings;
   if (matrix) {
     for (const auto &entry : extensions)
       if (!StringRef(entry.first).starts_with("cv_"))
@@ -81,28 +84,25 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
   } else {
     // Source memory policy is authoritative even after the original IR is gone.
     const auto &facts = plan->facts();
-    for (unsigned id = 0; id < facts.accesses().size(); ++id)
-      mappings.push_back({id, {}});
-    unsigned targetID = 0;
+    SmallVector<size_t> counts(facts.accesses().size());
     auto matched = function.walk([&](Operation *op) -> WalkResult {
       if (!isa<triton::LoadOp, triton::StoreOp>(op))
         return WalkResult::advance();
       auto id = op->getAttrOfType<IntegerAttr>(effectID);
       if (!id || id.getInt() < 0 ||
-          static_cast<size_t>(id.getInt()) >= mappings.size() ||
+          static_cast<size_t>(id.getInt()) >= counts.size() ||
           !matchesBatchMemoryPolicy(op, facts.access(id.getInt())))
         return WalkResult::interrupt();
       op->removeAttr(effectID);
-      mappings[id.getInt()].generatedIDs.push_back(targetID++);
+      ++counts[id.getInt()];
       return WalkResult::advance();
     });
-    if (matched.wasInterrupted() || plan->effects().size() != mappings.size())
+    if (matched.wasInterrupted() || plan->effects().size() != counts.size())
       return fail("invalid finalized VV effect correspondence");
-    for (const auto &effect : mappings) {
-      size_t count = effect.generatedIDs.size();
-      bool grouped = plan->preservesGrid() &&
-                     llvm::is_contained(facts.access(effect.accessID).loopIDs,
-                                        plan->groupedLoop()->id);
+    for (auto [id, count] : llvm::enumerate(counts)) {
+      bool grouped =
+          plan->preservesGrid() &&
+          llvm::is_contained(facts.access(id).loopIDs, plan->groupedLoop()->id);
       if (grouped ? (count != static_cast<size_t>(plan->factor()) &&
                      count != static_cast<size_t>(plan->factor() + 1))
                   : count != 1)
@@ -112,7 +112,7 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");
   return Result::success(
-      BatchAppliedRewrite(std::move(plan), verification, std::move(mappings),
+      BatchAppliedRewrite(std::move(plan), std::move(effects),
                           std::move(layouts), std::move(extensions)));
 }
 } // namespace mlir::triton::cfg

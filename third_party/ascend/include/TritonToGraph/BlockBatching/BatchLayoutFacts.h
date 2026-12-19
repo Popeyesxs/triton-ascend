@@ -34,7 +34,7 @@ struct BatchLayoutPlan {
   SmallVector<BatchExprRef> residualMasks;
   std::string reason = "DIRECTION_UNPROVEN", maskClass = "unknown";
   std::string location;
-  BatchExprRef coordinate, upper;
+  BatchExprRef upper;
   bool controlFlowIndependent = false;
 };
 // The accepted plan owns its proof. An attempt records only its outcome.

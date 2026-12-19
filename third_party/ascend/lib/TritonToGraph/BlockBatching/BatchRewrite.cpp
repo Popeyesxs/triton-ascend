@@ -744,10 +744,7 @@ BatchRewrite::publish(BatchSchedule emitted,
   auto verified = std::move(applied).takeValue();
   report.layoutJSON = serializeBatchLayoutResults(verified.plan().layouts(),
                                                   verified.layouts());
-  auto encoded = encodeBatchGuard(verified);
-  if (!encoded.hasValue())
-    return module.emitError(encoded.diagnostic().reason), failure();
-  report.guardJSON = std::move(encoded).takeValue();
+  report.guardJSON = encodeBatchGuard(verified);
   report.status = "REWRITTEN";
   report.reason = "";
   return std::move(report);

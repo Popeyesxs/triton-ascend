@@ -122,7 +122,6 @@ bool bindProgramDirection(E predicate, const BatchFacts::Access &fact,
   plan.localAxes = std::move(axes);
   plan.tileExtent = extent;
   plan.origin = form->offset.constant;
-  plan.coordinate = predicate->lhs;
   plan.upper = predicate->rhs;
   return true;
 }
@@ -254,7 +253,7 @@ const char *planAccess(const BatchFacts::Access &fact, const E &offset,
   if (llvm::MulOverflow(plan.tileExtent, factor, total) ||
       total > kMaxBatchTileElements)
     return "ANALYSIS_BUDGET_EXCEEDED";
-  if (plan.localAxes.size() > 1 && !rangeGroup(plan.coordinate, plan.localAxes))
+  if (plan.localAxes.size() > 1 && !rangeGroup((*bound)->lhs, plan.localAxes))
     return "MULTI_AXIS_PROVENANCE_UNPROVEN";
   unsigned budget = 512;
   auto address = BatchAffineForm::fromExpr(

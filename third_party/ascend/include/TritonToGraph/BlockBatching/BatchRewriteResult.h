@@ -5,10 +5,6 @@
 #include "TritonToGraph/BlockBatching/BatchResult.h"
 #include "llvm/Support/JSON.h"
 namespace mlir::triton::cfg {
-struct BatchMappedEffect {
-  unsigned accessID;
-  llvm::SmallVector<unsigned, 0> generatedIDs;
-};
 class BatchRewriteFinalizer;
 // Record exactly which validation was performed. Matrix lowering retains its
 // existing structured proof; it does not claim per-effect provenance checking.
@@ -20,8 +16,7 @@ public:
   BatchAppliedRewrite &operator=(const BatchAppliedRewrite &) = delete;
   BatchAppliedRewrite(BatchAppliedRewrite &&) = default;
   const BatchPlan &plan() const { return *acceptedPlan; }
-  BatchVerification verification() const { return validation; }
-  llvm::ArrayRef<BatchMappedEffect> effects() const { return effectMappings; }
+  llvm::ArrayRef<BatchEffectObligation> effects() const { return obligations; }
   llvm::ArrayRef<BatchLayoutResult> layouts() const { return layoutResults; }
 
   const llvm::json::Object &matrixExtensions() const { return extensions; }
@@ -29,19 +24,17 @@ public:
 private:
   friend class BatchRewriteFinalizer;
   BatchAppliedRewrite(std::shared_ptr<const BatchPlan> plan,
-                      BatchVerification validation,
-                      llvm::SmallVector<BatchMappedEffect, 0> effects,
+                      llvm::SmallVector<BatchEffectObligation, 0> effects,
                       llvm::SmallVector<BatchLayoutResult, 0> layouts,
                       llvm::json::Object matrixExtensions)
-      : acceptedPlan(std::move(plan)), validation(validation),
-        effectMappings(std::move(effects)), layoutResults(std::move(layouts)),
+      : acceptedPlan(std::move(plan)), obligations(std::move(effects)),
+        layoutResults(std::move(layouts)),
         extensions(std::move(matrixExtensions)) {}
   std::shared_ptr<const BatchPlan> acceptedPlan;
-  BatchVerification validation;
-  llvm::SmallVector<BatchMappedEffect, 0> effectMappings;
+  llvm::SmallVector<BatchEffectObligation, 0> obligations;
   llvm::SmallVector<BatchLayoutResult, 0> layoutResults;
   llvm::json::Object extensions;
 };
-BatchResult<std::string> encodeBatchGuard(const BatchAppliedRewrite &applied);
+std::string encodeBatchGuard(const BatchAppliedRewrite &applied);
 } // namespace mlir::triton::cfg
 #endif
