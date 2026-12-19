@@ -375,6 +375,40 @@ def test_loop_values_scoped_to_one_call_and_identical_bounds(monkeypatch):
     assert guard_module.check_guard(spec, [4096, 8192, 8], grid, 2) == (False, 'UNPROVEN_POSITIVE_LOOP_STEP')
 
 
+@pytest.mark.parametrize('version', [1, 2, 3])
+def test_shared_expression_rules_preserve_legacy_contract(version):
+    one = ['const', 1, 32]
+    minus_one = ['subi', 32, one, ['const', 2, 32]]
+    access = dict(root=0, write=False, bytes=4, shape=[], mask=None, pointer_checks=[], loops=[], volatile=False,
+                  device_address=False)
+    spec = _guard_spec(version, [access])
+    for expr, legacy, byte in [
+        (['extui', 64, minus_one, 32], 'INDEX_OVERFLOW', 'PROVEN_AT_RUNTIME'),
+        (['minsi', 32, one, one], 'UNSUPPORTED_GUARD_EXPRESSION', 'PROVEN_AT_RUNTIME'),
+        (['trunci', 16, one, 32], 'PROVEN_AT_RUNTIME', 'INVALID_INDEX_WIDTH'),
+        (['muli', 32, ['pid', 0, 32], ['pid', 1, 32]], 'NON_AFFINE_ADDRESS', 'NON_AFFINE_ADDRESS'),
+    ]:
+        access['offset'] = expr
+        reason = legacy if version == 1 else byte
+        expected = (reason == 'PROVEN_AT_RUNTIME', reason)
+        assert guard_module.check_guard(spec, [4096], (2, 1, 1), 2) == expected
+        assert guard_module.RuntimeGuard(spec, 2)([4096], (2, 1, 1)) == expected
+
+
+def test_cv_lower_predicate_reuses_checked_operands_and_charges_full_box(monkeypatch):
+    coord = ['coord', 0, 32, 32]
+    mask = ['slt', ['const', -1, 32], coord, 32]
+    domain = guard_module.ByteDomain([], (2, 1, 1), dict(shape=[32, 32]))
+    calls = Mock(wraps=domain.expression)
+    monkeypatch.setattr(domain, 'expression', calls)
+    domain.budget = 4
+    assert domain._cv_prefix(mask, 'CV_BATCH_PADDING_NOT_PROVEN') == [32, 32]
+    assert calls.call_count == 2 and domain.budget == 0
+    domain.budget = 3
+    with pytest.raises(guard_module.GuardFailure, match='CV_BATCH_PADDING_NOT_PROVEN'):
+        domain._cv_prefix(mask, 'CV_BATCH_PADDING_NOT_PROVEN')
+
+
 def _candidate_grid(kind, requested):
     grouped, cv = kind == 'iterations', kind == 'cv'
     guard = _guard_spec(3, [dict(root=0, offset=['const', 0, 64], mask=None, loops=[])])

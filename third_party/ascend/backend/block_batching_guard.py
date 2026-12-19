@@ -114,6 +114,13 @@ def _check_request(guard, arguments, grid, factor, bounds):
         raise GuardFailure("G0_TASK_COUNT_OVERFLOW")
 
 
+def _interval(start, end, access):
+    checked(start, end, 64, unsigned=True)
+    if end <= start:
+        raise GuardFailure("INVALID_MEMORY_INTERVAL")
+    return start, end, access["write"]
+
+
 def _check_element_accesses(guard, arguments, grid):
     ranges = []
     for access in guard["accesses"]:
@@ -123,80 +130,107 @@ def _check_element_accesses(guard, arguments, grid):
         if width not in (2, 4) or pointer <= 0:
             raise GuardFailure("INVALID_MEMORY_ARGUMENT")
         start, end = pointer + lo * width, pointer + (hi + 1) * width
-        checked(start, end, 64, unsigned=True)
-        if end <= start:
-            raise GuardFailure("INVALID_MEMORY_INTERVAL")
-        ranges.append((start, end, access["write"]))
+        ranges.append(_interval(start, end, access))
     return ranges
 
 
-class Domain:
+class _Expressions:
+    """Same finite arithmetic for all schemas, with distinct v1 element rules."""
 
-    def __init__(self, arguments, grid):
-        self.arguments = arguments
-        self.grid = grid
-        self.extent = None
-        self.checks = []
+    def constant(self, value):
+        return Affine(value) if self.element_units else Affine(value, (0, ) * len(self.full))
 
     def expression(self, node):
+        if not self.element_units:
+            self.budget -= 1
+            if self.budget < 0:
+                raise GuardFailure("ANALYSIS_BUDGET_EXCEEDED")
         if not isinstance(node, list) or not node:
             raise GuardFailure("INVALID_GUARD_EXPRESSION")
-        op = node[0]
-        if op == "arg":
-            value = integer(self.arguments[node[1]])
-            checked(value, value, node[2])
-            result = Affine(value)
-        elif op == "const":
-            checked(node[1], node[1], node[2])
-            result = Affine(node[1])
-        elif op == "grid":
-            result = Affine(self.grid[node[1]])
-        elif op == "pid":
-            coeff = [0, 0, 0, 0]
-            coeff[node[1]] = 1
-            result = Affine(0, tuple(coeff))
-        elif op == "range":
-            extent = node[2] - node[1]
-            if extent <= 0 or (self.extent is not None and self.extent != extent):
-                raise GuardFailure("INCOMPATIBLE_INDEX_RANGES")
-            self.extent = extent
-            result = Affine(node[1], (0, 0, 0, 1))
-        elif op in ("addi", "subi", "muli"):
+        name = node[0]
+        if name in ("arg", "const"):
+            value = self.arguments[node[1]] if name == "arg" else node[1]
+            if name == "arg" or not self.element_units:
+                value = integer(value)
+            checked(value, value, self.bits(node[2]))
+            return self.constant(value)
+        if name == "grid":
+            axis = node[1] if self.element_units else integer(node[1])
+            if not self.element_units and not 0 <= axis < 3:
+                raise GuardFailure("INVALID_PROGRAM_AXIS")
+            return self.constant(self.grid[axis])
+        if name in ("addi", "subi", "muli"):
             lhs, rhs = self.expression(node[2]), self.expression(node[3])
-            if op == "muli":
+            if name == "muli":
                 if not lhs.uniform and not rhs.uniform:
                     raise GuardFailure("NON_AFFINE_ADDRESS")
                 result = rhs.scale(lhs.offset) if lhs.uniform else lhs.scale(rhs.offset)
             else:
-                result = lhs.add(rhs, -1 if op == "subi" else 1)
-            self.checks.append((result, node[1]))
-        elif op in ("extsi", "extui", "trunci"):
+                result = lhs.add(rhs, -1 if name == "subi" else 1)
+        elif name in ("extsi", "extui", "trunci"):
             result = self.expression(node[2])
-            # The v0 proof permits unsigned extension only for nonnegative
-            # values, and truncation only when it does not change the value.
-            self.checks.append((result, node[1]))
-            if op == "extui":
-                self.checks.append((result, -node[1]))
+            if name == "extui" and not self.element_units:
+                source_bits = self.bits(node[3])
+                lo, hi = result.bounds(self.full)
+                if lo < 0 <= hi:
+                    raise GuardFailure("NON_AFFINE_UNSIGNED_EXTENSION")
+                if hi < 0:
+                    result = result.add(self.constant(1 << source_bits))
+        elif not self.element_units and name in ("minsi", "maxsi"):
+            lhs, rhs = self.expression(node[2]), self.expression(node[3])
+            if not lhs.uniform or not rhs.uniform:
+                raise GuardFailure("NON_UNIFORM_SCALAR_BOUND")
+            result = self.constant((min if name == "minsi" else max)(lhs.offset, rhs.offset))
         else:
-            raise GuardFailure("UNSUPPORTED_GUARD_EXPRESSION")
+            return self.coordinate(node)
+        self.checks.append((result, self.bits(node[1])))
+        if self.element_units and name == "extui":
+            # Legacy unsigned widening requires an already nonnegative value.
+            self.checks.append((result, -node[1]))
         return result
+
+    def validate(self):
+        for value, bits in self.checks:
+            checked(*value.bounds(self.full), abs(bits), unsigned=bits < 0)
+        self.checks.clear()
+
+
+class Domain(_Expressions):
+    element_units = True
+
+    @staticmethod
+    def bits(value):
+        return value
+
+    def __init__(self, arguments, grid):
+        self.arguments, self.grid = arguments, grid
+        self.extent = None
+        self.checks = []
+
+    def coordinate(self, node):
+        if node[0] == "pid":
+            coeff = [0, 0, 0, 0]
+            coeff[node[1]] = 1
+            return Affine(0, tuple(coeff))
+        if node[0] == "range":
+            extent = node[2] - node[1]
+            if extent <= 0 or (self.extent is not None and self.extent != extent):
+                raise GuardFailure("INCOMPATIBLE_INDEX_RANGES")
+            self.extent = extent
+            return Affine(node[1], (0, 0, 0, 1))
+        raise GuardFailure("UNSUPPORTED_GUARD_EXPRESSION")
 
     def access(self, access):
         address = self.expression(access["offset"])
-        counts = [*self.grid, self.extent or 1]
         dimensions = None
         mask = access["mask"]
         if mask is not None:
             if mask[0] != "lt":
                 raise GuardFailure("UNSUPPORTED_ACCESS_MASK")
             index, limit = self.expression(mask[1]), self.expression(mask[2])
-            counts[3] = self.extent or 1
-        # A mask can trim the proof domain only after its source arithmetic
-        # is proved nonwrapping on the full original domain. Otherwise a
-        # wrapped large PID could satisfy a predicate assumed to be false.
-        for expression, bits in self.checks:
-            lo, hi = expression.bounds(counts)
-            checked(lo, hi, abs(bits), unsigned=bits < 0)
+        self.full = (*self.grid, self.extent or 1)
+        self.validate()
+        counts = list(self.full)
         if mask is not None:
             if (not limit.uniform or limit.offset <= 0 or index.offset < 0 or any(c < 0 for c in index.coefficients)
                     or index.coefficients[3] != 1):
@@ -215,8 +249,6 @@ class Domain:
                 if address.coefficients[column_axis] != address.coefficients[3] * block:
                     raise GuardFailure("MASK_ADDRESS_DOMAIN_MISMATCH")
                 total_columns = min(bound, self.grid[column_axis] * block)
-                counts[column_axis] = min(self.grid[column_axis], (bound + block - 1) // block)
-                counts[3] = min(block, bound)
                 dimensions = [(address.coefficients[a], self.grid[a]) for a in range(3) if a != column_axis]
                 dimensions.append((address.coefficients[3], total_columns))
             else:
@@ -226,10 +258,7 @@ class Domain:
         if dimensions is None:
             dimensions = list(zip(address.coefficients, counts))
         span = positive_span(dimensions, 0, lambda: access["write"], "OVERLAPPING_BLOCK_WRITES")
-        # Read-only zero-stride dimensions are shared accesses, not extra work.
-        end = address.offset + span
-        checked(address.offset, end)
-        return address.offset, end
+        return checked(address.offset, address.offset + span)
 
 
 def _cv_padding_incomplete(shape, active, width):
@@ -274,7 +303,14 @@ def _loop_values(loop, arguments, grid, bounds, grouped=False):
     return result
 
 
-class ByteDomain:
+class ByteDomain(_Expressions):
+    element_units = False
+
+    @staticmethod
+    def bits(value):
+        if type(value) is not int or value not in (1, 32, 64):
+            raise GuardFailure("INVALID_INDEX_WIDTH")
+        return value
 
     def __init__(self, arguments, grid, access, bounds=None, *, projected=False):
         self.arguments, self.grid, self.access = arguments, grid, access
@@ -374,31 +410,9 @@ class ByteDomain:
             full[axis] = (grid[axis] + factor - 1) // factor
         self.full = tuple(full)
 
-    def constant(self, value):
-        return Affine(value, (0, ) * len(self.full))
-
-    @staticmethod
-    def bits(value):
-        if type(value) is not int or value not in (1, 32, 64):
-            raise GuardFailure("INVALID_INDEX_WIDTH")
-        return value
-
-    def expression(self, node):
-        self.budget -= 1
-        if self.budget < 0:
-            raise GuardFailure("ANALYSIS_BUDGET_EXCEEDED")
-        if not isinstance(node, list) or not node:
-            raise GuardFailure("INVALID_GUARD_EXPRESSION")
+    def coordinate(self, node):
         name = node[0]
-        if name in ("arg", "const"):
-            value = integer(self.arguments[node[1]]) if name == "arg" else integer(node[1])
-            checked(value, value, self.bits(node[2]))
-            return self.constant(value)
-        if name == "grid":
-            axis = integer(node[1])
-            if not 0 <= axis < 3:
-                raise GuardFailure("INVALID_PROGRAM_AXIS")
-            return self.constant(self.grid[axis])
+        coefficients = [0] * len(self.full)
         if name == "iv":
             identity = integer(node[1])
             if identity not in self.loop_axes:
@@ -406,64 +420,31 @@ class ByteDomain:
             axis, lower, step, bits = self.loop_axes[identity]
             if self.bits(node[2]) != bits:
                 raise GuardFailure("INVALID_LOOP_DOMAIN")
-            coefficients = [0] * len(self.full)
             coefficients[axis] = step
             return Affine(lower, tuple(coefficients))
-        if name in ("pid", "coord"):
-            axis = integer(node[1]) + (3 if name == "coord" else 0)
-            if name == "pid" and not 0 <= axis < 3:
-                raise GuardFailure("INVALID_PROGRAM_AXIS")
-            if name == "coord" and (not 3 <= axis < 3 + len(self.shape) or self.full[axis] != integer(node[2])):
+        if name == "coord":
+            axis = integer(node[1]) + 3
+            if not 3 <= axis < 3 + len(self.shape) or self.full[axis] != integer(node[2]):
                 raise GuardFailure("INVALID_LOCAL_AXIS")
-            coefficients = [0] * len(self.full)
-            if name == "pid" and axis in self.program_splits:
+            coefficients[axis] = 1
+        elif name == "pid":
+            axis = integer(node[1])
+            if not 0 <= axis < 3:
+                raise GuardFailure("INVALID_PROGRAM_AXIS")
+            if axis in self.program_splits:
                 divisor, remainder_axis = self.program_splits[axis]
                 coefficients[axis] = divisor
                 coefficients[remainder_axis] = 1
             else:
                 coefficients[axis] = 1
-            return Affine(0, tuple(coefficients))
-        if name in ("pid_div", "pid_rem"):
+        elif name in ("pid_div", "pid_rem"):
             axis, divisor = integer(node[1]), integer(node[2])
             if axis not in self.program_splits or self.program_splits[axis][0] != divisor:
                 raise GuardFailure("INVALID_PROGRAM_SPLIT")
-            coefficients = [0] * len(self.full)
             coefficients[axis if name == "pid_div" else self.program_splits[axis][1]] = 1
-            return Affine(0, tuple(coefficients))
-        if name in ("minsi", "maxsi"):
-            lhs, rhs = self.expression(node[2]), self.expression(node[3])
-            if not lhs.uniform or not rhs.uniform:
-                raise GuardFailure("NON_UNIFORM_SCALAR_BOUND")
-            result = self.constant((min if name == "minsi" else max)(lhs.offset, rhs.offset))
-            self.checks.append((result, self.bits(node[1])))
-            return result
-        if name in ("addi", "subi", "muli"):
-            lhs, rhs = self.expression(node[2]), self.expression(node[3])
-            if name == "muli":
-                if not lhs.uniform and not rhs.uniform:
-                    raise GuardFailure("NON_AFFINE_ADDRESS")
-                result = rhs.scale(lhs.offset) if lhs.uniform else lhs.scale(rhs.offset)
-            else:
-                result = lhs.add(rhs, -1 if name == "subi" else 1)
-            self.checks.append((result, self.bits(node[1])))
-            return result
-        if name in ("extsi", "extui", "trunci"):
-            result = self.expression(node[2])
-            if name == "extui":
-                source_bits = self.bits(node[3])
-                lo, hi = result.bounds(self.full)
-                if lo < 0 <= hi:
-                    raise GuardFailure("NON_AFFINE_UNSIGNED_EXTENSION")
-                if hi < 0:
-                    result = result.add(self.constant(1 << source_bits))
-            self.checks.append((result, self.bits(node[1])))
-            return result
-        raise GuardFailure("UNSUPPORTED_GUARD_EXPRESSION")
-
-    def validate(self):
-        for value, bits in self.checks:
-            checked(*value.bounds(self.full), bits)
-        self.checks.clear()
+        else:
+            raise GuardFailure("UNSUPPORTED_GUARD_EXPRESSION")
+        return Affine(0, tuple(coefficients))
 
     def address(self, node, remember=True):
         # Retain only the source offset or the bounded layout checks. Replay
@@ -498,32 +479,34 @@ class ByteDomain:
         # No use of an unmodeled predicate to shrink the original domain.
         return []
 
-    def require_full_mask(self, mask):
-        """Prove every original predicate true before any rank-three load.
-
-        Unlike predicates(), this proof cannot ignore an unknown expression.
-        Evaluate bounds over the original full grid and local tensor box;
-        never use a mask-trimmed domain to justify deleting that same mask.
-        """
+    def _cv_predicates(self, mask, reason, allowed):
+        # Unlike predicates(), CV proofs must account for every conjunct.
         if mask is None or mask == ["true"]:
             return
         if not isinstance(mask, list) or not mask:
-            raise GuardFailure("CV_FULL_TILE_MASK_NOT_PROVEN")
+            raise GuardFailure(reason)
         if mask[0] == "and" and len(mask) == 3:
-            self.require_full_mask(mask[1])
-            self.require_full_mask(mask[2])
-            return
-        if mask[0] not in ("slt", "ult", "eq") or len(mask) != 4:
-            raise GuardFailure("CV_FULL_TILE_MASK_NOT_PROVEN")
-        lhs, rhs = self.expression(mask[1]), self.expression(mask[2])
-        bits = self.bits(mask[3])
+            yield from self._cv_predicates(mask[1], reason, allowed)
+            yield from self._cv_predicates(mask[2], reason, allowed)
+        elif len(mask) == 4 and mask[0] in allowed:
+            yield mask
+        else:
+            raise GuardFailure(reason)
+
+    def _check_full(self, node, lhs, rhs):
+        bits = self.bits(node[3])
         self.validate()
-        if mask[0] == "ult":
+        if node[0] == "ult":
             for value in (lhs, rhs):
                 checked(*value.bounds(self.full), bits, unsigned=True)
         lo, hi = lhs.add(rhs, -1).bounds(self.full)
-        if (mask[0] == "eq" and (lo != 0 or hi != 0)) or (mask[0] != "eq" and hi >= 0):
+        if (node[0] == "eq" and (lo != 0 or hi != 0)) or (node[0] != "eq" and hi >= 0):
             raise GuardFailure("CV_FULL_TILE_MASK_NOT_PROVEN")
+
+    def require_full_mask(self, mask):
+        """Prove every conjunct on the full original box before eliding the mask."""
+        for node in self._cv_predicates(mask, "CV_FULL_TILE_MASK_NOT_PROVEN", ("slt", "ult", "eq")):
+            self._check_full(node, self.expression(node[1]), self.expression(node[2]))
 
     def require_same_fractal_bounds(self):
         """Allow tails only inside the final 32-byte padding quantum per axis.
@@ -575,32 +558,24 @@ class ByteDomain:
     def _cv_prefix(self, mask, reason, reduction=()):
         active = list(self.shape)
 
-        def prefix(node):
-            if node is None or node == ["true"]:
-                return
-            if not isinstance(node, list) or not node:
-                raise GuardFailure(reason)
-            if node[0] == "and" and len(node) == 3:
-                prefix(node[1])
-                prefix(node[2])
-                return
-            if node[0] not in ("slt", "ult") or len(node) != 4:
-                raise GuardFailure(reason)
+        for node in self._cv_predicates(mask, reason, ("slt", "ult")):
+            before = self.budget
             lhs, rhs = self.expression(node[1]), self.expression(node[2])
             if node[0] == "slt" and lhs.uniform and lhs.offset == -1:
-                # x >= 0 canonicalized to -1 < x. Prove it over the untrimmed
-                # box; an active lower tail would violate the padding proof.
+                # Charge the full-box obligation for -1 < x without evaluating it twice.
+                self.budget -= before - self.budget
+                if self.budget < 0:
+                    raise GuardFailure(reason)
                 try:
-                    self.require_full_mask(node)
+                    self._check_full(node, lhs, rhs)
                 except GuardFailure:
                     raise GuardFailure(reason)
-                return
+                continue
             axis, limit = self._cv_limit(node, lhs, rhs, reason)
             active[axis] = min(active[axis], limit)
             if axis in reduction and active[axis] < self.shape[axis]:
                 raise GuardFailure(reason)
 
-        prefix(mask)
         self.validate()
         return active
 
@@ -716,10 +691,7 @@ class ByteDomain:
             return None
         span = positive_span(dimensions, width - 1, lambda: exclusive, overlap_reason)
         start, end = pointer + address.offset, pointer + address.offset + span + 1
-        checked(start, end, 64, unsigned=True)
-        if start >= end:
-            raise GuardFailure("INVALID_MEMORY_INTERVAL")
-        return start, end, self.access["write"]
+        return _interval(start, end, self.access)
 
 
 def check_layout_guards(guard, arguments, grid, factor, bounds=None):
