@@ -211,6 +211,13 @@ const char *planElementLayout(const BatchFacts::Access &fact,
         {kind, id, asGuard(plan.upper.getContext(), *scaled), divisor});
     magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
   }
+  // Preserve the original emission order independently of tag spelling.
+  // The map already orders equal kinds by axis and divisor.
+  constexpr StringLiteral order[] = {"pid",  "pid_div", "pid_rem",
+                                     "grid", "coord",   "iv"};
+  llvm::stable_sort(plan.restTerms, [&](const auto &a, const auto &b) {
+    return llvm::find(order, a.kind) < llvm::find(order, b.kind);
+  });
   plan.residualMasks = std::move(masks);
   __int128 maxIndex = maxCoordinate + plan.origin;
   if ((!plan.symbolic && magnitude * fact.bytes > INT64_MAX) ||
