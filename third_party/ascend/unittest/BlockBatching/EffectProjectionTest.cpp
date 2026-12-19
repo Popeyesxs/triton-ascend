@@ -108,18 +108,16 @@ int main() {
   layouts[0].accessID = 0;
   layouts[1].accessID = 1;
   using Strategy = BatchStrategy;
-  const llvm::SmallVector<BatchEffectObligation, 0> effects = {
-      {0, BatchEffectRule::SupportedEffect, BatchEffectProof::ByteDomain},
-      {1, BatchEffectRule::SupportedEffect, BatchEffectProof::ByteDomain}};
+  const llvm::SmallVector<bool, 0> effects(2, false);
   const BatchLogicalAxis loopAxis{BatchLogicalAxis::Blocked, 7, 1, 1};
   auto planFor = [&](Strategy strategy, int axis, int64_t factor,
                      std::optional<BatchLogicalAxis> loop,
                      llvm::SmallVector<BatchLayoutPlan, 0> layout,
-                     llvm::SmallVector<BatchEffectObligation, 0> obligations,
+                     llvm::SmallVector<bool, 0> obligations,
                      llvm::SmallVector<unsigned, 0> terminalReads = {}) {
     auto result = BatchPlan::createChecked(
         facts, axis, factor, strategy, loop, std::move(layout),
-        std::move(obligations), std::move(terminalReads));
+        {std::move(obligations), std::move(terminalReads)});
     if (!result.hasValue()) {
       check(result.status() == decltype(result)::Status::InternalError &&
                 result.diagnostic().stage == "plan" &&
@@ -155,7 +153,9 @@ int main() {
   check(!planFor(Strategy::SequentialLoop, 1, 4, badLoop, {}, effects),
         "an unknown grouped loop must fail");
   auto invalidEffects = effects;
-  invalidEffects[1].accessID = 0;
+  invalidEffects[1] = true; // A store cannot be an invariant load.
+  check(!planFor(Strategy::VectorLanes, 0, 4, {}, layouts, {false}),
+        "an incomplete effect mapping cannot be published");
   check(
       !planFor(Strategy::VectorLanes, 0, 4, {}, layouts, invalidEffects) &&
           !planFor(Strategy::SequentialLoop, 1, 4, loopAxis, {}, effects, {2}),
@@ -171,29 +171,28 @@ int main() {
             !planFor(Strategy::MatrixSpatial, 0, 4, {}, layouts, effects) &&
             !planFor(Strategy::MatrixStaticLanes, 0, 4, {}, {}, invalidEffects),
         "invalid layouts or effect evidence must not form matrix plans");
-  auto ownedEffects = effects;
-  llvm::SmallVector<unsigned, 0> ownedReads{1};
-  const auto *storage = ownedEffects.data();
-  auto readStorage = ownedReads.data();
+  BatchEffects owned{effects, {1}};
+  const auto *storage = owned.invariantLoads.data();
+  auto readStorage = owned.terminalReads.data();
   layouts[1].accessID = 0;
-  auto refused = BatchPlan::createChecked(
-      facts, 1, 4, Strategy::VectorLanes, {}, std::move(layouts),
-      std::move(ownedEffects), std::move(ownedReads));
+  auto refused =
+      BatchPlan::createChecked(facts, 1, 4, Strategy::VectorLanes, {},
+                               std::move(layouts), std::move(owned));
   check(!refused.hasValue() &&
             refused.status() == decltype(refused)::Status::InternalError &&
             refused.diagnostic().sourceID == 1 &&
-            ownedEffects.data() == storage &&
-            ownedReads.data() == readStorage && ownedEffects.size() == 2 &&
-            ownedReads.front() == 1,
+            owned.invariantLoads.data() == storage &&
+            owned.terminalReads.data() == readStorage &&
+            owned.invariantLoads.size() == 2 &&
+            owned.terminalReads.front() == 1,
         "a refused plan must leave the source proof available for diagnostics");
   layouts[1].accessID = 1;
-  auto frozen = BatchPlan::createChecked(
-      facts, 1, 4, Strategy::VectorLanes, {}, std::move(layouts),
-      std::move(ownedEffects), std::move(ownedReads));
+  auto frozen = BatchPlan::createChecked(facts, 1, 4, Strategy::VectorLanes, {},
+                                         std::move(layouts), std::move(owned));
   check(frozen.hasValue(), "valid proof must freeze");
   auto accepted = std::move(frozen).takeValue();
-  check(accepted && accepted->effects().data() == storage &&
-            accepted->terminalReads().data() == readStorage,
+  check(accepted && accepted->effects().invariantLoads.data() == storage &&
+            accepted->effects().terminalReads.data() == readStorage,
         "freezing transfers evidence storage into the shared accepted plan");
   vv.reset();
   facts.reset();

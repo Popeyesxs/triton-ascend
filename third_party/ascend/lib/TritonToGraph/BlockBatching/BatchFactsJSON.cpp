@@ -12,13 +12,13 @@ llvm::json::Array loopsJSON(const BatchFacts &facts,
     return batchLoopJSON(*facts.findLoop(id));
   }));
 }
-} // namespace
-
-llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
+llvm::json::Value effectsJSON(const BatchFacts &facts,
+                              const BatchEffects *effects,
+                              ArrayRef<BatchLayoutResult> layouts = {}) {
   auto encode = [&](Value value) {
     return guardJSON(facts.projection(), value);
   };
-  llvm::json::Array accesses;
+  llvm::json::Array accesses, obligations;
   using A = llvm::json::Array;
   for (auto [id, slot] : llvm::enumerate(facts.effects())) {
     const auto &fact = facts.access(id);
@@ -33,11 +33,32 @@ llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
         {"loops", loopsJSON(facts, fact)},
         {"volatile", fact.isVolatile},
         {"device_address", fact.deviceAddress}});
+    if (!effects)
+      continue;
+    bool uniform = effects->invariantLoads[id];
+    bool checkBytes = fact.write || fact.isVolatile || fact.normalizedPointer ||
+                      uniform || (!layouts.empty() && layouts[id].projection);
+    // Keep diagnostic rule selection independent of a realized view, which
+    // strengthens only the byte proof.
+    auto rule = fact.deviceAddress ? "ReplicateEffect"
+                : fact.isVolatile  ? "PreserveVolatile"
+                : uniform          ? "ShareInvariantLoad"
+                : fact.write       ? "SupportedEffect"
+                                   : "ReplicateEffect";
+    obligations.push_back(llvm::json::Object{
+        {"access_id", static_cast<int64_t>(id)},
+        {"rule", rule},
+        {"proof", checkBytes ? "byte_domain" : "lane_correspondence"}});
   }
-  return llvm::json::Object{{"version", 2}, {"accesses", std::move(accesses)}};
+  llvm::json::Object wire{{"version", effects ? 3 : 2},
+                          {"accesses", std::move(accesses)}};
+  if (effects) {
+    wire["terminal_read_ids"] = A(effects->terminalReads);
+    wire["obligations"] = std::move(obligations);
+  }
+  return wire;
 }
 
-namespace {
 // Describe the newly emitted wide arithmetic over the FULL physical tile,
 // including inactive lanes. The source guard cannot authorize these new
 // intermediates. Only actually rewritten plans publish this extra guard.
@@ -64,50 +85,36 @@ layoutRuntimeGuard(const BatchPlan &batch, const BatchLayoutPlan &plan,
 }
 
 llvm::json::Value batchProofJSON(const BatchFacts &facts,
-                                 llvm::ArrayRef<BatchEffectObligation> effects,
-                                 llvm::ArrayRef<unsigned> terminalIDs, int axis,
+                                 const BatchEffects &effects, int axis,
                                  int64_t factor,
                                  const llvm::json::Object &extensions,
                                  ArrayRef<BatchLayoutResult> layouts = {}) {
-  auto wire = batchEffectsJSON(facts);
+  auto wire = effectsJSON(facts, &effects, layouts);
   auto &object = *wire.getAsObject();
-  object["version"] = 3;
   object["plan_kind"] = "unified";
   object["semantic_contract_version"] = 4;
   object["memory_policy"] = "disjoint_or_terminal_store";
   object["factor"] = factor;
   object["axis"] = axis;
-  llvm::json::Array obligations;
-  for (const auto &obligation : effects) {
-    // An applied view strengthens the corresponding proof. The immutable
-    // plan still describes the source, including on a declined candidate.
-    bool checkBytes =
-        obligation.proof == BatchEffectProof::ByteDomain ||
-        (!layouts.empty() && layouts[obligation.accessID].projection);
-    obligations.push_back(llvm::json::Object{
-        {"access_id", static_cast<int64_t>(obligation.accessID)},
-        {"rule", batchEffectRuleName(obligation.rule)},
-        {"proof", checkBytes ? "byte_domain" : "lane_correspondence"}});
-  }
   for (const auto &entry : extensions)
     object[entry.first.str()] = entry.second;
-  object["terminal_read_ids"] = llvm::json::Array(terminalIDs);
-  object["obligations"] = std::move(obligations);
   return wire;
 }
 } // namespace
 
+llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
+  return effectsJSON(facts, nullptr);
+}
+
 // Refusal diagnostics are encoded on demand by the outer transaction. They
 // are never accepted as an execution contract or stored in a planning object.
 std::optional<std::string>
-encodeBatchPendingGuard(const BatchFacts &facts,
-                        llvm::ArrayRef<BatchEffectObligation> effects,
-                        llvm::ArrayRef<unsigned> terminalIDs, int axis,
-                        int64_t factor, const llvm::json::Object &extensions) {
-  if (!BatchPlan::validEffects(facts, effects, terminalIDs))
+encodeBatchPendingGuard(const BatchFacts &facts, const BatchEffects &effects,
+                        int axis, int64_t factor,
+                        const llvm::json::Object &extensions) {
+  if (!effects.validFor(facts))
     return std::nullopt;
-  auto wire =
-      batchProofJSON(facts, effects, terminalIDs, axis, factor, extensions);
+  auto wire = batchProofJSON(facts, effects, axis, factor, extensions);
   return llvm::formatv("{0}", wire).str();
 }
 
@@ -115,8 +122,8 @@ std::string
 BatchRewriteFinalizer::encodeGuard(const BatchPlan &plan,
                                    ArrayRef<BatchLayoutResult> layouts,
                                    const llvm::json::Object &extensions) {
-  auto wire = batchProofJSON(plan.facts(), plan.effects(), plan.terminalReads(),
-                             plan.axis(), plan.factor(), extensions, layouts);
+  auto wire = batchProofJSON(plan.facts(), plan.effects(), plan.axis(),
+                             plan.factor(), extensions, layouts);
   auto &object = *wire.getAsObject();
   llvm::json::Array layoutChecks;
   for (const auto &layout : layouts) {

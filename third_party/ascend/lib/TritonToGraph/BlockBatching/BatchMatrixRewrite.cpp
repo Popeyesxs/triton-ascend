@@ -426,8 +426,9 @@ BatchRewrite::Result BatchRewrite::rewriteCV(bool fuseControlFlow) {
   // terminal-read relaxation for VV does not prove those transformations.
   // Keep CV on the original byte-domain contract until an opaque-address
   // matrix proof is available.
-  if (!pendingTerminalReads.empty()) {
-    diagnosticOp = workspace.sourceAccesses()[pendingTerminalReads.front()];
+  if (!pendingEffects.terminalReads.empty()) {
+    diagnosticOp =
+        workspace.sourceAccesses()[pendingEffects.terminalReads.front()];
     return reject("CV_DEVICE_ADDRESS_NOT_PROVEN");
   }
   SmallVector<triton::DotOp, 1> dots;

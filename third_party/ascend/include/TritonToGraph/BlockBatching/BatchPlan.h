@@ -18,30 +18,20 @@ enum class BatchStrategy {
   MatrixBatch
 };
 
-enum class BatchEffectRule {
-  ReplicateEffect,
-  PreserveVolatile,
-  ShareInvariantLoad,
-  SupportedEffect
-};
-inline const char *batchEffectRuleName(BatchEffectRule rule) {
-  switch (rule) {
-  case BatchEffectRule::ReplicateEffect:
-    return "ReplicateEffect";
-  case BatchEffectRule::PreserveVolatile:
-    return "PreserveVolatile";
-  case BatchEffectRule::ShareInvariantLoad:
-    return "ShareInvariantLoad";
-  case BatchEffectRule::SupportedEffect:
-    return "SupportedEffect";
+// Access order is the effect identity. Only invariance depends on the
+// selected axis. The source facts already own the write and pointer policy.
+struct BatchEffects {
+  llvm::SmallVector<bool, 0> invariantLoads;
+  llvm::SmallVector<unsigned, 0> terminalReads;
+  bool validFor(const BatchFacts &facts) const {
+    if (invariantLoads.size() != facts.accesses().size())
+      return false;
+    for (auto [id, fact] : llvm::enumerate(facts.accesses()))
+      if (invariantLoads[id] && (fact.write || fact.isVolatile))
+        return false;
+    return llvm::all_of(
+        terminalReads, [&](unsigned id) { return id < invariantLoads.size(); });
   }
-  return nullptr;
-}
-enum class BatchEffectProof { ByteDomain, LaneCorrespondence };
-struct BatchEffectObligation {
-  unsigned accessID;
-  BatchEffectRule rule;
-  BatchEffectProof proof;
 };
 // All consumers share exactly the decision validated by createChecked. Layout
 // and effect buffers transfer only on success so refusals can still report
@@ -50,13 +40,10 @@ class BatchPlan {
 public:
   BatchPlan(const BatchPlan &) = delete;
   BatchPlan &operator=(const BatchPlan &) = delete;
-  static BatchResult<std::shared_ptr<const BatchPlan>>
-  createChecked(std::shared_ptr<const BatchFacts> facts, int axis,
-                int64_t factor, BatchStrategy strategy,
-                std::optional<BatchLogicalAxis> logicalAxis,
-                llvm::SmallVector<BatchLayoutPlan, 0> &&layouts,
-                llvm::SmallVector<BatchEffectObligation, 0> &&effects,
-                llvm::SmallVector<unsigned, 0> &&terminalReads) {
+  static BatchResult<std::shared_ptr<const BatchPlan>> createChecked(
+      std::shared_ptr<const BatchFacts> facts, int axis, int64_t factor,
+      BatchStrategy strategy, std::optional<BatchLogicalAxis> logicalAxis,
+      llvm::SmallVector<BatchLayoutPlan, 0> &&layouts, BatchEffects &&effects) {
     using Result = BatchResult<std::shared_ptr<const BatchPlan>>;
     auto invalid = [](std::string reason,
                       std::optional<unsigned> sourceID = {}) {
@@ -64,7 +51,7 @@ public:
     };
     if (!facts || axis < 0 || axis >= 3 || factor <= 1 || factor > INT32_MAX)
       return invalid("INVALID_BATCH_PLAN_REQUEST");
-    if (!validEffects(*facts, effects, terminalReads))
+    if (!effects.validFor(*facts))
       return invalid("INVALID_BATCH_EFFECT_OBLIGATIONS");
     if (logicalAxis &&
         (logicalAxis->gridAxis != axis ||
@@ -94,27 +81,11 @@ public:
     default:
       return invalid("INVALID_BATCH_STRATEGY");
     }
-    return Result::success(std::shared_ptr<const BatchPlan>(new BatchPlan(
-        std::move(facts), axis, factor, strategy, logicalAxis,
-        std::move(layouts), std::move(effects), std::move(terminalReads))));
+    return Result::success(std::shared_ptr<const BatchPlan>(
+        new BatchPlan(std::move(facts), axis, factor, strategy, logicalAxis,
+                      std::move(layouts), std::move(effects))));
   }
 
-  static bool validEffects(const BatchFacts &facts,
-                           llvm::ArrayRef<BatchEffectObligation> effects,
-                           llvm::ArrayRef<unsigned> terminalReads) {
-    if (effects.size() != facts.accesses().size())
-      return false;
-    for (unsigned id = 0; id < effects.size(); ++id)
-      if (effects[id].accessID != id ||
-          !batchEffectRuleName(effects[id].rule) ||
-          (effects[id].proof != BatchEffectProof::ByteDomain &&
-           effects[id].proof != BatchEffectProof::LaneCorrespondence))
-        return false;
-    for (unsigned id : terminalReads)
-      if (id >= effects.size())
-        return false;
-    return true;
-  }
   BatchStrategy strategy() const { return selectedStrategy; }
   bool isMatrix() const {
     return selectedStrategy == BatchStrategy::MatrixStaticLanes ||
@@ -140,27 +111,23 @@ public:
     return preservesGrid() ? sourceFacts->findLoop(loopAxis->loopID) : nullptr;
   }
   llvm::ArrayRef<BatchLayoutPlan> layouts() const { return layoutPlans; }
-  llvm::ArrayRef<BatchEffectObligation> effects() const { return effectRules; }
-  llvm::ArrayRef<unsigned> terminalReads() const { return terminalReadIDs; }
+  const BatchEffects &effects() const { return proof; }
 
 private:
   BatchPlan(std::shared_ptr<const BatchFacts> facts, int axis, int64_t factor,
             BatchStrategy strategy, std::optional<BatchLogicalAxis> logicalAxis,
             llvm::SmallVector<BatchLayoutPlan, 0> &&layouts,
-            llvm::SmallVector<BatchEffectObligation, 0> &&effects,
-            llvm::SmallVector<unsigned, 0> &&terminalReads)
+            BatchEffects &&effects)
       : sourceFacts(std::move(facts)), selectedAxis(axis), laneWidth(factor),
         selectedStrategy(strategy), loopAxis(logicalAxis),
-        layoutPlans(std::move(layouts)), effectRules(std::move(effects)),
-        terminalReadIDs(std::move(terminalReads)) {}
+        layoutPlans(std::move(layouts)), proof(std::move(effects)) {}
   std::shared_ptr<const BatchFacts> sourceFacts;
   int selectedAxis;
   int64_t laneWidth;
   BatchStrategy selectedStrategy;
   std::optional<BatchLogicalAxis> loopAxis;
   llvm::SmallVector<BatchLayoutPlan, 0> layoutPlans;
-  llvm::SmallVector<BatchEffectObligation, 0> effectRules;
-  llvm::SmallVector<unsigned, 0> terminalReadIDs;
+  BatchEffects proof;
 };
 } // namespace mlir::triton::cfg
 #endif

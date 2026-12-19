@@ -424,7 +424,7 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits,
   bool probe = request.axis < 0 && !request.cv && !request.semanticOnly;
   for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
     if (fact.deviceAddress)
-      pendingTerminalReads.push_back(id);
+      pendingEffects.terminalReads.push_back(id);
     probe &= !fact.deviceAddress && fact.loopIDs.empty();
   }
   int analyzedAxis = -1;
@@ -509,11 +509,8 @@ BatchRewrite::Result BatchRewrite::checkLoops(bool fuseControlFlow) {
   // the immutable plan owns them. Declines retain diagnostic evidence only.
   if (succeeded(result) && result->status == "REJECTED" && effectsPlanned) {
     auto guard = encodeBatchPendingGuard(
-        *workspace.facts,
-        plan ? plan->effects()
-             : ArrayRef<BatchEffectObligation>(pendingEffects),
-        plan ? plan->terminalReads() : ArrayRef<unsigned>(pendingTerminalReads),
-        axis, request.factor, matrixExtensions);
+        *workspace.facts, plan ? plan->effects() : pendingEffects, axis,
+        request.factor, matrixExtensions);
     if (!guard)
       return failure();
     result->guardJSON = std::move(*guard);
@@ -529,28 +526,18 @@ LogicalResult BatchRewrite::planEffects() {
     conflictingEffects |= fact.isVolatile || (fact.write && store);
     if (fact.write)
       store = cast<triton::StoreOp>(op);
-    bool uniform = !fact.write && !fact.isVolatile &&
-                   !workspace.isVarying(op->getResult(0));
-    BatchEffectRule rule = fact.deviceAddress ? BatchEffectRule::ReplicateEffect
-                           : fact.isVolatile ? BatchEffectRule::PreserveVolatile
-                           : uniform    ? BatchEffectRule::ShareInvariantLoad
-                           : fact.write ? BatchEffectRule::SupportedEffect
-                                        : BatchEffectRule::ReplicateEffect;
-    bool byteDomain =
-        fact.write || fact.isVolatile || fact.normalizedPointer || uniform;
-    pendingEffects.push_back({static_cast<unsigned>(id), rule,
-                              byteDomain
-                                  ? BatchEffectProof::ByteDomain
-                                  : BatchEffectProof::LaneCorrespondence});
+    pendingEffects.invariantLoads.push_back(
+        !fact.write && !fact.isVolatile &&
+        !workspace.isVarying(op->getResult(0)));
   }
   // An opaque read must feed the sole terminal write through pure SSA.
+  auto &reads = pendingEffects.terminalReads;
   if (!store)
-    pendingTerminalReads.clear();
-  else if (!pendingTerminalReads.empty()) {
-    diagnosticOp = workspace.sourceAccesses()[pendingTerminalReads.front()];
+    reads.clear();
+  else if (!reads.empty()) {
+    diagnosticOp = workspace.sourceAccesses()[reads.front()];
     if (conflictingEffects ||
-        failed(proveTerminalReads(store, pendingTerminalReads,
-                                  workspace.sourceAccesses(),
+        failed(proveTerminalReads(store, reads, workspace.sourceAccesses(),
                                   &function.getBody().front(), diagnosticOp)))
       return failure();
   }
@@ -580,8 +567,7 @@ bool BatchRewrite::acceptPlan(BatchStrategy strategy,
   }
   auto accepted = BatchPlan::createChecked(
       workspace.facts, axis, request.factor, strategy, loopAxis,
-      std::move(sourceLayouts), std::move(pendingEffects),
-      std::move(pendingTerminalReads));
+      std::move(sourceLayouts), std::move(pendingEffects));
   if (!accepted.hasValue()) {
     module.emitError(accepted.diagnostic().reason);
     return false;

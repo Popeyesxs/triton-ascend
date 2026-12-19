@@ -92,7 +92,7 @@ LogicalResult BatchRewriteFinalizer::publish(
       ++counts[id.getInt()];
       return WalkResult::advance();
     });
-    if (matched.wasInterrupted() || plan->effects().size() != counts.size())
+    if (matched.wasInterrupted())
       return fail("invalid finalized VV effect correspondence");
     for (auto [id, count] : llvm::enumerate(counts)) {
       bool grouped =

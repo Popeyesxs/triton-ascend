@@ -23,10 +23,9 @@ llvm::json::Value batchEffectsJSON(const BatchFacts &facts);
 // Diagnostic-only pending proof; successful contracts require a finalized
 // rewrite.
 std::optional<std::string>
-encodeBatchPendingGuard(const BatchFacts &facts,
-                        llvm::ArrayRef<BatchEffectObligation> effects,
-                        llvm::ArrayRef<unsigned> terminalReads, int axis,
-                        int64_t factor, const llvm::json::Object &extensions);
+encodeBatchPendingGuard(const BatchFacts &facts, const BatchEffects &effects,
+                        int axis, int64_t factor,
+                        const llvm::json::Object &extensions);
 
 llvm::json::Value guardJSON(const BatchProjection &ir, Value expr);
 
