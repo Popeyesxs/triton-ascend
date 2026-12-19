@@ -68,6 +68,25 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   EXPECT_FALSE(workspace.cloneOperands(op->getOperands()));
 }
 
+TEST(BatchRewriteWorkspaceTest, ReindexRequiresFreshFacts) {
+  MLIRContext context;
+  OwningOpRef<ModuleOp> a = ModuleOp::create(UnknownLoc::get(&context));
+  OwningOpRef<ModuleOp> b = ModuleOp::create(a->getLoc());
+  BatchRewriteWorkspace workspace;
+  workspace.recordAccess(a->getOperation());
+  auto facts = BatchFacts::createChecked({{}}, {{}}, {});
+  ASSERT_TRUE(facts);
+  auto frozen = std::make_shared<const BatchFacts>(std::move(*facts));
+  workspace.facts = frozen;
+  ASSERT_TRUE(workspace.sourceFact(a->getOperation()));
+  workspace.invalidateSource();
+  EXPECT_EQ(workspace.facts, frozen);
+  workspace.recordAccess(b->getOperation());
+  ASSERT_TRUE(workspace.validSourceMapping(1));
+  EXPECT_FALSE(workspace.sourceFact(b->getOperation()));
+  EXPECT_EQ(frozen->accesses().size(), 1u);
+}
+
 TEST(BatchRewriteWorkspaceTest, NarrowerMergePreservesPreviouslyKnownRows) {
   MLIRContext context;
   OpBuilder builder(&context);

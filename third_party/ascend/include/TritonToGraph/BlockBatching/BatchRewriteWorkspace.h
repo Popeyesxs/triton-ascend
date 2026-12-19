@@ -50,6 +50,8 @@ public:
     return &facts->access(it->second);
   }
   void recordAccess(Operation *op) {
+    // Preserve frozen facts for diagnostics until a new source is recorded.
+    facts.reset();
     sourceIDs[op] = sources.size();
     sources.push_back(op);
   }

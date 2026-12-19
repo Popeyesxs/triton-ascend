@@ -504,6 +504,7 @@ void BatchRewriteWorkspace::indexSource(
     assert(indexedRoot == function && !visit && "stale batch source index");
     return;
   }
+  facts.reset(); // A new index may also have no accesses.
   function->walk([&](Operation *op, const WalkStage &stage) {
     if (op == function)
       return;
