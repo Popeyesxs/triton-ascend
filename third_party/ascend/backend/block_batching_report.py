@@ -123,8 +123,12 @@ def vv_layout_refusal(report):
     # Structured lowering can implement their store as a full-tile read/select/
     # write, touching bytes owned by another program even when the source mask
     # proves disjoint writes. Require the layout proof before backend lowering.
-    accesses = report.get("layout", {}).get("accesses", [])
-    if any(access.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED" for access in accesses):
+    layout = report.get("layout", {})
+    accesses = layout.get("accesses", [])
+    if layout.get("planner_version", 2) >= 3:
+        if any(a.get("symbolic_bridge") not in ("not_required", "proven") for a in accesses):
+            return "VV_SYMBOLIC_LAYOUT_NOT_PROVEN"
+    elif any(a.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED" for a in accesses):
         return "VV_SYMBOLIC_LAYOUT_NOT_PROVEN"
     rows = [(a, _row_rank(a)) for a in accesses]
     if any(rank is None for _, rank in rows):

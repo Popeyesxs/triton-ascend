@@ -29,6 +29,12 @@ const BatchAffineForm *lookup(Forms &forms, ArrayAttr e,
 }
 using E = ArrayAttr;
 using Key = BatchAffineForm::Key;
+using Bridge = BatchLayoutPlan::Bridge;
+bool leadingAxes(ArrayRef<int64_t> axes) {
+  return llvm::all_of(llvm::enumerate(axes), [](auto item) {
+    return item.value() == static_cast<int64_t>(item.index());
+  });
+}
 // Block-pointer boundary checks include x >= 0, represented by -1 < x.
 // Program ids and local coordinates are nonnegative. Remove this predicate
 // from layout matching only when exact affine algebra proves it redundant.
@@ -159,9 +165,7 @@ const char *planElementLayout(const BatchFacts::Access &fact,
   if (!origin || !stride)
     return "NON_ELEMENT_ALIGNED_LAYOUT";
   plan.symbolic = address.symbolic();
-  bool leading = llvm::all_of(llvm::enumerate(plan.localAxes), [](auto item) {
-    return item.value() == static_cast<int64_t>(item.index());
-  });
+  bool leading = leadingAxes(plan.localAxes);
   bool column =
       fact.shape.size() == 2 && plan.localAxes == SmallVector<int64_t>{1};
   // A rank-one tile can have a separate, uniform grid row origin.
@@ -175,8 +179,12 @@ const char *planElementLayout(const BatchFacts::Access &fact,
   plan.elementOrigin = std::move(*origin);
   plan.elementStride = std::move(stride);
   bool contiguous = (column || rowVector) && plan.elementStride->is(1);
-  if (plan.symbolic && !leading && !contiguous)
+  auto unsupported = [&]() {
+    plan.symbolicBridge = Bridge::Unsupported;
     return "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
+  };
+  if (plan.symbolic && !leading && !contiguous)
+    return unsupported();
 
   // Keep the full magnitude bound even if some terms preclude a simple view.
   auto magnitudeOf = [](int64_t n) {
@@ -219,8 +227,11 @@ const char *planElementLayout(const BatchFacts::Access &fact,
   if ((!plan.symbolic && magnitude * fact.bytes > INT64_MAX) ||
       maxIndex > INT64_MAX || maxIndex < INT64_MIN)
     return "NEW_BYTE_ENDPOINT_UNPROVEN";
-  if (plan.symbolic && !simple)
-    return "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
+  if (plan.symbolic) {
+    if (!simple)
+      return unsupported();
+    plan.symbolicBridge = Bridge::Proven;
+  }
   plan.linearMemoryView = simple;
   plan.action = plan.localAxes.front() == 0 && !(rowVector && contiguous)
                     ? BatchLayoutPlan::MemoryView
@@ -270,6 +281,11 @@ const char *planAccess(Forms &directions, Forms &addresses,
   // shared mathematical decomposition.
   auto *address =
       lookup(addresses, offset, BatchAffineForm::Profile::Parameter);
+  // A coupled column tail with an unproved parameterized pitch cannot
+  // safely fall back to a full-tile read/select/write.
+  if (!address && !leadingAxes(plan.localAxes) &&
+      guard::contains(offset, "arg"))
+    plan.symbolicBridge = Bridge::Unknown;
   if (!address || guard::contains(offset, "pid_div", axis) ||
       guard::contains(offset, "pid_rem", axis) ||
       !hasStrideChain(*address, plan, weights))
@@ -374,6 +390,11 @@ std::string serializeBatchLayoutResults(ArrayRef<BatchLayoutPlan> plans,
                        : "ordered_view"},
         {"expected_memory_form",
          result.rewritten ? "strided_block_candidate" : "semantic"},
+        {"symbolic_bridge",
+         plan.symbolicBridge == Bridge::Proven        ? "proven"
+         : plan.symbolicBridge == Bridge::Unsupported ? "unsupported"
+         : plan.symbolicBridge == Bridge::Unknown     ? "unknown"
+                                                      : "not_required"},
         {"symbolic_stride", plan.symbolic},
         {"element_stride", guardJSON(reportStride(plan, result))},
         // A materialized view also needs absolute pointer bounds.

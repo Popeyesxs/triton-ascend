@@ -188,7 +188,7 @@ def analyze(tmp_path, text, factor=3, axis=0):
     assert module.verify()
     assert result["compile_status"] == "ANALYZED", result
     layout = json.loads(result["layout_json"])
-    assert layout["planner_version"] == 2
+    assert layout["planner_version"] == 3
     assert not any(row["rewritten"] for row in layout["accesses"])
     return layout["accesses"]
 

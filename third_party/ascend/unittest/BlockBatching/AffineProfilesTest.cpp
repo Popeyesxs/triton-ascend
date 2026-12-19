@@ -152,6 +152,15 @@ int main() {
   auto symbolic = prove(scaled, Profile::Parameter);
   assert(symbolic && symbolic->symbolic() && symbolic->terms.size() == 1);
   assert(!prove(scaled, Profile::Integer));
+  auto huge = value(int64_t{1} << 62);
+  auto large = mul(arg, value((int64_t{1} << 62) + 2));
+  auto small = mul(arg, huge);
+  auto reducedPitch = guard::arithmetic("subi", 64, large, small);
+  auto reduced = prove(mul(pid, reducedPitch), Profile::Parameter);
+  assert(reduced && reduced->lookup({"pid", 0, 0}).parameters.at({1, 32}) == 2);
+  assert(
+      !prove(guard::arithmetic("addi", 64, large, small), Profile::Parameter));
+  assert(!prove(mul(reducedPitch, arg), Profile::Parameter));
   auto mixedSum = guard::arithmetic("addi", 64, pid, arg);
   auto cancel = [&](ArrayAttr a, ArrayAttr b) {
     return prove(mul(guard::arithmetic("subi", 64, mixedSum, a), b),

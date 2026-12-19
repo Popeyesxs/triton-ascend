@@ -893,3 +893,15 @@ def test_checked_batching_values_under_ubsan(tmp_path, test_name, implementation
     if test_name == 'EffectProjectionTest':
         assert 'owned effect projection regressions passed' in result.stdout
     assert not result.stderr
+
+
+@pytest.mark.parametrize('status', ['unknown', 'unsupported', None])
+def test_v3_symbolic_bridge_admission_is_independent_of_diagnostics(status):
+    value = report()
+    value['layout']['planner_version'] = 3
+    for access in value['layout']['accesses']:
+        access.update(reason='STRIDE_CHAIN_UNPROVEN', symbolic_bridge=status)
+    assert reports.vv_layout_refusal(value) == 'VV_SYMBOLIC_LAYOUT_NOT_PROVEN'
+    for access in value['layout']['accesses']:
+        access.update(reason='SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED', symbolic_bridge='proven', action='MemoryView')
+    assert reports.vv_layout_refusal(value) is None

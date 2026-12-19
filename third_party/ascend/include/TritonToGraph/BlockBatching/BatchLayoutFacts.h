@@ -9,7 +9,7 @@
 #include <utility>
 namespace mlir::triton::cfg {
 using llvm::SmallVector;
-inline constexpr unsigned kBatchLayoutPlannerVersion = 2;
+inline constexpr unsigned kBatchLayoutPlannerVersion = 3;
 struct BatchLayoutTerm {
   StringRef kind;
   int64_t id;
@@ -25,6 +25,8 @@ struct BatchLayoutPlan {
   int64_t tileExtent = 0, origin = 0;
   BatchCoefficient elementOrigin;
   std::optional<BatchCoefficient> elementStride;
+  enum class Bridge { NotRequired, Proven, Unsupported, Unknown };
+  Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;
   bool linearMemoryView = false;
   SmallVector<BatchLayoutTerm> restTerms;

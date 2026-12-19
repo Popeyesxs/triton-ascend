@@ -135,8 +135,46 @@ BatchAffineForm::fromExpr(ArrayAttr e, unsigned &budget,
       }
     }
     __int128 bound = mul ? x->bound * y->bound : x->bound + y->bound;
-    if (bound > INT64_MAX || (mul && conflict()))
+    if (mul && conflict())
       return {};
+    if (bound > INT64_MAX) {
+      // Cancellation can make the sum of absolute weights pessimistic.
+      // Flatten the separately bounded children before any reassociation.
+      SmallVector<int64_t> lhs, rhs;
+      auto flatten = [&](const Term &t, SmallVector<int64_t> &row) {
+        return t.bound <= INT64_MAX && t.value.isPureAffine() &&
+               succeeded(getFlattenedAffineExpr(t.value, dims.size(),
+                                                symbols.size(), &row)) &&
+               row.size() == dims.size() + symbols.size() + 1;
+      };
+      if (!parameter || !flatten(*x, lhs) || !flatten(*y, rhs))
+        return {};
+      auto compact = [&](Term &t, ArrayRef<int64_t> row) {
+        t.bound = 0;
+        for (int64_t v : row)
+          t.bound += v < 0 ? -__int128(v) : v;
+        if (t.bound > INT64_MAX)
+          return false;
+        t.value = getAffineExprFromFlatForm(row, dims.size(), symbols.size(),
+                                            {}, ctx);
+        return true;
+      };
+      if (!mul) {
+        for (auto [a, b] : llvm::zip_equal(lhs, rhs))
+          if (name == "subi" ? llvm::SubOverflow(a, b, a)
+                             : llvm::AddOverflow(a, b, a))
+            return {};
+        if (!compact(*x, lhs))
+          return {};
+        x->dimension |= y->dimension;
+        x->symbol |= y->symbol;
+        *y = literal(0);
+      } else if (!compact(*x, lhs) || !compact(*y, rhs))
+        return {};
+      bound = mul ? x->bound * y->bound : x->bound;
+      if (bound > INT64_MAX)
+        return {};
+    }
     AffineExpr v = mul              ? x->value * y->value
                    : name == "subi" ? x->value - y->value
                                     : x->value + y->value;

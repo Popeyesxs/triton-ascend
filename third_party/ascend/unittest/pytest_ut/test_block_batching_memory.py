@@ -707,3 +707,42 @@ def test_bool_view_requires_valid_marker(tmp_path, marker):
     before = str(module)
     report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'auto')
     assert report['compile_status'] == 'REJECTED' and module.verify() and str(module) == before
+
+
+def test_large_cancellation_preserves_source_overflow(tmp_path):
+    s = pointwise(0)
+    s = s.replace("    %xa = ", """    %pw = arith.extsi %p : i32 to i64
+    %big = arith.constant 1152921504606846976 : i64
+    %half = arith.constant 576460752303423488 : i64
+    %two = arith.constant 2 : i64
+    %a = arith.muli %pw, %big : i64
+    %h = arith.muli %pw, %half : i64
+    %d = arith.muli %h, %two : i64
+    %diff = arith.subi %a, %d : i64
+    %diffv = tt.splat %diff : i64 -> tensor<4xi64>
+    %idxw = arith.extsi %idx : tensor<4xi32> to tensor<4xi64>
+    %final = arith.addi %idxw, %diffv : tensor<4xi64>
+    %xa = """)
+    s = s.replace(", %idx : tensor<4x!tt.ptr<f32>>, tensor<4xi32>",
+                  ", %final : tensor<4x!tt.ptr<f32>>, tensor<4xi64>")
+    module = parse(tmp_path, s)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'auto')
+    assert report['compile_status'] == 'REWRITTEN' and module.verify(), report
+    assert all(a['rewritten'] for a in json.loads(report['layout_json'])['accesses'])
+    guard = RuntimeGuard(json.loads(report['guard_json']), 2)
+    assert guard([4096, 16384, 8], (2, 1, 1)) == (True, 'PROVEN_AT_RUNTIME')
+    assert guard([4096, 16384, 8], (9, 1, 1)) == (False, 'INDEX_OVERFLOW')
+
+
+@pytest.mark.parametrize('op,expected', [('subi', 'unsupported'), ('addi', 'unknown')])
+def test_unavailable_symbolic_column_bridge(tmp_path, op, expected):
+    pitch = f"""%big = arith.constant 4611686018427387906 : i64
+    %next = arith.constant 4611686018427387904 : i64
+    %large = arith.muli %sxw, %big : i64
+    %small = arith.muli %sxw, %next : i64
+    %pitch = arith.{op} %large, %small : i64
+    %pitchv = tt.splat %pitch : i64 -> tensor<2x4xi64>
+    %shift = arith.muli %cols, %pitchv : tensor<2x4xi64>
+    %xo = arith.addi %xm, %shift"""
+    s = symbolic_columns_ir().replace('%xo = arith.addi %xm, %cols', pitch)
+    assert analyze(tmp_path, s, factor=2, axis=1)[0]['symbolic_bridge'] == expected
