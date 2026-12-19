@@ -23,7 +23,6 @@ struct BatchInput {
   };
   Kind kind;
   int64_t id, extent;
-  StringRef name() const;
 };
 
 // Syntactic occurrences, before algebraic cancellation. One bit per axis.
@@ -40,6 +39,14 @@ struct BatchUses {
   void merge(const BatchUses &other);
 };
 
+// A singleton coordinate is not a literal. Checked bounds can also be
+// unknown when a constant cast wraps. Retain both facts for each value.
+struct BatchIntegerFacts {
+  std::optional<std::pair<int64_t, int64_t>> range;
+  std::optional<int64_t> constant;
+  int64_t divisor = 1;
+};
+
 // Own a detached scalar block for one source generation. No source Value
 // is retained. Interning preserves operand order and never folds an original
 // intermediate, whose integer width and overflow checks must reach the guard.
@@ -49,6 +56,7 @@ class BatchProjection {
   SmallVector<BatchInput> inputs;
   DenseMap<std::tuple<unsigned, int64_t, unsigned, int64_t>, Value> bindings;
   DenseMap<Value, BatchUses> occurrences;
+  mutable DenseMap<Value, BatchIntegerFacts> integers;
   DenseMap<size_t, SmallVector<Operation *, 1>> operations;
   Value record(Operation *op);
 
@@ -64,6 +72,7 @@ public:
     assert(arg.getOwner() == &block);
     return inputs[arg.getArgNumber()];
   }
+  BatchIntegerFacts integerFacts(Value v) const;
   BatchUses uses(Value v) const {
     return v ? occurrences.lookup(v) : BatchUses{};
   }

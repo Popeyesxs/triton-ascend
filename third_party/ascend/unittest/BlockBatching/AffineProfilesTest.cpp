@@ -322,6 +322,32 @@ int main() {
   assert(!guard::rangeOf(ir, narrow) && guard::constant(ir, narrow) == -1);
   assert(guard::rangeOf(ir, ir.input(K::Coordinate, 0, 32, 8)) ==
          std::make_optional(std::pair<int64_t, int64_t>{0, 7}));
+  auto singleton = ir.input(K::Coordinate, 1, 32, 1);
+  assert(!guard::constant(ir, singleton));
+  auto span = ir.input(K::Coordinate, 1, 32, 13);
+  for (int64_t a = -9; a <= 9; ++a) {
+    auto x = ir.combine<arith::SubIOp>(span, value(5));
+    auto y = ir.combine<arith::AddIOp>(span, value(a));
+    auto check = [&](Value v, int64_t lo, int64_t hi) {
+      assert(!guard::constant(ir, v));
+      assert(guard::rangeOf(ir, v) ==
+             std::make_optional(std::make_pair(lo, hi)));
+    };
+    check(ir.combine<arith::AddIOp>(x, y), a - 5, 19 + a);
+    check(ir.combine<arith::SubIOp>(x, y), -17 - a, 7 - a);
+    check(ir.combine<arith::MinSIOp>(x, y), std::min<int64_t>(-5, a),
+          std::min<int64_t>(7, a + 12));
+    check(ir.combine<arith::MaxSIOp>(x, y), std::max<int64_t>(-5, a),
+          std::max<int64_t>(7, a + 12));
+    auto endpoints = std::minmax({-5 * a, -5 * (a + 12), 7 * a, 7 * (a + 12)});
+    check(mul(x, y), endpoints.first, endpoints.second);
+  }
+  assert(!guard::rangeOf(ir, mul(value(INT64_MIN), value(-1))));
+  auto wide = ir.combine<arith::AddIOp>(ir.constant(INT32_MAX, 32),
+                                        ir.constant(1, 32), 32);
+  assert(guard::constant(ir, wide) == int64_t(INT32_MAX) + 1);
+  assert(guard::constant(ir, mul(narrow, value(5))) == -5);
+  assert(guard::constant(ir, mul(negative, value(-1))) == -int64_t(UINT32_MAX));
   auto straight = isSafeToBatchLoop(nullptr, 0);
   assert(straight.hasValue() && !std::move(straight).takeValue());
   BatchLoopFact invalid;

@@ -78,7 +78,8 @@ BatchSchedule selectBatchLoopLowering(const BatchLoopFact *loop,
 
 BatchResult<BatchLogicalAxis>
 normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
-  if (!loop.lower || !loop.upper || !loop.step || gridAxis < 0)
+  if (!loop.projection || !loop.lower || !loop.upper || !loop.step ||
+      gridAxis < 0 || gridAxis >= 3)
     return reject("UNPROVEN_LOOP_COALESCING");
 
   // Prove a positive step. Cyclic G*R need not be constant, but

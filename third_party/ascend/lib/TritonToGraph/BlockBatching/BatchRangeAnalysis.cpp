@@ -1,8 +1,8 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchRangeAnalysis.h"
 
+#include "mlir/Interfaces/InferIntRangeInterface.h"
 #include "llvm/ADT/APInt.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
@@ -13,110 +13,95 @@ namespace mlir::triton::cfg {
 namespace {
 using Interval = std::pair<int64_t, int64_t>;
 
-// A singleton coordinate is not a literal. Only constant folding may wrap
-// truncations or reinterpret a negative input as unsigned.
-enum class Query { Constant, Range };
-struct Bounds {
-  std::optional<Interval> interval;
-  int64_t divisor = 1;
-};
-
-// Visit each projected SSA value once. Compute divisibility
-// together with folding, including when an exact value is unavailable.
-Bounds evaluate(const BatchProjection &ir, Value root, Query query) {
-  if (!root)
-    return {};
-  bool fold = query == Query::Constant;
-  llvm::SmallDenseMap<Value, Bounds, 8> facts;
-  auto visit = [&](auto &self, Value e) -> void {
-    if (facts.contains(e))
-      return;
-    if (auto *op = e.getDefiningOp())
-      for (auto v : op->getOperands())
-        self(self, sourceOperand(v));
-    auto &out = facts[e];
-    StringRef name = guard::op(ir, e);
-    auto set = [&](__int128 lo, __int128 hi) {
-      if (lo < INT64_MIN || hi > INT64_MAX)
-        return;
-      out.interval.emplace(lo, hi);
-      if (fold)
-        out.divisor = lo == INT64_MIN ? 1 : std::abs(int64_t(lo));
-    };
-    if (name == "const")
-      return set(*literal(e), *literal(e));
-    if (!fold && (name == "pid" || name == "grid"))
-      return set(name == "grid", INT32_MAX);
-    if (!fold && name == "coord" && ir.binding(e).extent > 0)
-      return set(0, ir.binding(e).extent - 1);
-    if (name == "extsi" || name == "extui" || name == "trunci") {
-      auto input = facts.lookup(guard::input(e));
-      if (name == "extsi") {
-        out = input;
-        return;
-      }
-      if (!input.interval)
-        return;
-      auto [lo, hi] = *input.interval;
-      if (name == "extui" && lo < 0) {
-        unsigned bits = scalarBits(guard::input(e));
-        if (!bits || bits >= 64)
-          return;
-        int64_t mask = llvm::maxUIntN(bits);
-        return fold ? set(lo & mask, lo & mask) : set(0, mask);
-      }
-      unsigned bits = scalarBits(e);
-      if (name == "trunci" && bits < 64) {
-        if (fold && bits)
-          lo = hi = llvm::SignExtend64(lo, bits);
-        if (!fold &&
-            (!bits || !llvm::isIntN(bits, lo) || !llvm::isIntN(bits, hi)))
-          return;
-      }
-      return set(lo, hi);
-    }
-    if (name != "addi" && name != "subi" && name != "muli" && name != "minsi" &&
-        name != "maxsi")
-      return;
-    auto x = facts.lookup(guard::input(e)),
-         y = facts.lookup(guard::input(e, 1));
-    if (name != "muli")
-      out.divisor = std::gcd(x.divisor, y.divisor);
-    else if (llvm::MulOverflow(x.divisor, y.divisor, out.divisor))
-      out.divisor = std::max(x.divisor, y.divisor);
-    if (!x.interval || !y.interval)
-      return;
-    auto [a, b] = *x.interval;
-    auto [c, d] = *y.interval;
-    if (name == "addi")
-      return set(__int128(a) + c, __int128(b) + d);
-    if (name == "subi")
-      return set(__int128(a) - d, __int128(b) - c);
-    if (name == "muli") {
-      auto [lo, hi] = std::minmax(
-          {__int128(a) * c, __int128(a) * d, __int128(b) * c, __int128(b) * d});
-      return set(lo, hi);
-    }
-    if (name == "minsi")
-      return set(std::min(a, c), std::min(b, d));
-    return set(std::max(a, c), std::max(b, d));
+// Infer in a width large enough for every product of two signed i64 values.
+// The launch proof checks mathematical intermediates before any truncation.
+std::optional<Interval> infer(InferIntRangeInterface op, Interval x,
+                              Interval y) {
+  auto wide = [](Interval r) {
+    return ConstantIntRanges::fromSigned(APInt(128, r.first, true),
+                                         APInt(128, r.second, true));
   };
-  visit(visit, root);
-  return facts.lookup(root);
+  std::optional<Interval> result;
+  op.inferResultRanges(
+      {wide(x), wide(y)}, [&](Value, const ConstantIntRanges &r) {
+        if (r.smin().isSignedIntN(64) && r.smax().isSignedIntN(64))
+          result.emplace(r.smin().getSExtValue(), r.smax().getSExtValue());
+      });
+  return result;
 }
 } // namespace
 
+BatchIntegerFacts BatchProjection::integerFacts(Value v) const {
+  if (!v)
+    return {};
+  if (auto found = integers.find(v); found != integers.end())
+    return found->second;
+  BatchIntegerFacts out;
+  auto *op = v.getDefiningOp();
+  if (!op) {
+    auto [kind, id, extent] = binding(v);
+    if (kind == BatchInput::Program || kind == BatchInput::Grid)
+      out.range.emplace(kind == BatchInput::Grid, INT32_MAX);
+    if (kind == BatchInput::Coordinate && extent > 0)
+      out.range.emplace(0, extent - 1);
+  } else if (auto n = literal(v)) {
+    out.range.emplace(*n, *n);
+    out.constant = n;
+  } else if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(op)) {
+    Value input = sourceOperand(op->getOperand(0));
+    out = integerFacts(input);
+    if (isa<arith::ExtUIOp>(op)) {
+      int64_t mask = llvm::maxUIntN(scalarBits(input));
+      if (out.constant && *out.constant < 0)
+        *out.constant &= mask;
+      if (out.range && out.range->first < 0)
+        out.range.emplace(0, mask);
+    } else if (isa<arith::TruncIOp>(op)) {
+      unsigned bits = scalarBits(v);
+      if (out.constant)
+        *out.constant = llvm::SignExtend64(*out.constant, bits);
+      if (out.range && (!llvm::isIntN(bits, out.range->first) ||
+                        !llvm::isIntN(bits, out.range->second)))
+        out.range.reset();
+    }
+    if (!isa<arith::ExtSIOp>(op))
+      out.divisor = 1;
+  } else if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp,
+                 arith::MaxSIOp>(op)) {
+    auto x = integerFacts(sourceOperand(op->getOperand(0)));
+    auto y = integerFacts(sourceOperand(op->getOperand(1)));
+    auto iface = cast<InferIntRangeInterface>(op);
+    if (x.range && y.range)
+      out.range = infer(iface, *x.range, *y.range);
+    if (x.constant && y.constant) {
+      if (out.range && out.range->first == out.range->second)
+        out.constant = out.range->first;
+      else if (auto r = infer(iface, {*x.constant, *x.constant},
+                              {*y.constant, *y.constant}))
+        out.constant = r->first;
+    }
+    if (!isa<arith::MulIOp>(op))
+      out.divisor = std::gcd(x.divisor, y.divisor);
+    else if (llvm::MulOverflow(x.divisor, y.divisor, out.divisor))
+      out.divisor = std::max(x.divisor, y.divisor);
+  }
+  if (out.constant && *out.constant != INT64_MIN)
+    out.divisor = std::abs(*out.constant);
+  else if (out.constant)
+    out.divisor = 1;
+  return integers[v] = out;
+}
+
 std::optional<int64_t> guard::constant(const BatchProjection &ir, Value e) {
-  auto result = evaluate(ir, e, Query::Constant).interval;
-  return result ? std::optional(result->first) : std::nullopt;
+  return ir.integerFacts(e).constant;
 }
 
 std::optional<Interval> guard::rangeOf(const BatchProjection &ir, Value e) {
-  return evaluate(ir, e, Query::Range).interval;
+  return ir.integerFacts(e).range;
 }
 
 int64_t guard::largestKnownDivisor(const BatchProjection &ir, Value e) {
-  return evaluate(ir, e, Query::Constant).divisor;
+  return ir.integerFacts(e).divisor;
 }
 
 bool guard::isLaneUniform(const BatchProjection &ir, Value e, unsigned axis) {

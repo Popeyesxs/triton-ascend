@@ -2,12 +2,6 @@
 #include "TritonToGraph/BlockBatching/BatchProjection.h"
 
 namespace mlir::triton::cfg {
-StringRef BatchInput::name() const {
-  static constexpr StringLiteral names[] = {
-      "pid", "pid_div", "pid_rem", "grid", "coord", "iv", "arg", "unknown"};
-  return names[kind];
-}
-
 void BatchUses::merge(const BatchUses &o) {
   programs |= o.programs;
   splits |= o.splits;

@@ -135,29 +135,33 @@ llvm::json::Value guardJSON(const BatchProjection &ir, Value v) {
     return nullptr;
   v = sourceOperand(v);
   auto encode = [&](Value x) { return guardJSON(ir, x); };
-  StringRef name = guard::op(ir, v);
   unsigned bits = scalarBits(v);
   using A = llvm::json::Array;
-  if (name == "unknown" || name == "true" || name == "false")
-    return A{name};
-  if (isa<BlockArgument>(v)) {
+  auto *op = v.getDefiningOp();
+  if (!op) {
+    static constexpr StringLiteral names[] = {
+        "pid", "pid_div", "pid_rem", "grid", "coord", "iv", "arg", "unknown"};
     auto [kind, id, extent] = ir.binding(v);
+    StringRef name = names[kind];
+    if (kind == BatchInput::Unknown)
+      return A{name};
     if (kind == BatchInput::Coordinate || kind == BatchInput::Quotient ||
         kind == BatchInput::Remainder)
       return A{name, id, extent, bits};
     return A{name, id, bits};
   }
   if (auto n = literal(v))
-    return A{name, *n, bits};
-  auto *op = v.getDefiningOp();
+    return bits == 1 ? A{*n ? "true" : "false"} : A{"const", *n, bits};
+  StringRef name = op->getName().stripDialect();
   Value x = op->getOperand(0);
   if (op->getNumOperands() == 1)
     return A{name, bits, encode(x), scalarBits(x)};
   Value y = op->getOperand(1);
-  if (isa<arith::CmpIOp>(op))
-    return A{name, encode(x), encode(y), scalarBits(x)};
+  if (auto cmp = dyn_cast<arith::CmpIOp>(op))
+    return A{stringifyCmpIPredicate(cmp.getPredicate()), encode(x), encode(y),
+             scalarBits(x)};
   if (isa<arith::AndIOp>(op))
-    return A{name, encode(x), encode(y)};
+    return A{"and", encode(x), encode(y)};
   return A{name, bits, encode(x), encode(y)};
 }
 llvm::json::Value batchLoopJSON(const BatchLoopFact &loop) {

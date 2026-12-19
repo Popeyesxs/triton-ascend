@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_LOOP_FACTS_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_LOOP_FACTS_H
-#include "TritonToGraph/BlockBatching/BatchGuard.h"
+#include "TritonToGraph/BlockBatching/BatchProjection.h"
 
 namespace mlir::triton::cfg {
 
