@@ -6,6 +6,8 @@
 
 namespace mlir::triton::cfg {
 namespace {
+using llvm::json::Array;
+using llvm::json::Object;
 // The v3 wire expands SSA uses. Bound both expansion and nesting before
 // committing the sandbox: Python decoding and signing need stack headroom.
 struct WireBudget {
@@ -22,7 +24,6 @@ struct WireBudget {
     v = sourceOperand(v);
     auto encode = [&](Value x) { return this->encode(ir, x, depth + 1); };
     unsigned bits = scalarBits(v);
-    using A = llvm::json::Array;
     auto *op = ir.definition(v);
     if (!op) {
       static constexpr StringLiteral names[] = {
@@ -30,45 +31,44 @@ struct WireBudget {
       auto [kind, id, extent] = ir.binding(v);
       StringRef name = names[kind];
       if (kind == BatchInput::Unknown)
-        return A{name};
+        return Array{name};
       if (kind == BatchInput::Coordinate || kind == BatchInput::Quotient ||
           kind == BatchInput::Remainder)
-        return A{name, id, extent, bits};
-      return A{name, id, bits};
+        return Array{name, id, extent, bits};
+      return Array{name, id, bits};
     }
     if (auto n = literal(v))
-      return bits == 1 ? A{*n ? "true" : "false"} : A{"const", *n, bits};
+      return bits == 1 ? Array{*n ? "true" : "false"}
+                       : Array{"const", *n, bits};
     StringRef name = op->getName().stripDialect();
     Value x = op->getOperand(0);
     if (op->getNumOperands() == 1)
-      return A{name, bits, encode(x), scalarBits(x)};
+      return Array{name, bits, encode(x), scalarBits(x)};
     Value y = op->getOperand(1);
     if (auto cmp = dyn_cast<arith::CmpIOp>(op))
-      return A{stringifyCmpIPredicate(cmp.getPredicate()), encode(x), encode(y),
-               scalarBits(x)};
+      return Array{stringifyCmpIPredicate(cmp.getPredicate()), encode(x),
+                   encode(y), scalarBits(x)};
     if (isa<arith::AndIOp>(op))
-      return A{"and", encode(x), encode(y)};
-    return A{name, bits, encode(x), encode(y)};
+      return Array{"and", encode(x), encode(y)};
+    return Array{name, bits, encode(x), encode(y)};
   }
 
   llvm::json::Value loopJSON(const BatchLoopFact &loop) {
     auto *ir = loop.owner();
     auto encode = [&](Value v) { return ir ? this->encode(*ir, v) : nullptr; };
-    return llvm::json::Object{{"id", loop.id},
-                              {"bits", loop.bits},
-                              {"lower", encode(loop.lower)},
-                              {"upper", encode(loop.upper)},
-                              {"step", encode(loop.step)}};
+    return Object{{"id", loop.id},
+                  {"bits", loop.bits},
+                  {"lower", encode(loop.lower)},
+                  {"upper", encode(loop.upper)},
+                  {"step", encode(loop.step)}};
   }
 };
 
-llvm::json::Object layoutRow(const BatchAccessLayout &slot,
-                             const BatchLayoutResult &outcome,
-                             llvm::json::Value stride) {
+Object layoutRow(const BatchAccessLayout &slot,
+                 const BatchLayoutResult &outcome, llvm::json::Value stride) {
   static constexpr StringLiteral masks[] = {
       "unknown", "shared", "independent_axes", "linear_prefix"};
   const auto &plan = *slot.geometry;
-  using Array = llvm::json::Array;
   bool rewritten = outcome.projection.has_value();
   bool refused = !outcome.refusal.empty();
   auto action = refused ? BatchLayoutPlan::Keep : plan.action;
@@ -78,7 +78,7 @@ llvm::json::Object layoutRow(const BatchAccessLayout &slot,
                                               "unsupported", "unknown"};
   auto effectiveShape = llvm::make_filter_range(
       plan.shape, [](int64_t extent) { return extent != 1; });
-  return llvm::json::Object{
+  return Object{
       {"access_id", slot.accessID},
       {"action", actions[action]},
       {"selected_grid_axis", plan.gridAxis},
@@ -109,20 +109,9 @@ llvm::json::Object layoutRow(const BatchAccessLayout &slot,
                                 : "existing_guard_no_wrap"}};
 }
 
-std::string encodeLayouts(llvm::json::Array rows) {
-  llvm::json::Object layout{{"planner_version", kBatchLayoutPlannerVersion},
-                            {"accesses", std::move(rows)}};
-  return llvm::formatv("{0}", llvm::json::Value(std::move(layout))).str();
-}
-
-struct ProofJSON {
-  llvm::json::Object wire;
-  llvm::json::Array rows;
-};
-ProofJSON effectsJSON(WireBudget &budget, const BatchFacts &facts,
-                      const BatchEffects *effects,
-                      const BatchPlan *candidate = nullptr,
-                      ArrayRef<BatchLayoutResult> layouts = {}) {
+Object effectsJSON(WireBudget &budget, const BatchFacts &facts,
+                   const BatchEffects *effects, const BatchPlan *candidate,
+                   ArrayRef<BatchLayoutResult> layouts, Array &rows) {
   assert(layouts.empty() ||
          (candidate && effects && layouts.size() == facts.accesses().size()));
   auto encode = [&](Value value) {
@@ -130,22 +119,21 @@ ProofJSON effectsJSON(WireBudget &budget, const BatchFacts &facts,
   };
   // The generic Array range constructor copies nested JSON values.
   auto encodeAll = [&](ArrayRef<Value> values) {
-    llvm::json::Array result;
+    Array result;
     result.reserve(values.size());
     for (Value v : values)
       result.push_back(encode(v));
     return result;
   };
-  llvm::json::Array accesses, obligations, layoutChecks, rows;
+  Array accesses, obligations, layoutChecks;
   accesses.reserve(facts.accesses().size());
   if (effects)
     obligations.reserve(facts.accesses().size());
   if (candidate)
     rows.reserve(facts.accesses().size());
-  using A = llvm::json::Array;
   const BatchLayoutResult pending;
   for (auto [id, fact] : llvm::enumerate(facts.accesses())) {
-    A loops;
+    Array loops;
     for (unsigned id : fact.loopIDs)
       loops.push_back(budget.loopJSON(*facts.findLoop(id)));
     const auto &outcome = layouts.empty() ? pending : layouts[id];
@@ -159,27 +147,26 @@ ProofJSON effectsJSON(WireBudget &budget, const BatchFacts &facts,
         // Every wide intermediate executes on the full physical tile, even
         // for inactive lanes. Only a verified rewrite may publish this guard.
         const auto &view = *outcome.projection;
-        layoutChecks.push_back(
-            llvm::json::Object{{"version", 1},
-                               {"axis", candidate->axis()},
-                               {"factor", candidate->factor()},
-                               {"access_id", static_cast<int64_t>(id)},
-                               {"root", fact.root},
-                               {"bytes", fact.bytes},
-                               {"shape", A(plan.targetShape)},
-                               {"loops", A(loops)},
-                               {"positive", A{stride}},
-                               {"checks", encodeAll(view.checks)},
-                               {"pointer_checks", A{encode(view.byteBase),
-                                                    encode(view.byteOffset)}}});
+        layoutChecks.push_back(Object{
+            {"version", 1},
+            {"axis", candidate->axis()},
+            {"factor", candidate->factor()},
+            {"access_id", id},
+            {"root", fact.root},
+            {"bytes", fact.bytes},
+            {"shape", Array(plan.targetShape)},
+            {"loops", Array(loops)},
+            {"positive", Array{stride}},
+            {"checks", encodeAll(view.checks)},
+            {"pointer_checks", encodeAll({view.byteBase, view.byteOffset})}});
       }
       rows.push_back(layoutRow(slot, outcome, std::move(stride)));
     }
     const auto &joint = fact.joint;
-    accesses.push_back(llvm::json::Object{
+    accesses.push_back(Object{
         {"root", fact.root},
         {"offset", encode(joint.offset ? joint.offset : fact.byteOffset)},
-        {"shape", joint.width ? A{joint.width} : A(fact.shape)},
+        {"shape", joint.width ? Array{joint.width} : Array(fact.shape)},
         {"mask", encode(joint.mask ? joint.mask : fact.mask)},
         {"write", fact.write},
         {"bytes", fact.bytes},
@@ -199,24 +186,55 @@ ProofJSON effectsJSON(WireBudget &budget, const BatchFacts &facts,
                 : uniform          ? "ShareInvariantLoad"
                 : fact.write       ? "SupportedEffect"
                                    : "ReplicateEffect";
-    obligations.push_back(llvm::json::Object{
-        {"access_id", static_cast<int64_t>(id)},
-        {"rule", rule},
-        {"proof", checkBytes ? "byte_domain" : "lane_correspondence"}});
+    obligations.push_back(
+        Object{{"access_id", id},
+               {"rule", rule},
+               {"proof", checkBytes ? "byte_domain" : "lane_correspondence"}});
   }
-  llvm::json::Object wire{{"version", effects ? 3 : 2},
-                          {"accesses", std::move(accesses)}};
+  Object wire{{"version", effects ? 3 : 2}, {"accesses", std::move(accesses)}};
   if (effects) {
-    wire["terminal_read_ids"] = A(effects->terminalReads);
+    wire["terminal_read_ids"] = Array(effects->terminalReads);
     wire["obligations"] = std::move(obligations);
   }
   if (!layoutChecks.empty())
     wire["layout_checks"] = std::move(layoutChecks);
-  return {std::move(wire), std::move(rows)};
+  return wire;
 }
 
-std::string encodeProof(llvm::json::Object object, int axis, int64_t factor,
-                        const llvm::json::Object &extensions) {
+} // namespace
+
+llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
+  WireBudget budget;
+  Array rows;
+  auto result = effectsJSON(budget, facts, nullptr, nullptr, {}, rows);
+  return budget.remaining ? llvm::json::Value(std::move(result)) : nullptr;
+}
+
+void BatchGuardWriter::encodeGuard(
+    BatchRewriteReport &report, const BatchFacts &facts,
+    const BatchEffects &effects, int axis, int64_t factor,
+    const Object &extensions, const BatchPlan *plan,
+    std::optional<ArrayRef<BatchLayoutResult>> verified) {
+  WireBudget budget;
+  Array rows;
+  auto object =
+      effectsJSON(budget, facts, &effects, plan,
+                  verified.value_or(ArrayRef<BatchLayoutResult>()), rows);
+  if (verified && plan->preservesGrid())
+    object["loop_schedule"] =
+        Object{{"version", 1},
+               {"kind", "sequential_iterations_v1"},
+               {"grid_policy", "preserve"},
+               {"factor", factor},
+               {"loop", budget.loopJSON(*plan->groupedLoop())}};
+  if (!budget.remaining)
+    return;
+  if (verified || !rows.empty()) {
+    Object layout{{"planner_version", kBatchLayoutPlannerVersion},
+                  {"accesses", std::move(rows)}};
+    report.layoutJSON =
+        llvm::formatv("{0}", llvm::json::Value(std::move(layout))).str();
+  }
   object["plan_kind"] = "unified";
   object["semantic_contract_version"] = 4;
   object["memory_policy"] = "disjoint_or_terminal_store";
@@ -224,52 +242,8 @@ std::string encodeProof(llvm::json::Object object, int axis, int64_t factor,
   object["axis"] = axis;
   for (const auto &entry : extensions)
     object[entry.first.str()] = entry.second;
-  return llvm::formatv("{0}", llvm::json::Value(std::move(object))).str();
-}
-} // namespace
-
-llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
-  WireBudget budget;
-  auto result = effectsJSON(budget, facts, nullptr);
-  return budget.remaining ? llvm::json::Value(std::move(result.wire)) : nullptr;
-}
-
-// Refusal diagnostics are encoded on demand by the outer transaction. They
-// are never accepted as an execution contract or stored in a planning object.
-std::optional<std::string>
-encodeBatchPendingGuard(const BatchFacts &facts, const BatchEffects &effects,
-                        int axis, int64_t factor,
-                        const llvm::json::Object &extensions) {
-  if (!effects.validFor(facts))
-    return std::nullopt;
-  WireBudget budget;
-  auto result = effectsJSON(budget, facts, &effects);
-  if (!budget.remaining)
-    return std::string{};
-  return encodeProof(std::move(result.wire), axis, factor, extensions);
-}
-
-void BatchGuardWriter::encodeGuard(
-    BatchRewriteReport &report, const BatchPlan &plan,
-    std::optional<ArrayRef<BatchLayoutResult>> verified,
-    const llvm::json::Object &extensions) {
-  WireBudget budget;
-  auto [object, rows] =
-      effectsJSON(budget, plan.facts(), &plan.effects(), &plan,
-                  verified.value_or(ArrayRef<BatchLayoutResult>()));
-  if (verified && plan.preservesGrid())
-    object["loop_schedule"] =
-        llvm::json::Object{{"version", 1},
-                           {"kind", "sequential_iterations_v1"},
-                           {"grid_policy", "preserve"},
-                           {"factor", plan.factor()},
-                           {"loop", budget.loopJSON(*plan.groupedLoop())}};
-  if (!budget.remaining)
-    return;
-  if (verified || !rows.empty())
-    report.layoutJSON = encodeLayouts(std::move(rows));
   report.guardJSON =
-      encodeProof(std::move(object), plan.axis(), plan.factor(), extensions);
+      llvm::formatv("{0}", llvm::json::Value(std::move(object))).str();
 }
 
 llvm::json::Value batchLoopJSON(const BatchLoopFact &loop) {

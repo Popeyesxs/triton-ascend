@@ -215,18 +215,14 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
   if (aggregations && result->computationJSON.empty())
     result->computationJSON = llvm::formatv("{0}", computationJSON()).str();
   if (result->status == "REJECTED") {
-    // Once a plan exists it owns the obligations. Otherwise the pending
-    // proof or the original effects are the only available diagnostics.
-    if (plan)
-      BatchGuardWriter::encodeGuard(*result, *plan, std::nullopt,
-                                    matrixExtensions);
-    else if (effectsPlanned) {
-      auto guard =
-          encodeBatchPendingGuard(*workspace.facts, pendingEffects, axis,
-                                  request.factor, matrixExtensions);
-      if (!guard)
+    if (plan || effectsPlanned) {
+      const auto &effects = plan ? plan->effects() : pendingEffects;
+      const auto &facts = plan ? plan->facts() : *workspace.facts;
+      if (!plan && !effects.validFor(facts))
         return failure();
-      result->guardJSON = std::move(*guard);
+      BatchGuardWriter::encodeGuard(*result, facts, effects, axis,
+                                    request.factor, matrixExtensions,
+                                    plan.get());
     } else if (workspace.facts)
       result->guardJSON =
           llvm::formatv("{0}", batchEffectsJSON(*workspace.facts)).str();

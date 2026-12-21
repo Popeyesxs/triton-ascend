@@ -105,7 +105,9 @@ BatchRewrite::publish(BatchSchedule emitted,
   }
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");
-  BatchGuardWriter::encodeGuard(report, *plan, layouts, matrixExtensions);
+  BatchGuardWriter::encodeGuard(report, plan->facts(), plan->effects(),
+                                plan->axis(), plan->factor(), matrixExtensions,
+                                plan.get(), layouts);
   report.status = "REWRITTEN";
   report.reason.clear();
   return std::move(report);

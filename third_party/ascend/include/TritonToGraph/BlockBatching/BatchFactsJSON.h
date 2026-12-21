@@ -25,17 +25,13 @@ class BatchGuardWriter {
   friend class BatchRewrite;
   // A missing outcome describes a decline. A verified schedule may have
   // an empty outcome, for instance when it groups loop iterations.
-  static void encodeGuard(BatchRewriteReport &report, const BatchPlan &plan,
-                          std::optional<ArrayRef<BatchLayoutResult>> verified,
-                          const llvm::json::Object &extensions);
+  static void
+  encodeGuard(BatchRewriteReport &report, const BatchFacts &facts,
+              const BatchEffects &effects, int axis, int64_t factor,
+              const llvm::json::Object &extensions, const BatchPlan *plan,
+              std::optional<ArrayRef<BatchLayoutResult>> verified = {});
 };
 llvm::json::Value batchEffectsJSON(const BatchFacts &facts);
-// Diagnostic-only pending proof; successful contracts require a finalized
-// rewrite.
-std::optional<std::string>
-encodeBatchPendingGuard(const BatchFacts &facts, const BatchEffects &effects,
-                        int axis, int64_t factor,
-                        const llvm::json::Object &extensions);
 
 // These five keys and their shapes predate the in-memory type refactoring;
 // changing the data types must not change the wire format.
