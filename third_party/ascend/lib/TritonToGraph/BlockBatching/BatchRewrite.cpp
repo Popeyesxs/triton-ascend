@@ -224,8 +224,7 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
                                     request.factor, matrixExtensions,
                                     plan.get());
     } else if (workspace.facts)
-      result->guardJSON =
-          llvm::formatv("{0}", batchEffectsJSON(*workspace.facts)).str();
+      result->guardJSON = batchEffectsText(*workspace.facts);
   } else if (result->status == "REWRITTEN" && result->guardJSON.empty()) {
     result->status = "REJECTED";
     applyBatchDiagnostic(*result,
