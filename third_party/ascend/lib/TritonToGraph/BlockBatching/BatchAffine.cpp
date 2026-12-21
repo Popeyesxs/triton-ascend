@@ -46,8 +46,7 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
     bool valid = true;
     auto emit = [&](unsigned index, int64_t constant, ArrayRef<int64_t> row) {
       Coefficient c{constant, {}};
-      auto live =
-          llvm::count_if(row, [](int64_t weight) { return weight != 0; });
+      auto live = row.size() - llvm::count(row, 0);
       valid &= live <= 32;
       if (live)
         c.parameters.assign(row.begin(), row.end());
@@ -128,10 +127,10 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
     auto conflict = [&] {
       return (x->dimension && y->dimension) || (x->symbol && y->symbol);
     };
-    if (parameter && mul && conflict()) {
-      // A mixed operand can lose just its symbols or just its dimensions.
-      // Project only on a degree conflict, then erase proven-zero dependence
-      // before asking MLIR to construct the product.
+    __int128 bound = mul ? x->bound * y->bound : x->bound + y->bound;
+    if (parameter && mul && conflict() &&
+        (!x->value.isPureAffine() || !y->value.isPureAffine())) {
+      // A mixed pitch can lose only its symbols or only its dimensions.
       auto zero = getAffineConstantExpr(0, ctx);
       for (Term *t : {&*x, &*y}) {
         auto form = flattenForm(t->value);
@@ -149,12 +148,9 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
         }
       }
     }
-    __int128 bound = mul ? x->bound * y->bound : x->bound + y->bound;
-    if (mul && conflict())
-      return {};
-    if (bound > INT64_MAX) {
-      // Cancellation can make the sum of absolute weights pessimistic.
-      // Flatten the separately bounded children before any reassociation.
+    // Flatten the two bounded factors together. The same rows decide degree
+    // conflicts and recover a tight bound after cancellation.
+    if ((mul && conflict()) || bound > INT64_MAX) {
       if (!parameter || x->bound > INT64_MAX || y->bound > INT64_MAX ||
           !x->value.isPureAffine() || !y->value.isPureAffine())
         return {};
@@ -170,21 +166,32 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
         rows.pop_back();
         y->value = getAffineConstantExpr(0, ctx);
       }
-      // One combined row for a sum, two independently reduced factors for
-      // a product. Keep the syntactic dependencies until the result is known.
-      bound = 1;
+      bool reduceDegree = mul && conflict();
+      bool recoverBound = bound > INT64_MAX;
+      __int128 product = 1;
       for (auto [i, row] : llvm::enumerate(rows)) {
         __int128 norm = 0;
         for (int64_t value : row)
           norm += value < 0 ? -__int128(value) : value;
         if (norm > INT64_MAX)
           return {};
-        bound *= norm;
-        if (bound > INT64_MAX)
+        product *= norm;
+        if (product > INT64_MAX)
           return {};
-        (i ? y : x)->value = getAffineExprFromFlatForm(row, dims.size(),
-                                                       symbols.size(), {}, ctx);
+        Term &t = i ? *y : *x;
+        t.value = getAffineExprFromFlatForm(row, dims.size(), symbols.size(),
+                                            {}, ctx);
+        if (reduceDegree) {
+          t.dimension = !t.value.isSymbolicOrConstant();
+          t.symbol = llvm::any_of(
+              ArrayRef<int64_t>(row).slice(dims.size(), symbols.size()),
+              [](int64_t c) { return c != 0; });
+        }
       }
+      if (mul && conflict())
+        return {};
+      if (recoverBound)
+        bound = product;
     }
     AffineExpr v = mul   ? x->value * y->value
                    : sub ? x->value - y->value
@@ -224,7 +231,7 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
     for (auto [symbol, i] : symbols)
       form->columns.emplace_back(i, symbol);
     auto key = [&](Value v) {
-      return std::make_pair(ir.binding(v).id, scalarBits(v));
+      return std::pair{ir.binding(v).id, scalarBits(v)};
     };
     llvm::sort(form->columns,
                [&](auto a, auto b) { return key(a.second) < key(b.second); });
