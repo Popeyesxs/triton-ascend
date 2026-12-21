@@ -108,14 +108,12 @@ struct SpatialBuilder {
     } else if (elementwise(op) && op->getNumResults() == 1) {
       SmallVector<Value> operands;
       for (Value a : op->getOperands()) {
-        if (!isa<RankedTensorType>(a.getType())) {
-          operands.push_back(mapped.lookup(a));
-          continue;
-        }
-        auto at = cast<RankedTensorType>(a.getType());
-        if (at.getShape() != cast<RankedTensorType>(v.getType()).getShape())
+        auto at = dyn_cast<RankedTensorType>(a.getType());
+        if (at &&
+            at.getShape() != cast<RankedTensorType>(v.getType()).getShape())
           return {};
-        Value next = widenUniform(a, d, depth + 1);
+        Value next =
+            at ? widenUniform(a, d, depth + 1) : mapped.lookupOrNull(a);
         if (!next)
           return {};
         operands.push_back(next);
@@ -159,9 +157,7 @@ struct SpatialBuilder {
         Value c = mul.getLhs() == pid.getResult()   ? mul.getRhs()
                   : mul.getRhs() == pid.getResult() ? mul.getLhs()
                                                     : Value{};
-        auto constant = c ? c.getDefiningOp<arith::ConstantIntOp>()
-                          : arith::ConstantIntOp{};
-        if (!constant || constant.value() != r.getEnd())
+        if (literal(c) != r.getEnd())
           continue;
         if (coordinate)
           return reject("CV_SPATIAL_MULTIPLE_COORDINATES");
@@ -219,10 +215,9 @@ struct SpatialBuilder {
           if (dim(loop.getLowerBound()) >= 0 ||
               dim(loop.getUpperBound()) >= 0 || dim(loop.getStep()) >= 0)
             return reject("CV_SPATIAL_VARYING_CONTROL");
-          auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
           for (auto [init, arg, end, result] :
-               llvm::zip(loop.getInitArgs(), loop.getRegionIterArgs(),
-                         yield.getOperands(), loop.getResults())) {
+               llvm::zip_equal(loop.getInitArgs(), loop.getRegionIterArgs(),
+                               loop.getYieldedValues(), loop.getResults())) {
             int d = NoMergeDim;
             if (failed(join({init, arg, end, result}, d)) ||
                 failed(mark(arg, d)) || failed(mark(result, d)))
@@ -235,13 +230,10 @@ struct SpatialBuilder {
             return reject("CV_SPATIAL_VARYING_CONTROL");
           for (auto [i, result] : llvm::enumerate(branch.getResults())) {
             int d = dim(result);
-            for (Region &region : branch->getRegions())
-              if (!region.empty()) {
-                Value end = region.front().getTerminator()->getOperand(i);
-                if (failed(join({end}, d)))
-                  return failure();
-              }
-            if (failed(mark(result, d)))
+            if (failed(join({branch.thenYield().getOperand(i),
+                             branch.elseYield().getOperand(i)},
+                            d)) ||
+                failed(mark(result, d)))
               return failure();
           }
           continue;
@@ -291,6 +283,17 @@ struct SpatialBuilder {
                                   : widenUniform(old, d);
   }
 
+  FailureOr<SmallVector<Value>> materializeSlots(ValueRange values,
+                                                 ResultRange results) {
+    auto operands = llvm::to_vector(values);
+    for (auto [value, result] : llvm::zip_equal(operands, results)) {
+      value = materialize(value, dim(result));
+      if (!value)
+        return failure();
+    }
+    return operands;
+  }
+
   LogicalResult rewriteControl(Operation *op) {
     auto emit = [&](Operation *child) { return rewrite(child); };
     FailureOr<ResultRange> replacement;
@@ -303,14 +306,9 @@ struct SpatialBuilder {
           rw, branch, mapped.lookup(branch.getCondition()), types, emit);
     } else {
       auto loop = cast<scf::ForOp>(op);
-      SmallVector<Value> init;
-      for (auto [value, result] :
-           llvm::zip(loop.getInitArgs(), loop.getResults())) {
-        Value next = materialize(value, dim(result));
-        if (!next)
-          return reject("CV_SPATIAL_UNIFORM_INIT_NOT_PROVEN");
-        init.push_back(next);
-      }
+      auto init = materializeSlots(loop.getInitArgs(), loop.getResults());
+      if (failed(init))
+        return reject("CV_SPATIAL_UNIFORM_INIT_NOT_PROVEN");
       std::array bounds{mapped.lookup(loop.getLowerBound()),
                         mapped.lookup(loop.getUpperBound()),
                         mapped.lookup(loop.getStep())};
@@ -321,7 +319,7 @@ struct SpatialBuilder {
       };
       // Keep f32 accumulators in L0C unless a zero-trip gate is needed.
       replacement = graph::rebuildFor(
-          rw, loop, bounds, init, cvLoopNeedsZeroTripGuard(loop), bind, emit);
+          rw, loop, bounds, *init, cvLoopNeedsZeroTripGuard(loop), bind, emit);
     }
     if (failed(replacement))
       return failure();
@@ -351,16 +349,11 @@ struct SpatialBuilder {
     if (isa<scf::ForOp, scf::IfOp>(op))
       return rewriteControl(op);
     if (auto yield = dyn_cast<scf::YieldOp>(op)) {
-      Operation *parent = op->getParentOp();
-      SmallVector<Value> operands;
-      for (auto [value, result] :
-           llvm::zip(yield.getOperands(), parent->getResults())) {
-        Value next = materialize(value, dim(result));
-        if (!next)
-          return reject("CV_SPATIAL_UNIFORM_YIELD_NOT_PROVEN");
-        operands.push_back(next);
-      }
-      rw.create<scf::YieldOp>(op->getLoc(), operands);
+      auto operands = materializeSlots(yield.getOperands(),
+                                       op->getParentOp()->getResults());
+      if (failed(operands))
+        return reject("CV_SPATIAL_UNIFORM_YIELD_NOT_PROVEN");
+      rw.create<scf::YieldOp>(op->getLoc(), *operands);
       return success();
     }
     // The fixed point already selected each result axis, including shape
@@ -395,9 +388,9 @@ struct SpatialBuilder {
       return reject("CV_SPATIAL_LOAD_AXIS_NOT_PROVEN");
     SmallVector<Value> operands;
     for (Value v : op->getOperands()) {
-      Value next = mapped.lookup(v);
-      if (isa<RankedTensorType>(v.getType()) && dim(v) == NoMergeDim)
-        next = widenUniform(v, d);
+      Value next = isa<RankedTensorType>(v.getType()) && dim(v) == NoMergeDim
+                       ? widenUniform(v, d)
+                       : mapped.lookupOrNull(v);
       if (!next)
         return reject("CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN");
       operands.push_back(next);
