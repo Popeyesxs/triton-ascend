@@ -401,7 +401,7 @@ class ByteDomain(_Expressions):
         self.program_splits = {}
         # Only a bound proof owns stable access identities. Temporary loop
         # domains have no root. Reapply grid divisibility on every new launch.
-        cache = arguments.splits if isinstance(arguments, _BoundArguments) and "root" in access else {}
+        cache = arguments.schema if isinstance(arguments, _BoundArguments) and "root" in access else {}
         key = id(access), projected
         splits = cache.get(key)
         if splits is None:
@@ -434,7 +434,7 @@ class ByteDomain(_Expressions):
         if projected:
             checks = access["positive"] + access["checks"] + checks
         pending = [access.get("offset"), access.get("mask"), *checks, *loop_bounds]
-        if isinstance(self.arguments, _BoundArguments) and len(pending) <= self.arguments.splits.free_roots:
+        if isinstance(self.arguments, _BoundArguments) and len(pending) <= self.arguments.schema.free_roots:
             return ()
         pending.reverse()
         splits = {}
@@ -736,36 +736,30 @@ class ByteDomain(_Expressions):
         return _interval(start, end, self.access)
 
 
-def check_layout_guards(guard, arguments, grid, factor, bounds=None):
-    """Check emitted wide arithmetic before masks trim any padded batch lane.
+def _matches_int(row, key, expected):
+    return type(row.get(key)) is int and row[key] == expected
 
-    Program coordinates use the physical grid; `grid` leaves still denote the
-    original hidden extents. The original access guard remains responsible for
-    effects/aliases and source-width arithmetic.
-    """
+
+def _layout_proofs(guard, factor):
+    """Validate each layout at its first use, preserving source failure order."""
     layouts = guard.get("layout_checks", [])
     if not isinstance(layouts, list) or len(layouts) > min(1024, len(guard["accesses"])):
         raise GuardFailure("INVALID_LAYOUT_GUARD")
-    fields = {
-        "version", "access_id", "axis", "factor", "root", "bytes", "shape", "loops", "positive", "checks",
-        "pointer_checks"
-    }
+    fields = {"version", "access_id", "axis", "factor", "root", "bytes", "shape", "loops",
+              "positive", "checks", "pointer_checks"}
     seen = set()
     for layout in layouts:
-        if (not isinstance(layout, dict) or set(layout) != fields or type(layout["version"]) is not int
-                or layout["version"] != 1 or type(layout["axis"]) is not int or layout["axis"] != guard["axis"]
-                or type(layout["factor"]) is not int or layout["factor"] != factor):
+        if not isinstance(layout, dict) or layout.keys() != fields:
             raise GuardFailure("INVALID_LAYOUT_GUARD")
         identity = layout["access_id"]
-        root = layout["root"]
-        if (type(identity) is not int or not 0 <= identity < len(guard["accesses"]) or identity in seen
-                or type(root) is not int or root < 0 or root != guard["accesses"][identity]["root"]
-                or type(layout["bytes"]) is not int or layout["bytes"] != guard["accesses"][identity]["bytes"]):
+        if (type(identity) is not int or identity in seen or not 0 <= identity < len(guard["accesses"])
+                or not _matches_int(layout, "version", 1) or not _matches_int(layout, "axis", guard["axis"])
+                or not _matches_int(layout, "factor", factor)):
             raise GuardFailure("INVALID_LAYOUT_GUARD")
-        # A layout may remap coordinates but may not invent a loop or
-        # introduce loop arguments outside the source proof's dependencies.
         source = guard["accesses"][identity]
-        if not _same_expression(layout["loops"], source.get("loops", [])):
+        if (type(layout["root"]) is not int or layout["root"] < 0 or layout["root"] != source["root"]
+                or not _matches_int(layout, "bytes", source["bytes"])
+                or not _same_expression(layout["loops"], source.get("loops", []))):
             raise GuardFailure("INVALID_LAYOUT_GUARD")
         if guard["version"] == 3 and source["device_address"]:
             raise GuardFailure("INVALID_LAYOUT_PROOF")
@@ -775,21 +769,30 @@ def check_layout_guards(guard, arguments, grid, factor, bounds=None):
                 raise GuardFailure("INVALID_LAYOUT_GUARD")
         if not isinstance(layout["shape"], list) or not layout["shape"]:
             raise GuardFailure("INVALID_LAYOUT_GUARD")
+        yield layout
+
+
+def check_layout_guards(guard, arguments, grid, factor, bounds=None):
+    """Physical PID counts change. Grid leaves retain the original extents."""
+    schema = arguments.schema if isinstance(arguments, _BoundArguments) else None
+    layouts = schema.layouts if schema is not None else None
+    for layout in _layout_proofs(guard, factor) if layouts is None else layouts:
         domain = ByteDomain(arguments, grid, layout, bounds, projected=True)
-        for expr in layout["positive"]:
-            value = domain.expression(expr)
-            if not value.uniform or value.offset <= 0:
-                raise GuardFailure("NON_POSITIVE_LAYOUT_STRIDE")
+        stride = domain.expression(layout["positive"][0])
+        if not stride.uniform or stride.offset <= 0:
+            raise GuardFailure("NON_POSITIVE_LAYOUT_STRIDE")
         for expr in layout["checks"]:
             domain.expression(expr)
-        domain.check_pointers(arguments[root], layout["pointer_checks"], layout["bytes"] - 1)
+        domain.check_pointers(arguments[layout["root"]], layout["pointer_checks"], layout["bytes"] - 1)
+    if schema is not None:
+        schema.layouts = guard.get("layout_checks", ())
 
 
 def cv_reduction_axes(guard):
     """Validate dot operands once per contract and retain every K axis per load."""
     contract = guard.get("cv_mask_contract")
     accesses = guard.get("accesses")
-    if (type(contract) is not dict or type(contract.get("version")) is not int or contract["version"] != 1
+    if (type(contract) is not dict or not _matches_int(contract, "version", 1)
             or type(contract.get("inputs")) is not list or len(contract["inputs"]) != 2
             or type(contract.get("outputs")) is not list or not contract["outputs"]
             or not isinstance(accesses, (tuple, list))):
@@ -866,9 +869,9 @@ def iteration_schedule(guard, factor):
     if schedule is None:
         return None
     if (type(schedule) is not dict or set(schedule) != {'version', 'kind', 'grid_policy', 'factor', 'loop'}
-            or type(schedule['version']) is not int or schedule['version'] != 1
+            or not _matches_int(schedule, "version", 1)
             or schedule['kind'] != 'sequential_iterations_v1' or schedule['grid_policy'] != 'preserve'
-            or type(schedule['factor']) is not int or schedule['factor'] != factor):
+            or not _matches_int(schedule, "factor", factor)):
         raise GuardFailure('INVALID_LOOP_SCHEDULE')
     loop = schedule['loop']
     if (type(loop) is not dict or set(loop) != {'id', 'bits', 'lower', 'upper', 'step'} or not any(
@@ -892,39 +895,35 @@ def check_iteration_arithmetic(loop, arguments, grid, factor, bounds=None):
 
 
 def _effect_needs_interval(access, proof, identity, has_writes):
-    if (not isinstance(proof, dict) or set(proof) != {"access_id", "rule", "proof"}
-            or type(proof["access_id"]) is not int or proof["access_id"] != identity
+    if (not isinstance(proof, dict) or proof.keys() != {"access_id", "rule", "proof"}
+            or not _matches_int(proof, "access_id", identity)
             or type(access.get("device_address")) is not bool):
         raise GuardFailure("INVALID_PROOF_SCHEMA")
     fields = {
         "root", "shape", "offset", "mask", "bytes", "write", "pointer_checks", "loops", "volatile", "device_address"
     }
-    if (not isinstance(access, dict) or set(access) != fields or type(access["root"]) is not int or access["root"] < 0
+    if (not isinstance(access, dict) or access.keys() != fields or type(access["root"]) is not int or access["root"] < 0
             or type(access["write"]) is not bool or type(access["volatile"]) is not bool
             or type(access["bytes"]) is not int or access["bytes"] not in (1, 2, 4, 8)
             or not isinstance(access["shape"], list) or len(access["shape"]) > 8
             or any(type(n) is not int or n <= 0 for n in access["shape"])
             or not isinstance(access["pointer_checks"], list) or not isinstance(access["loops"], list)):
         raise GuardFailure("INVALID_EFFECT_SCHEMA")
+    rule, scope = proof["rule"], proof["proof"]
+    ordinary_read = not access["write"] and not access["volatile"]
     if access["device_address"]:
-        if (proof["rule"] != "ReplicateEffect" or proof["proof"] != "lane_correspondence"
-                or access["write"] is not False or access["volatile"] is not False or access["offset"] is not None
-                or access["pointer_checks"]):
-            raise GuardFailure("INVALID_EFFECT_PROOF")
-        return False
-    if proof["rule"] == "ReplicateEffect":
-        if access["write"] or access["volatile"] or proof["proof"] not in ("byte_domain", "lane_correspondence"):
-            raise GuardFailure("INVALID_EFFECT_PROOF")
-        if proof["proof"] == "lane_correspondence" and not has_writes:
+        if (rule == "ReplicateEffect" and scope == "lane_correspondence" and ordinary_read
+                and access["offset"] is None and not access["pointer_checks"]):
             return False
-    elif (proof["proof"] != "byte_domain"
-          or proof["rule"] not in ("SupportedEffect", "ShareInvariantLoad", "PreserveVolatile")
-          or (proof["rule"] == "ShareInvariantLoad" and (access["write"] or access["volatile"]))
-          or (proof["rule"] == "PreserveVolatile" and not access["volatile"])):
         raise GuardFailure("INVALID_EFFECT_PROOF")
-    if access["offset"] is None:
-        raise GuardFailure("INVALID_EFFECT_PROOF")
-    return True
+    if rule == "ReplicateEffect" and scope == "lane_correspondence" and ordinary_read:
+        if not has_writes or access["offset"] is not None:
+            return has_writes
+    elif scope == "byte_domain" and access["offset"] is not None:
+        if (rule == "SupportedEffect" or (rule in ("ShareInvariantLoad", "ReplicateEffect") and ordinary_read)
+                or (rule == "PreserveVolatile" and access["volatile"])):
+            return True
+    raise GuardFailure("INVALID_EFFECT_PROOF")
 
 
 def _check_byte_accesses(guard, arguments, grid, bounds):
@@ -949,11 +948,18 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
         input_axes = cv_reduction_axes(guard)
         if input_axes is None:
             raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-    if unified and not cv_required and isinstance(arguments, _BoundArguments):
-        arguments.proofs = {}
+    # The private snapshot is immutable. Cache only a validated prefix so a
+    # malformed later slot never hides an earlier dynamic read failure.
+    intervals = {}
+    if unified and isinstance(arguments, _BoundArguments):
+        intervals = arguments.schema.intervals
+        if not cv_required:
+            arguments.proofs = {}
     ranges = []
     for identity, access in enumerate(accesses):
-        needs_interval = not unified or _effect_needs_interval(access, obligations[identity], identity, bool(write_ids))
+        if unified and identity not in intervals:
+            intervals[identity] = _effect_needs_interval(access, obligations[identity], identity, bool(write_ids))
+        needs_interval = not unified or intervals[identity]
         pointer = _memory_pointer(arguments, access)
         if not 0 < pointer < (1 << 64):
             raise GuardFailure("INVALID_MEMORY_ARGUMENT")
@@ -990,10 +996,10 @@ def _valid_header(guard, factor):
         return False
     if version < 3:
         return bool(guard["accesses"])
-    return (guard.get("plan_kind") == "unified" and type(guard.get("semantic_contract_version")) is int
-            and guard["semantic_contract_version"] == 4 and guard.get("memory_policy") == "disjoint_or_terminal_store"
+    return (guard.get("plan_kind") == "unified" and _matches_int(guard, "semantic_contract_version", 4)
+            and guard.get("memory_policy") == "disjoint_or_terminal_store"
             and "ordered_effects" not in guard and "noninterference_pairs" not in guard
-            and type(guard.get("factor")) is int and guard["factor"] == factor)
+            and _matches_int(guard, "factor", factor))
 
 
 def valid_plan_header(guard, factor):
@@ -1050,17 +1056,21 @@ def validate_plan_binding(guard):
     from .block_batching import IMPLEMENTATION_VERSION
     try:
         return (isinstance(guard, dict) and valid_plan_header(guard, guard.get('factor'))
-                and type(guard.get('implementation_version')) is int
-                and guard['implementation_version'] == IMPLEMENTATION_VERSION
+                and _matches_int(guard, "implementation_version", IMPLEMENTATION_VERSION)
                 and isinstance(guard.get('source_fingerprint'), str) and len(guard['source_fingerprint']) == 64
                 and guard.get('plan_fingerprint') == plan_digest(guard))
     except (TypeError, ValueError, RecursionError):
         return False
 
 
-class _ProgramSplits(dict):
-    # Above this many roots the expanded traversal may still hit its budget.
-    __slots__ = ("free_roots", )
+class _ProofSchema(dict):
+    """Only snapshot-dependent facts. Never store launch values or successful ranges."""
+    free_roots = 0
+    layouts = None
+
+    def __init__(self):
+        super().__init__()
+        self.intervals = {}
 
 
 def copy_report(root, dependencies=None, *, splits=None):
@@ -1133,8 +1143,7 @@ class RuntimeGuard:
     def __init__(self, guard, factor):
         from functools import lru_cache
         dependencies = set()
-        splits = _ProgramSplits()
-        splits.free_roots = 0
+        splits = _ProofSchema()
         specification = copy_report(guard, dependencies, splits=splits)
         self._roots = {
             a["root"]
@@ -1151,7 +1160,7 @@ class RuntimeGuard:
         @lru_cache(maxsize=64)
         def prove(values, grid):
             arguments = _BoundArguments(zip(indices, values))
-            arguments.splits = splits
+            arguments.schema = splits
             return check_guard(specification, arguments, grid, factor)
 
         self._prove = prove

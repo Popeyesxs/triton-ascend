@@ -1221,3 +1221,33 @@ def test_bound_proof_separates_induction_origins():
     args, grid = [4096, (1 << 64) - 16], (2, 1, 1)
     expected = guard_module.check_guard(spec, args, grid, 2)
     assert not expected[0] and guard_module.RuntimeGuard(spec, 2)(args, grid) == expected
+
+
+def test_bound_schema_reuses_only_validated_slots(monkeypatch):
+    zero = ["const", 0, 32]
+    read = dict(root=0, bytes=4, write=False, offset=zero, mask=None, shape=[], pointer_checks=[], loops=[],
+                volatile=False, device_address=False)
+    spec = _guard_spec(3, [read, dict(read, root=1)])
+    layout = dict(version=1, access_id=0, axis=0, factor=2, root=0, bytes=4, shape=[2], loops=[],
+                  positive=[["arg", 2, 32]], checks=[zero], pointer_checks=[zero, zero])
+    spec["layout_checks"] = [layout]
+    original = guard_module._effect_needs_interval
+    calls = []
+
+    def count(access, proof, identity, writes):
+        calls.append(identity)
+        return original(access, proof, identity, writes)
+
+    monkeypatch.setattr(guard_module, "_effect_needs_interval", count)
+    bound = guard_module.RuntimeGuard(spec, 2)
+    grid = (3, 1, 1)
+    assert bound([0, 0, 1], grid) == (False, "INVALID_MEMORY_ARGUMENT")
+    assert calls == [0]
+    assert bound([4096, 8192, 1], grid)[0]
+    assert bound([8192, 4096, 0], grid) == (False, "NON_POSITIVE_LAYOUT_STRIDE")
+    assert calls == [0, 1]
+    spec["obligations"][1]["access_id"] = True
+    malformed = guard_module.RuntimeGuard(spec, 2)
+    assert malformed([0, 0, 1], grid) == (False, "INVALID_MEMORY_ARGUMENT")
+    assert malformed([4096, 8192, 1], grid) == (False, "INVALID_PROOF_SCHEMA")
+    assert bound([8192, 16384, 1], grid)[0]
