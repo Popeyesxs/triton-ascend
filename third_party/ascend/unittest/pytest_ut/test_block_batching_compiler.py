@@ -496,6 +496,20 @@ def test_singleton_source_tile_does_not_become_a_multiaxis_refusal(tmp_path):
     assert module.verify()
 
 
+@pytest.mark.parametrize('split', ['1x4x1', '2x2x1'])
+def test_row_dimensions_require_matching_nonunit_extents(tmp_path, split):
+    source = tile_reduction_ir('singleton').replace(
+        '%e = tt.reshape %r : tensor<4xf32> -> tensor<1x4xf32>',
+        f"""%tmp = tt.reshape %r : tensor<4xf32> -> tensor<{split}xf32>
+    %e = tt.reshape %tmp : tensor<{split}xf32> -> tensor<1x4xf32>""")
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 3, 1)
+    expected = 'VV_MULTI_AXIS_REDUCTION_NOT_SUPPORTED' if split == '1x4x1' else 'VV_AGGREGATION_DOMAIN_NOT_PROVEN'
+    assert report['reason'] == expected, report
+    assert str(module) == before
+
+
 def test_unproven_flattened_row_coordinates_cannot_enter_next_reduction(tmp_path):
     source = tile_reduction_ir('singleton').replace(
         '%e = tt.reshape %r : tensor<4xf32> -> tensor<1x4xf32>',

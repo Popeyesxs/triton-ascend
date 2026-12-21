@@ -19,6 +19,14 @@
 
 namespace mlir::triton::cfg {
 namespace {
+llvm::SmallBitVector nonUnitDims(ArrayRef<int64_t> shape) {
+  llvm::SmallBitVector dims(shape.size());
+  for (auto [i, extent] : llvm::enumerate(shape))
+    if (extent != 1)
+      dims.set(i);
+  return dims;
+}
+
 bool scalarNumerical(Type type) {
   return type.isF16() || type.isBF16() || type.isF32() || type.isInteger(1) ||
          type.isInteger(32) || type.isInteger(64);
@@ -29,10 +37,9 @@ bool hasBatchIndependentScanDomain(RankedTensorType source, int64_t axis,
   if (!source || axis < int64_t(firstDimension) || axis >= source.getRank() ||
       source.getDimSize(axis) <= 0)
     return false;
-  for (int64_t dim = firstDimension; dim < source.getRank(); ++dim)
-    if (dim != axis && source.getDimSize(dim) != 1)
-      return false;
-  return true;
+  auto dims = nonUnitDims(source.getShape().drop_front(firstDimension));
+  dims.reset(axis - firstDimension);
+  return dims.none();
 }
 
 FailureOr<StringRef> BatchRewrite::analyzeAggregation() {
@@ -59,11 +66,7 @@ FailureOr<StringRef> BatchRewrite::analyzeAggregation() {
       return failure();
     if (a.type.getDimSize(a.axis) == 1)
       continue;
-    auto resultShape = shape(op->getResult(0));
-    llvm::SmallBitVector rows(resultShape.size());
-    for (auto [dim, extent] : llvm::enumerate(resultShape))
-      if (extent != 1)
-        rows.set(dim);
+    auto rows = nonUnitDims(shape(op->getResult(0)));
     for (Value output : op->getResults())
       merge(output, rows, false);
   }
@@ -100,9 +103,9 @@ FailureOr<StringRef> BatchRewrite::analyzeAggregation() {
         if (inputRows.test(axis) && shape(value)[axis] != 1)
           return decline("VV_MULTI_AXIS_REDUCTION_NOT_SUPPORTED");
         llvm::SmallBitVector outputRows(inputRows.size() - 1);
-        for (unsigned dim = 0, target = 0; dim < inputRows.size(); ++dim)
+        for (unsigned dim : inputRows.set_bits())
           if (dim != axis)
-            outputRows[target++] = inputRows[dim];
+            outputRows.set(dim - (dim > axis));
         for (Value result : reduce.getResults())
           merge(result, outputRows, false);
         continue;
@@ -119,8 +122,8 @@ FailureOr<StringRef> BatchRewrite::analyzeAggregation() {
           if (outputRows.size() != inputRows.size() + 1 ||
               static_cast<size_t>(expand.getAxis()) > inputRows.size())
             return failure();
-          for (unsigned dim = 0; dim < inputRows.size(); ++dim)
-            outputRows[dim + (dim >= expand.getAxis())] = inputRows[dim];
+          for (unsigned dim : inputRows.set_bits())
+            outputRows.set(dim + (dim >= expand.getAxis()));
         } else if (auto trans = dyn_cast<triton::TransOp>(op)) {
           auto order = trans.getOrder();
           if (order.size() != target.size() ||
@@ -133,19 +136,15 @@ FailureOr<StringRef> BatchRewrite::analyzeAggregation() {
         } else if (isa<triton::ReshapeOp>(op)) {
           // Singleton-only reshapes preserve effective coordinates. General
           // flattening/splitting requires a separate coordinate proof.
-          SmallVector<unsigned> from, to;
-          for (auto [dim, extent] : llvm::enumerate(shape(value)))
-            if (extent != 1)
-              from.push_back(dim);
-          for (auto [dim, extent] : llvm::enumerate(target))
-            if (extent != 1)
-              to.push_back(dim);
-          bool same = from.size() == to.size();
-          for (unsigned i = 0; same && i < from.size(); ++i)
-            same = shape(value)[from[i]] == target[to[i]];
-          if (same) {
-            for (unsigned i = 0; i < from.size(); ++i)
-              outputRows[to[i]] = inputRows[from[i]];
+          auto source = shape(value);
+          auto from = nonUnitDims(source);
+          auto to = nonUnitDims(target);
+          auto sameExtent = [&](unsigned i, unsigned j) {
+            return source[i] == target[j];
+          };
+          if (llvm::equal(from.set_bits(), to.set_bits(), sameExtent)) {
+            for (auto [i, j] : llvm::zip_equal(from.set_bits(), to.set_bits()))
+              outputRows[j] = inputRows[i];
           } else {
             outputUnknown = true;
           }

@@ -246,7 +246,7 @@ std::string BatchRewrite::validateSource() {
     if (function || !f.isPublic())
       return "EXPECTED_SINGLE_PUBLIC_ENTRY";
     // Early returns lower to multiple blocks even with one public entry.
-    if (f.getBody().getBlocks().size() != 1)
+    if (!f.getBody().hasOneBlock())
       return "MULTI_BLOCK_ENTRY_BODY";
     function = f;
   }
@@ -625,12 +625,9 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
   if (scheduledFact && !scheduledFact->carriesValues && plan->logicalAxis() &&
       plan->logicalAxis()->distribution == BatchLogicalAxis::Blocked &&
       batchLoopBoundsAreLaneUniform(*scheduledFact, axis) &&
-      !report.operations.count("scf.if") &&
-      !report.operations.count("tt.reduce") &&
-      !report.operations.count("tt.scan") &&
-      !report.operations.count("tt.dot") && !layouts.empty() &&
+      !report.operations.count("scf.if") && workspace.aggregations.empty() &&
       llvm::all_of(layouts, [&](const BatchAccessLayout &layout) {
-        const auto &fact = workspace.facts->accesses()[layout.accessID];
+        const auto &fact = plan->facts().access(layout.accessID);
         return layout.geometry->maskClass == BatchLayoutPlan::Independent &&
                !fact.deviceAddress && !fact.isVolatile && !fact.shape.empty() &&
                llvm::count_if(fact.shape,
@@ -646,7 +643,7 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
   // reconstruct lane-dependent addresses before source handles are erased.
   if (programLoopOp && plan->logicalAxis())
     for (const auto &layout : layouts)
-      if (!workspace.facts->accesses()[layout.accessID].loopIDs.empty() &&
+      if (!plan->facts().access(layout.accessID).loopIDs.empty() &&
           !layout.geometry->linearMemoryView) {
         diagnosticOp = workspace.sourceAccesses()[layout.accessID];
         return reject("LOOP_ACCESS_NOT_PROVEN");
