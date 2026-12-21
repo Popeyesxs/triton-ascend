@@ -265,6 +265,21 @@ int main() {
     unsigned budget = 256;
     return BatchAffineForm::project(ir, expr, budget, kAddressLeaves, profile);
   };
+  // The same SSA subgraph has one set of columns, even when reused on
+  // opposite sides. The expansion budget still charges all seven visits.
+  for (auto profile :
+       {Profile::Integer, Profile::Parameter, Profile::Coordinates}) {
+    auto pair = ir.make<arith::AddIOp>(ordered, ordered);
+    for (unsigned limit : {6, 7, 8}) {
+      unsigned budget = limit;
+      auto form = BatchAffineForm::project(ir, pair, budget, kAddressLeaves,
+                                           profile, 1);
+      assert(bool(form) == (limit >= 7));
+      assert(budget == (limit > 7));
+      if (form && profile != Profile::Coordinates)
+        assert(form->lookup({K::Program, 0, 0}).is(2));
+    }
+  }
   // At zero weight, integer loop proofs still observe the key. Parameter
   // layout proofs cancel it before multiplying sparse coordinate expressions.
   assert(prove(sub, Profile::Integer)->terms.size() == 1);

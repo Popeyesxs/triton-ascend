@@ -72,7 +72,7 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
     __int128 bound;
     bool dimension, symbol;
   };
-  auto read = [&](auto &self, Value a) -> std::optional<Term> {
+  auto projectNode = [&](auto &self, Value a) -> std::optional<Term> {
     if (!a || !budget)
       return {};
     --budget;
@@ -198,6 +198,23 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
     bool cancelled = profile != Profile::Integer && isa<AffineConstantExpr>(v);
     return Term{v, bound, !cancelled && (x->dimension || y->dimension),
                 !cancelled && (x->symbol || y->symbol)};
+  };
+  // Terms borrow this projection's dimension and symbol numbering. Share
+  // them only within this call, charging the original expanded occurrences.
+  DenseMap<Value, std::pair<Term, unsigned>> shared;
+  auto read = [&](auto &self, Value a) -> std::optional<Term> {
+    if (!a || !a.getDefiningOp() || a.hasOneUse())
+      return projectNode(self, a);
+    if (auto it = shared.find(a);
+        it != shared.end() && budget >= it->second.second) {
+      budget -= it->second.second;
+      return it->second.first;
+    }
+    unsigned before = budget;
+    auto result = projectNode(self, a);
+    if (result)
+      shared.try_emplace(a, *result, before - budget);
+    return result;
   };
   auto term = read(read, e);
   if (!term)
