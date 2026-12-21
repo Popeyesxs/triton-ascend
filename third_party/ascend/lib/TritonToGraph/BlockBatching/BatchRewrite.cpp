@@ -140,21 +140,35 @@ LogicalResult proveTerminalReads(triton::StoreOp store,
   return success();
 }
 
-// For dynamic grids prefer the first used axis. If all static axes are
-// singletons keep the first too, so the dispatcher can explain fallback.
-int selectAxis(ArrayRef<Operation *> sources, ArrayRef<int64_t> extents,
-               BatchRequest request) {
+// Keep the first used axis when all static axes are singletons. A full
+// group on the preferred VV axis takes priority over a shorter column.
+SmallVector<int, 3> candidateAxes(ModuleOp module,
+                                  ArrayRef<Operation *> sources,
+                                  BatchRequest request) {
+  if (request.axis >= 0)
+    return {request.axis};
+  auto extents = staticGridExtents(module);
+  SmallVector<int, 3> axes;
   int first = -1;
+  int64_t minimum = 2;
   for (auto [i, source] : llvm::enumerate(sources)) {
     if (!source)
       continue;
     if (first < 0)
       first = i;
-    if (extents.empty() ||
-        (request.cv ? extents[i] % request.factor == 0 : extents[i] > 1))
-      return i;
+    if (!extents.empty()) {
+      if (request.cv ? extents[i] % request.factor != 0 : extents[i] < minimum)
+        continue;
+      if (axes.empty() && extents[i] >= request.factor)
+        minimum = request.factor;
+    }
+    axes.push_back(i);
+    if (request.semanticOnly)
+      break;
   }
-  return first;
+  if (axes.empty() && first >= 0)
+    axes.push_back(first);
+  return axes;
 }
 } // namespace
 
@@ -411,13 +425,10 @@ BatchRewrite::Result BatchRewrite::analyze() {
   if (request.cv && !report.operations.count("tt.dot"))
     return reject("CV_DOT_REQUIRED");
 
-  SmallVector<int64_t, 3> extents;
-  if (axis < 0) {
-    extents = staticGridExtents(module);
-    axis = selectAxis(pidSources, extents, request);
-  }
-  if (axis < 0)
+  auto candidates = candidateAxes(module, pidSources, request);
+  if (candidates.empty())
     return reject("NO_PROGRAM_AXIS");
+  axis = candidates.front();
   if (!pidSources[axis])
     return reject("UNUSED_BATCH_AXIS");
   auto collected =
@@ -433,7 +444,7 @@ BatchRewrite::Result BatchRewrite::analyze() {
     return std::move(report);
   }
   workspace.facts = std::move(collected).takeValue();
-  bool probe = request.axis < 0 && !request.cv && !request.semanticOnly;
+  bool probe = candidates.size() > 1;
   for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
     if (fact.deviceAddress)
       pendingEffects.terminalReads.push_back(id);
@@ -448,13 +459,7 @@ BatchRewrite::Result BatchRewrite::analyze() {
   };
   if (probe) {
     BatchLayoutPlanner planner(*workspace.facts);
-    // Do not trade a full group for a shorter contiguous column.
-    for (int candidate = 0; candidate < 3; ++candidate) {
-      if (!pidSources[candidate] ||
-          (!extents.empty() &&
-           (extents[candidate] <= 1 || (extents[candidate] < request.factor &&
-                                        extents[axis] >= request.factor))))
-        continue;
+    for (int candidate : candidates) {
       auto layouts = planner.plan(candidate, request.factor);
       if (probeColumnRegion(layouts, [&] { return analyze(candidate); })) {
         axis = candidate;

@@ -403,6 +403,8 @@ def test_auto_column_selection_respects_singleton_grid_hint(tmp_path):
                           ((128, 4, 1), 6, -1, 0),  # The complete-row preference also covers nonpowers of two.
                           ((128, 4, 1), 4, -1, 1),  # Keep the established contiguous column path.
                           ((2, 4, 1), 8, -1, 1),  # Partial groups remain supported when neither axis fits F.
+                          ((1, 1, 1), 4, -1, 0),  # Preserve the first used axis when no group fits.
+                          ((1, 2, 1), 4, -1, 1),  # A single eligible column needs no trial.
                           ((128, 4, 1), 8, 1, 1),  # Explicit requests are unchanged.
                           ])
 def test_auto_column_preference_preserves_available_full_groups(tmp_path, grid, factor, axis, selected):
