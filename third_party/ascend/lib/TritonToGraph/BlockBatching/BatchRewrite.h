@@ -36,6 +36,9 @@ public:
   Result rewriteInSandbox(ModuleOp source, bool commit);
 
 private:
+  // On commit, keep borrowed definitions alive through destruction of the
+  // planning block. Declines and probes leave the original body in place.
+  Region retired;
   OwningOpRef<ModuleOp> sandbox;
   ModuleOp module;
   BatchRequest request;

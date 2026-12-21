@@ -37,7 +37,7 @@ BatchIntegerFacts BatchProjection::integerFacts(Value v) const {
   if (auto found = integers.find(v); found != integers.end())
     return found->second;
   BatchIntegerFacts out;
-  auto *op = v.getDefiningOp();
+  auto *op = definition(v);
   if (!op) {
     auto [kind, id, extent] = binding(v);
     if (kind == BatchInput::Program || kind == BatchInput::Grid)

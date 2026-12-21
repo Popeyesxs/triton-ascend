@@ -197,7 +197,11 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
 
   // Request-only declines need no private IR. After this point every edit
   // targets the sandbox and only a verified rewrite can replace the source.
-  sandbox = source.clone();
+  IRMapping cloned;
+  sandbox = cast<ModuleOp>(source->clone(cloned));
+  for (auto [original, copy] : cloned.getValueMap())
+    if (isa<IntegerType>(original.getType()))
+      workspace.scalars.map(copy, original);
   module = sandbox.get();
   diagnosticOp = module.getOperation();
   // Matrix operand dimensions have a separate layout contract.
@@ -233,6 +237,7 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
                                                  "ANALYSIS_BUDGET_EXCEEDED"));
   } else if (commit && result->status == "REWRITTEN") {
     source->setAttrs(module->getAttrs());
+    retired.takeBody(source.getBodyRegion());
     source.getBodyRegion().takeBody(module.getBodyRegion());
   }
   return result;
@@ -447,6 +452,7 @@ BatchRewrite::Result BatchRewrite::analyze() {
     return reject("UNUSED_BATCH_AXIS");
   auto collected =
       workspace.collectBatchFacts(function, cvControlFlow, diagnosticOp);
+  workspace.scalars.clear();
   if (!collected.hasValue()) {
     workspace.invalidateSource();
     const auto &first = collected.diagnostic();

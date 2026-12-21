@@ -183,7 +183,7 @@ struct ViewEmitter {
       if (auto n = literal(v))
         return r.make<arith::ConstantIntOp>(loc, *n,
                                             scalarBits(v) == 1 ? 1 : 64);
-      auto *op = v.getDefiningOp();
+      auto *op = ir.definition(v);
       if (!op) {
         using K = BatchInput;
         auto [kind, id, extent] = ir.binding(v);

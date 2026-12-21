@@ -18,13 +18,15 @@ void BatchUses::merge(const BatchUses &o) {
 }
 
 Value BatchProjection::input(BatchInput::Kind kind, int64_t id, unsigned bits,
-                             int64_t extent) {
+                             int64_t extent, Value original) {
   auto [it, fresh] =
       bindings.try_emplace(std::make_tuple(kind, id, bits, extent));
   if (!fresh)
     return it->second;
-  Value v =
-      block.addArgument(builder.getIntegerType(bits), builder.getUnknownLoc());
+  Value v = original ? original
+                     : block.addArgument(builder.getIntegerType(bits),
+                                         builder.getUnknownLoc());
+  inputs.try_emplace(v, BatchInput{kind, id, extent});
   auto &u = occurrences[v];
   using K = BatchInput;
   u.unknown = kind == K::Unknown;
@@ -44,8 +46,8 @@ Value BatchProjection::input(BatchInput::Kind kind, int64_t id, unsigned bits,
   return it->second = v;
 }
 
-Value BatchProjection::record(Operation *op) {
-  Value result = builder.reuse(op);
+Value BatchProjection::observe(Value result) {
+  auto *op = result.getDefiningOp();
   auto [it, fresh] = occurrences.try_emplace(result);
   if (!fresh)
     return result;

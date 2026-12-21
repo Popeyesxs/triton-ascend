@@ -85,7 +85,7 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
       return {};
     if (auto n = cfg::literal(a))
       return literal(coordinates ? 0 : *n);
-    auto *op = a.getDefiningOp();
+    auto *op = ir.definition(a);
     if (!op) {
       auto [kind, id, extent] = ir.binding(a);
       if (!llvm::is_contained(leaves, kind))

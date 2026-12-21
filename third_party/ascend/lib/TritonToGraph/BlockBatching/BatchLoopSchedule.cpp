@@ -41,7 +41,7 @@ bool hasBlockedBounds(const BatchLoopFact &loop, int axis) {
   auto uniform = [&](Value v) { return ir.isLaneUniform(v, axis); };
   auto program = [&](Value v) {
     auto p = stripWidening(v);
-    return p && isa<BlockArgument>(p) &&
+    return p && !ir.definition(p) &&
            ir.binding(p).kind == BatchInput::Program &&
            ir.binding(p).id == axis;
   };

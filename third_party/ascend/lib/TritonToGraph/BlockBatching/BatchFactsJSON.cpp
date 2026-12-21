@@ -23,7 +23,7 @@ struct WireBudget {
     auto encode = [&](Value x) { return this->encode(ir, x, depth + 1); };
     unsigned bits = scalarBits(v);
     using A = llvm::json::Array;
-    auto *op = v.getDefiningOp();
+    auto *op = ir.definition(v);
     if (!op) {
       static constexpr StringLiteral names[] = {
           "pid", "pid_div", "pid_rem", "grid", "coord", "iv", "arg", "unknown"};

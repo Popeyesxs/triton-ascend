@@ -225,11 +225,12 @@ struct AccessAnalysis {
     unsigned bitWidth = depth ? 1 : bits(value);
     if (!bitWidth)
       return fail(value, "NON_INTEGER_ADDRESS");
+    Value raw = workspace.scalars.lookupOrNull(value);
     if (auto arg = dyn_cast<BlockArgument>(value)) {
       if (depth)
         return ir.input(K::Unknown, 0, 1);
       if (arg.getOwner() == &function.getBody().front())
-        return ir.input(K::Argument, arg.getArgNumber(), bitWidth);
+        return ir.input(K::Argument, arg.getArgNumber(), bitWidth, 0, raw);
       if (auto loop = scf::getForInductionVarOwner(arg)) {
         auto id = sourceLoopID(loop);
         return id ? ir.input(K::Induction, *id, bitWidth) : Value{};
@@ -237,8 +238,18 @@ struct AccessAnalysis {
       return fail(value, "UNSUPPORTED_INDEX_CAPTURE");
     }
     Operation *op = value.getDefiningOp();
+    // A normalization can replace a sandbox value. Only borrow equivalent
+    // scalar definitions, with no attributes that can change replay.
+    if (raw && (!raw.getDefiningOp() || raw.getType() != value.getType() ||
+                !raw.getDefiningOp()->getRawDictionaryAttrs().empty() ||
+                !OperationEquivalence::isEquivalentTo(
+                    raw.getDefiningOp(), op,
+                    OperationEquivalence::ignoreValueEquivalence, nullptr,
+                    OperationEquivalence::IgnoreLocations)))
+      raw = {};
     if (auto n = literal(value))
-      return ir.constant(*n, bitWidth);
+      return ir.constant(*n, bitWidth,
+                         raw && scalarBits(raw) == bitWidth ? raw : Value{});
     if (op->getNumOperands() == 1)
       if (auto mapped = sourceAxes(op, axes)) {
         if (depth)
@@ -248,9 +259,11 @@ struct AccessAnalysis {
     if (depth)
       return readMask(op, axes, *depth);
     if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
-      return ir.input(K::Program, static_cast<int64_t>(pid.getAxis()), 32);
+      return ir.input(K::Program, static_cast<int64_t>(pid.getAxis()), 32, 0,
+                      raw);
     } else if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op)) {
-      return ir.input(K::Grid, static_cast<int64_t>(grid.getAxis()), 32);
+      return ir.input(K::Grid, static_cast<int64_t>(grid.getAxis()), 32, 0,
+                      raw);
     } else if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
       if (axes.size() != 1)
         return fail(value, "INVALID_INDEX_AXIS_MAP");
@@ -284,6 +297,14 @@ struct AccessAnalysis {
             return unsupported();
           Value lhs = evaluate(binary.getLhs(), axes);
           Value rhs = evaluate(binary.getRhs(), axes);
+          if (raw && raw.getDefiningOp()->getOperand(0) == lhs &&
+              raw.getDefiningOp()->getOperand(1) == rhs) {
+            auto flags = dyn_cast<arith::ArithIntegerOverflowFlagsInterface>(
+                raw.getDefiningOp());
+            if (!flags ||
+                (!flags.hasNoSignedWrap() && !flags.hasNoUnsignedWrap()))
+              return ir.observe(raw);
+          }
           return ir.combine<decltype(binary)>(lhs, rhs, bitWidth);
         })
         .Default([&](Operation *) { return unsupported(); });

@@ -54,20 +54,19 @@ struct BatchIntegerFacts {
   int64_t divisor = 1;
 };
 
-// Own a detached scalar block for one source generation. No source Value
-// is retained. Interning preserves operand order and never folds an original
-// intermediate, whose integer width and overflow checks must reach the guard.
+// The transaction owns immutable scalar sources. Only transformed arithmetic
+// and synthetic inputs live in this block. Standalone queries own all inputs.
 class BatchProjection {
   Block block;
   graph::BlockValueBuilder builder;
-  // Argument numbers are insertion indices, including each distinct width.
   using InputKey = std::tuple<BatchInput::Kind, int64_t, unsigned, int64_t>;
-  llvm::SmallMapVector<InputKey, Value, 8> bindings;
+  DenseMap<InputKey, Value> bindings;
+  DenseMap<Value, BatchInput> inputs;
   // MLIR uniques the typed attribute, including its bit width.
   DenseMap<IntegerAttr, Value> constants;
   DenseMap<Value, BatchUses> occurrences;
   mutable DenseMap<Value, BatchIntegerFacts> integers;
-  Value record(Operation *op);
+  Value record(Operation *op) { return observe(builder.reuse(op)); }
 
 public:
   explicit BatchProjection(MLIRContext *ctx) : builder(ctx) {
@@ -75,17 +74,20 @@ public:
     builder.setInsertionPointToEnd(&block);
   }
   Value input(BatchInput::Kind kind, int64_t id, unsigned bits = 32,
-              int64_t extent = 0);
+              int64_t extent = 0, Value original = {});
+  Value observe(Value value);
+  Operation *definition(Value v) const {
+    auto *op = v.getDefiningOp();
+    return op && !op->getNumOperands() && inputs.contains(v) ? nullptr : op;
+  }
   // An absent optional operand carries no reference to another generation.
   bool owns(ArrayRef<Value> values) const {
     return llvm::all_of(values,
                         [&](Value v) { return !v || occurrences.contains(v); });
   }
   BatchInput binding(Value value) const {
-    auto arg = cast<BlockArgument>(value);
-    assert(arg.getOwner() == &block);
-    auto [kind, id, bits, extent] = bindings.begin()[arg.getArgNumber()].first;
-    return {kind, id, extent};
+    assert(inputs.contains(value));
+    return inputs.lookup(value);
   }
   BatchIntegerFacts integerFacts(Value v) const;
   bool isLaneUniform(Value v, unsigned axis) const;
@@ -96,11 +98,11 @@ public:
     return record(builder.create<Op>(builder.getUnknownLoc(),
                                      std::forward<Args>(args)...));
   }
-  Value constant(int64_t n, unsigned bits = 64) {
+  Value constant(int64_t n, unsigned bits = 64, Value original = {}) {
     auto attr = builder.getIntegerAttr(builder.getIntegerType(bits), n);
     Value &v = constants[attr];
     if (!v)
-      v = make<arith::ConstantOp>(attr);
+      v = original ? observe(original) : make<arith::ConstantOp>(attr);
     return v;
   }
   Value castWidth(Value v, unsigned width, bool sign = true,

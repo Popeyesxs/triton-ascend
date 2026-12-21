@@ -24,6 +24,8 @@ class BatchRewriteWorkspace {
   llvm::DenseMap<Operation *, unsigned> sourceIDs, loopIDs;
 
 public:
+  // Reverse clone bindings expire with source analysis.
+  IRMapping scalars;
   std::shared_ptr<const BatchFacts> facts;
   SmallVector<Operation *> semanticAccesses, aggregations;
   llvm::DenseMap<Value, BatchPointerPlan> integerAddresses;
