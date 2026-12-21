@@ -990,6 +990,13 @@ def valid_plan_header(guard, factor):
             and isinstance(guard.get("terminal_read_ids"), list))
 
 
+_PROOF_ERRORS = (GuardFailure, KeyError, IndexError, TypeError, OverflowError, AttributeError, RecursionError)
+
+
+def _failure_reason(error):
+    return "ANALYSIS_BUDGET_EXCEEDED" if isinstance(error, RecursionError) else str(error)
+
+
 def check_guard(guard, arguments, grid, factor):
     """Prove a schema 1/2/3 plan without changing arguments or device state."""
     try:
@@ -1008,10 +1015,8 @@ def check_guard(guard, arguments, grid, factor):
             check_layout_guards(guard, arguments, grid, factor, bounds)
         check_write_alias(ranges)
         return True, "PROVEN_AT_RUNTIME"
-    except RecursionError:
-        return False, "ANALYSIS_BUDGET_EXCEEDED"
-    except (GuardFailure, KeyError, IndexError, TypeError, OverflowError, AttributeError) as error:
-        return False, str(error)
+    except _PROOF_ERRORS as error:
+        return False, _failure_reason(error)
 
 
 def plan_digest(guard):
@@ -1144,15 +1149,15 @@ class RuntimeGuard:
             grid = _grid(grid)
             if 0 in grid:
                 return False, "EMPTY_GRID"
-        except (GuardFailure, IndexError, KeyError, TypeError, OverflowError) as error:
-            return False, str(error)
+        except _PROOF_ERRORS as error:
+            return False, _failure_reason(error)
         values = []
         prove = self._prove
         for index in self._indices:
             try:
                 value = arguments[index]
                 values.append(_pointer(value) if index in self._roots else integer(value))
-            except (GuardFailure, IndexError, KeyError, TypeError, OverflowError) as error:
-                values.append(str(error))
+            except _PROOF_ERRORS as error:
+                values.append(_failure_reason(error))
                 prove = self._prove.__wrapped__  # Keep the cache integer-only.
         return prove(tuple(values), grid)

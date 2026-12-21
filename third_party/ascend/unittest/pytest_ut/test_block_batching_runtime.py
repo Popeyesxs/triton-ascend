@@ -1151,3 +1151,37 @@ def test_split_scan_accounts_for_expansion_before_skipping_opaque_masks(version)
     check(['unknown', shared], 'ANALYSIS_BUDGET_EXCEEDED')
     check(['unknown', *[[] for _ in range(1022)]], 'PROVEN_AT_RUNTIME')
     check(['unknown', *[[] for _ in range(1023)]], 'ANALYSIS_BUDGET_EXCEEDED')
+
+
+@pytest.mark.parametrize("error", [AttributeError, RecursionError, OverflowError])
+@pytest.mark.parametrize("slot", ["grid", "pointer", "scalar", "invalid_first"])
+def test_bound_failure_preserves_direct_reason_and_order(error, slot):
+    class Invalid:
+        reads = 0
+
+        def __index__(self):
+            self.reads += 1
+            raise error("bad value")
+
+        data_ptr = __index__
+
+    bad = Invalid()
+    spec = _guard_spec(2, [dict(root=0, bytes=4, write=False, shape=[], loops=[], mask=None,
+                               offset=["arg", 1, 32], pointer_checks=[])])
+    args, grid = [4096, 0], [2, 1, 1]
+    if slot == "grid":
+        grid[0] = bad
+    elif slot == "pointer":
+        args[0] = bad
+    else:
+        args[1] = bad
+        if slot == "invalid_first":
+            args[0] = 0
+    expected = guard_module.check_guard(spec, args, grid, 2)
+    assert not expected[0]
+    if slot == "invalid_first":
+        assert expected[1] == "INVALID_MEMORY_ARGUMENT"
+    bad.reads = 0
+    guard = guard_module.RuntimeGuard(spec, 2)
+    assert guard(args, grid) == expected
+    assert bad.reads == 1 and guard._prove.cache_info().currsize == 0
