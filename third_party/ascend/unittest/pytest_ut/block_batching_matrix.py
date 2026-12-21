@@ -37,7 +37,11 @@ def cases():
             yield "cv-" + name if name == "varying-control.mlir" else name, text
 
 
-def replay(directory, output):
+def replay(directory, output, reference=None):
+
+    def canonical(record):
+        return json.dumps(record, sort_keys=True).replace(str(directory), "/FIXTURE")
+
     api = ascend.passes.ttir
     for (name, text), axis, factor, policy in product(cases(), (-1, 0, 1, 2), (1, 2, 3, 4, 8, 64, 65),
                                                       ("analyze", "semantic_only", "auto")):
@@ -56,11 +60,20 @@ def replay(directory, output):
         if policy == "analyze" or result["compile_status"] != "REWRITTEN":
             assert before == after, (name, axis, factor, policy)
         record = [name, axis, factor, policy, result, after, elapsed]
-        output.write(json.dumps(record, sort_keys=True).replace(str(directory), "/FIXTURE") + "\n")
+        # Compare nested report strings verbatim. Timing is the only volatile field.
+        if reference:
+            expected = json.loads(reference.readline())
+            if json.loads(canonical(record[:-1])) != expected[:-1]:
+                raise ValueError(f"batch rewrite changed for {record[:4]}")
+        output.write(canonical(record) + "\n")
+    if reference and reference.readline():
+        raise ValueError("unused batch rewrite reference entries")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    with parser.parse_args().output.open("x") as output, TemporaryDirectory() as directory:
-        replay(Path(directory), output)
+    parser.add_argument("--reference", type=argparse.FileType("r"), help="compare TTIR and original native report")
+    args = parser.parse_args()
+    with args.output.open("x") as output, TemporaryDirectory() as directory:
+        replay(Path(directory), output, args.reference)

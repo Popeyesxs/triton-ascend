@@ -182,6 +182,29 @@ def test_byte_step_alignment_depth_is_relative_to_delta(tmp_path, depth, accepte
         assert report['reason'] == 'POINTER_ROUNDTRIP_NOT_LOWERABLE'
 
 
+@pytest.mark.parametrize('policy', ['auto', 'semantic_only'])
+def test_native_proof_wire(tmp_path, policy):
+    # Include a quote in the location. A writer must escape user-supplied strings.
+    folder = tmp_path / 'origin-"quoted"'
+    folder.mkdir()
+    module = parse(folder, pointwise(0))
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, policy)
+    assert report['compile_status'] == 'REWRITTEN' and module.verify()
+    guard = json.loads(report['guard_json'])
+    layout = json.loads(report['layout_json'])['accesses']
+    assert guard['version'] == 3 and guard['semantic_contract_version'] == 4
+    assert len(layout) == len(guard['accesses']) == len(guard['obligations']) == 2
+    assert all(type(a['write']) is bool for a in guard['accesses'])
+    assert ('layout_checks' in guard) == (policy == 'auto')
+    for check in guard.get('layout_checks', ()):
+        i = check['access_id']
+        assert check['positive'] == [layout[i]['element_stride']]
+        assert check['loops'] == guard['accesses'][i]['loops']
+    for key in ('layout_json', 'guard_json', 'computation_json'):
+        raw = report[key]
+        assert raw == json.dumps(json.loads(raw), sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+
+
 # Rectangular masks and shared origins
 
 
