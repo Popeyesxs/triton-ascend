@@ -468,6 +468,16 @@ def test_compiled_grid_matches_request_and_guard(kind, requested):
         invalid = SimpleNamespace(metadata=candidate.metadata._replace(**changed), kernel=b'code')
         with pytest.raises(worker_module.BatchCompileError, match='MAPPING_CONFLICT|GRID_CONTRACT_MISMATCH'):
             reports.validated_candidate_report(invalid, request, batching.IMPLEMENTATION_VERSION)
+    for field in ("vv_lowering", "cv_lowering"):
+        stale = dict(metadata["block_batching"], **{field: "invalid"})
+        invalid = SimpleNamespace(metadata=candidate.metadata._replace(block_batching=stale), kernel=b'code')
+        with pytest.raises(worker_module.BatchCompileError, match="LOWERING_CONTRACT_MISSING"):
+            reports.validate_compilation_result(invalid.metadata._asdict())
+        with pytest.raises(worker_module.BatchCompileError, match="LOWERING_CONTRACT_MISSING"):
+            reports.validated_candidate_report(invalid, request, batching.IMPLEMENTATION_VERSION)
+        invalid.kernel = b'changed'
+        with pytest.raises(worker_module.BatchCompileError, match="CANDIDATE_BINARY_CHANGED"):
+            reports.validated_candidate_report(invalid, request, batching.IMPLEMENTATION_VERSION)
     # Metadata can diverge after compilation without changing the binary or guard digest.
     if kind == 'iterations':
         metadata['program_grid_mapping_applied'] = True

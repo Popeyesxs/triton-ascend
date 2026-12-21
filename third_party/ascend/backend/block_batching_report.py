@@ -343,17 +343,27 @@ def _validate_batch_grid(metadata, cv):
                                 stage="validate")
 
 
+_FULL_TILE_LOWERINGS = ("rank3_full_tile_batch_v1", "rank3_full_tile_batch_v2")
+_CV_LOWERINGS = {
+    "independent_batch_v1": ("batched_matmul", "static_masked_lanes_v1", "static_uniform_control_lanes_v1",
+                             "static_integer_lanes_v1", *CV_MASKED_BATCH_LOWERINGS, *_FULL_TILE_LOWERINGS),
+    "spatial_concat_v1":
+    CV_SPATIAL_LOWERINGS,
+}
+
+
+def _validate_lowering(report, cv):
+    if cv:
+        if (report.get("cv_lowering") not in _CV_LOWERINGS[report["cv_mode"]]
+                or report.get("vv_lowering", "") not in ("", "disabled")):
+            raise BatchCompileError("CV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
+    elif (report.get("cv_mode") != "disabled" or report.get("cv_lowering", "") not in ("", "disabled")
+          or report.get("vv_lowering") not in ("vector_lanes_v1", "sequential_iterations_v1")):
+        raise BatchCompileError("VV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
+
+
 def _validate_cv_contract(metadata):
     report = metadata["block_batching"]
-    full_tile_lowerings = ("rank3_full_tile_batch_v1", "rank3_full_tile_batch_v2")
-    lowerings = {
-        "independent_batch_v1": ("batched_matmul", "static_masked_lanes_v1", "static_uniform_control_lanes_v1",
-                                 "static_integer_lanes_v1", *CV_MASKED_BATCH_LOWERINGS, *full_tile_lowerings),
-        "spatial_concat_v1":
-        CV_SPATIAL_LOWERINGS,
-    }
-    if report.get("cv_lowering") not in lowerings.get(report.get("cv_mode"), ()):
-        raise BatchCompileError("CV_LOWERING_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     if report.get("cv_lowering") == "static_integer_lanes_v1":
         expected = dict(version=1, input_bits=8, accumulator_bits=32, lane_semantics="original_program_clone",
                         dot_rank=2)
@@ -378,7 +388,7 @@ def _validate_cv_contract(metadata):
                 or any(not _matches_int(report["operations"], "scf." + op, proof[op + "_count"])
                        for op in ("for", "if"))):
             raise BatchCompileError("CV_UNIFORM_CONTROL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
-    if report.get("cv_lowering") in full_tile_lowerings:
+    if report.get("cv_lowering") in _FULL_TILE_LOWERINGS:
         if (metadata.get("enable_hivm_batch_matmul") is not True
                 or report.get("guard", {}).get("require_full_masks") is not True):
             raise BatchCompileError("CV_FULL_TILE_BATCH_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
@@ -417,6 +427,7 @@ def validate_compilation_result(metadata):
     cv = _is_cv_report(metadata["block_batching"])
     if metadata.get("is_pure_simt") or metadata.get("mix_mode") not in (("mix", "aic") if cv else ("aiv", )):
         return BatchDecline("UNSUPPORTED_FINAL_EXECUTION_MODE", 'npubin')
+    _validate_lowering(metadata["block_batching"], cv)
     if cv:
         decline = _validate_cv_contract(metadata)
         if decline is not None:
@@ -462,5 +473,6 @@ def validated_candidate_report(candidate, request, implementation_version):
     if (not validate_plan_binding(guard)
             or getattr(candidate.metadata, "block_batching_plan_sha256", None) != guard.get("plan_fingerprint")):
         raise BatchCompileError("CANDIDATE_PLAN_CHANGED", kind='InvalidArtifact', stage='validate')
+    _validate_lowering(native_report, cv)
     _validate_batch_grid(candidate.metadata._asdict(), cv)
     return dict(native_report)
