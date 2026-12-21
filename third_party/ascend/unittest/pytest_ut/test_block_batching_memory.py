@@ -148,8 +148,10 @@ def test_pointer_dag_charges_every_logical_occurrence(tmp_path, depth, compile_r
         '%d0 = arith.muli %v64, %step : i64',
     ]
     lines.extend(f'%d{i+1} = arith.addi %d{i}, %d{i} : i64' for i in range(depth))
-    lines.extend([f'%adjusted = arith.addi %addr, %d{depth} : i64',
-                  '%ptr = tt.int_to_ptr %adjusted : i64 -> !tt.ptr<f32>', '%xp = tt.splat %ptr'])
+    lines.extend([
+        f'%adjusted = arith.addi %addr, %d{depth} : i64', '%ptr = tt.int_to_ptr %adjusted : i64 -> !tt.ptr<f32>',
+        '%xp = tt.splat %ptr'
+    ])
     module = parse(tmp_path, pointwise(0).replace('%xp = tt.splat %x', '\n    '.join(lines)))
     before = str(module)
     report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'auto')
@@ -163,11 +165,15 @@ def test_pointer_dag_charges_every_logical_occurrence(tmp_path, depth, compile_r
 
 @pytest.mark.parametrize('depth,accepted', [(32, True), (33, False)])
 def test_byte_step_alignment_depth_is_relative_to_delta(tmp_path, depth, accepted):
-    lines = ['%addr = tt.ptr_to_int %x : !tt.ptr<f32> -> i64', '%d0 = arith.constant 4 : i64',
-             '%zero64 = arith.constant 0 : i64']
+    lines = [
+        '%addr = tt.ptr_to_int %x : !tt.ptr<f32> -> i64', '%d0 = arith.constant 4 : i64',
+        '%zero64 = arith.constant 0 : i64'
+    ]
     lines.extend(f'%d{i+1} = arith.addi %d{i}, %zero64 : i64' for i in range(depth))
-    lines.extend([f'%adjusted = arith.addi %addr, %d{depth} : i64',
-                  '%ptr = tt.int_to_ptr %adjusted : i64 -> !tt.ptr<f32>', '%xp = tt.splat %ptr'])
+    lines.extend([
+        f'%adjusted = arith.addi %addr, %d{depth} : i64', '%ptr = tt.int_to_ptr %adjusted : i64 -> !tt.ptr<f32>',
+        '%xp = tt.splat %ptr'
+    ])
     module = parse(tmp_path, pointwise(0).replace('%xp = tt.splat %x', '\n    '.join(lines)))
     report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only')
     assert module.verify()
@@ -770,7 +776,8 @@ def test_bool_view_requires_valid_marker(tmp_path, marker):
 
 def test_large_cancellation_preserves_source_overflow(tmp_path):
     s = pointwise(0)
-    s = s.replace("    %xa = ", """    %pw = arith.extsi %p : i32 to i64
+    s = s.replace(
+        "    %xa = ", """    %pw = arith.extsi %p : i32 to i64
     %big = arith.constant 1152921504606846976 : i64
     %half = arith.constant 576460752303423488 : i64
     %two = arith.constant 2 : i64
@@ -782,8 +789,7 @@ def test_large_cancellation_preserves_source_overflow(tmp_path):
     %idxw = arith.extsi %idx : tensor<4xi32> to tensor<4xi64>
     %final = arith.addi %idxw, %diffv : tensor<4xi64>
     %xa = """)
-    s = s.replace(", %idx : tensor<4x!tt.ptr<f32>>, tensor<4xi32>",
-                  ", %final : tensor<4x!tt.ptr<f32>>, tensor<4xi64>")
+    s = s.replace(", %idx : tensor<4x!tt.ptr<f32>>, tensor<4xi32>", ", %final : tensor<4x!tt.ptr<f32>>, tensor<4xi64>")
     module = parse(tmp_path, s)
     report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'auto')
     assert report['compile_status'] == 'REWRITTEN' and module.verify(), report

@@ -67,8 +67,8 @@ def admit_batch_rewrite(report, opt, layout_policy, batch_source):
     report["guard"] = json.loads(report.pop("guard_json"))
     # Check the native mapping before signing it, without overwriting its axis.
     from .block_batching_guard import bind_plan, static_cv_mask_refusal, valid_plan_header
-    if (not valid_plan_header(report["guard"], opt.block_batching_factor)
-            or type(report["selected_axis"]) is not int or report["guard"]["axis"] != report["selected_axis"]):
+    if (not valid_plan_header(report["guard"], opt.block_batching_factor) or type(report["selected_axis"]) is not int
+            or report["guard"]["axis"] != report["selected_axis"]):
         raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
     if report.get("cv_lowering") in CV_MASKED_BATCH_LOWERINGS:
         report["guard"]["require_same_fractal_bounds"] = True

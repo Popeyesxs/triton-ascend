@@ -1238,10 +1238,10 @@ def read_bool_view(X, Y, N, B: tl.constexpr):
 @pytest.mark.parametrize('n', [1003, 1024])
 def test_bool_view_mixed_root_stride(monkeypatch, dtype, n):
     require_batching_target(monkeypatch)
-    raw = torch.randint(0, 2, (16384,), dtype=torch.uint8, generator=torch.Generator().manual_seed(802))
+    raw = torch.randint(0, 2, (16384, ), dtype=torch.uint8, generator=torch.Generator().manual_seed(802))
     src = raw.view(dtype).npu()
-    dst = torch.full((4096,), -9., dtype=torch.float32, device='npu')
-    kernel = read_bool_view[(8,)](src, dst[256:], n, 128, block_batching_factor=2, block_batching_axis=0,
+    dst = torch.full((4096, ), -9., dtype=torch.float32, device='npu')
+    kernel = read_bool_view[(8, )](src, dst[256:], n, 128, block_batching_factor=2, block_batching_axis=0,
                                    block_batching_layout='auto')
     assert_applied(kernel, 2)
     expected = torch.full_like(dst.cpu(), -9.)

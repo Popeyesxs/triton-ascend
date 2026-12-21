@@ -646,9 +646,9 @@ def test_proved_top_level_rows_reach_backend_memory_validation(shape):
     assert value == before
 
 
-@pytest.mark.parametrize('field,bad', [('reason', 'UNKNOWN'), ('control_flow_independent', False),
-                                       ('proof_scope', None), ('requires_layout_guard', True),
-                                       ('symbolic_layout', True)])
+@pytest.mark.parametrize('field,bad', [('reason', 'UNKNOWN'),
+                                       ('control_flow_independent', False), ('proof_scope', None),
+                                       ('requires_layout_guard', True), ('symbolic_layout', True)])
 def test_partial_row_evidence_retains_structural_refusal(field, bad):
     value = structured_rows()
     value['layout']['accesses'][0][field] = bad
@@ -866,8 +866,12 @@ def test_checked_batching_values_under_ubsan(tmp_path, target):
     if not llvm or not Path(llvm).is_file() or not shutil.which(compiler):
         pytest.skip('owned-fact UBSan test needs a C++ compiler and LLVM development installation')
     llvm_dir = Path(subprocess.check_output([llvm, '--cmakedir'], text=True).strip())
-    cmake = ['cmake', '-S', str(root / 'unittest/BlockBatching'), '-B', str(tmp_path), '-G', 'Ninja',
-             f'-DCMAKE_CXX_COMPILER={compiler}', f'-DLLVM_DIR={llvm_dir}', f'-DMLIR_DIR={llvm_dir.parent / "mlir"}']
+    cmake = [
+        'cmake', '-S',
+        str(root / 'unittest/BlockBatching'), '-B',
+        str(tmp_path), '-G', 'Ninja', f'-DCMAKE_CXX_COMPILER={compiler}', f'-DLLVM_DIR={llvm_dir}',
+        f'-DMLIR_DIR={llvm_dir.parent / "mlir"}'
+    ]
     subprocess.run(cmake, check=True)
     subprocess.run(['cmake', '--build', str(tmp_path), '--target', target, '--parallel', '4'], check=True)
     result = subprocess.run([str(tmp_path / target)], capture_output=True, text=True)
