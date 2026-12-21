@@ -32,8 +32,37 @@ static_assert(!CanEncodeGuard<BatchGuardWriter>::value,
               "the executable guard requires final verification");
 static_assert(!std::is_copy_constructible_v<BatchPlan>);
 
+static void checkLoopWire(mlir::MLIRContext &context) {
+  BatchLoopFact loop;
+  loop.bits = 64;
+  loop.projection = std::make_shared<BatchProjection>(&context);
+  auto &ir = *loop.projection;
+  loop.lower = ir.constant(INT64_MIN);
+  loop.step = ir.constant(1);
+  auto input = ir.input(BatchInput::Argument, 0, 64);
+  loop.upper = input;
+  for (unsigned i = 0; i < 767; ++i)
+    loop.upper = ir.combine<mlir::arith::AddIOp>(loop.upper, loop.step);
+  auto result = batchLoopJSON(loop);
+  auto *object = result.getAsObject();
+  check(object && object->getArray("lower") &&
+            (*object->getArray("lower"))[1].getAsInteger() == INT64_MIN &&
+            object->getArray("upper"),
+        "the last legal depth and signed extrema must round-trip");
+  loop.upper = ir.combine<mlir::arith::AddIOp>(loop.upper, loop.step);
+  check(batchLoopText(loop) == "null" &&
+            batchLoopJSON(loop).getAsNull().has_value(),
+        "a depth refusal must not expose a partial loop");
+  // A small SSA diamond can still overflow the v3 expansion budget.
+  loop.upper = input;
+  for (unsigned i = 0; i < 20; ++i)
+    loop.upper = ir.combine<mlir::arith::AddIOp>(loop.upper, loop.upper);
+  check(batchLoopText(loop) == "null", "charge expanded uses of shared SSA");
+}
+
 int main() {
   mlir::MLIRContext context;
+  checkLoopWire(context);
   std::optional<BatchFacts> vv;
   {
     auto storage = std::make_shared<BatchProjection>(&context);
@@ -110,6 +139,9 @@ int main() {
         "joint writes require the same projection");
   auto staleLoop = vv->loops().front();
   staleLoop.projection = owner;
+  auto stale = batchLoopJSON(staleLoop);
+  check(stale.getAsObject()->get("lower")->getAsNull().has_value(),
+        "foreign loop values cannot be serialized as proof");
   check(!BatchFacts::createChecked({}, {staleLoop}, owner),
         "updating the owner cannot rebind old bounds");
   auto emptyLoop = batchLoopJSON({});
