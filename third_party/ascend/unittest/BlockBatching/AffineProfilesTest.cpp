@@ -14,6 +14,16 @@ namespace arith = mlir::arith;
 using Profile = BatchAffineForm::Profile;
 
 static void checkCoefficients(BatchProjection &ir) {
+  auto iv = ir.input(K::Induction, 3);
+  mlir::DenseMap<Value, int64_t> origins{{iv, -3}};
+  unsigned budget = 3;
+  auto mapped = BatchAffineForm::project(ir, iv, budget, kAddressLeaves,
+                                         Profile::Parameter, 0, &origins);
+  assert(mapped && mapped->offset.is(-3) && !budget);
+  assert(mapped->lookup({K::Induction, 3, 0}).is(1));
+  budget = 2;
+  assert(!BatchAffineForm::project(ir, iv, budget, kAddressLeaves,
+                                   Profile::Parameter, 0, &origins));
   auto arg = ir.input(K::Argument, 7, 32);
   BatchAffineForm form;
   form.columns.emplace_back(0, arg);

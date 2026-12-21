@@ -11,8 +11,10 @@
 namespace mlir::triton::cfg {
 namespace {
 using Forms = DenseMap<Value, std::optional<BatchAffineForm>>;
-const BatchAffineForm *lookup(const BatchProjection &ir, Forms &forms, Value e,
-                              BatchAffineForm::Profile profile) {
+const BatchAffineForm *
+lookup(const BatchProjection &ir, Forms &forms, Value e,
+       BatchAffineForm::Profile profile,
+       const DenseMap<Value, int64_t> *origins = nullptr) {
   auto [it, fresh] = forms.try_emplace(e);
   if (fresh) {
     bool address = profile == BatchAffineForm::Profile::Parameter;
@@ -21,7 +23,7 @@ const BatchAffineForm *lookup(const BatchProjection &ir, Forms &forms, Value e,
         ir, e, budget,
         address ? ArrayRef<BatchInput::Kind>(kAddressLeaves)
                 : ArrayRef<BatchInput::Kind>(kBatchLoopLeaves),
-        profile);
+        profile, 0, origins);
   }
   return it->second ? &*it->second : nullptr;
 }
@@ -67,6 +69,7 @@ struct LayoutProof {
   BatchLayoutPlan &plan;
   const BatchFacts::Access &fact;
   int64_t factor;
+  const DenseMap<Value, int64_t> &origins;
   BatchProjection &ir = *plan.projection;
   unsigned fused = 0;
   bool multiAxisProven = false, canLowerMasks = true;
@@ -259,8 +262,8 @@ struct LayoutProof {
       return "MULTI_AXIS_PROVENANCE_UNPROVEN";
     // Reject selected-axis splits before cancellation, independently of the
     // shared mathematical decomposition.
-    auto *address =
-        lookup(ir, addresses, offset, BatchAffineForm::Profile::Parameter);
+    auto *address = lookup(ir, addresses, offset,
+                           BatchAffineForm::Profile::Parameter, &origins);
     // A coupled column tail with an unproved parameterized pitch cannot
     // safely fall back to a full-tile read/select/write.
     if (!address && !leadingAxes(plan.localAxes) && offsetUses.parameter)
@@ -294,11 +297,22 @@ BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts)
   using Geometry =
       std::tuple<Value, Value, ArrayRef<int64_t>, unsigned, ArrayRef<unsigned>>;
   DenseMap<Geometry, unsigned> first;
+  // Constant translations cannot change program or split provenance.
+  // Keep the explicit SSA path for moving masks and dynamic loop bounds.
   IRMapping logical;
+  for (const auto &loop : facts.loops()) {
+    auto start = literal(loop.lower);
+    if (!start || !loop.bits) {
+      origins.clear();
+      break;
+    }
+    origins[ir.input(K::Induction, loop.id, loop.bits)] = *start;
+  }
   for (const auto &fact : facts.accesses()) {
     for (unsigned id : llvm::reverse(fact.loopIDs))
       bindBatchLogicalAxis(*facts.findLoop(id), logical);
-    Value offset = ir.remap(fact.byteOffset, logical);
+    Value offset =
+        origins.empty() ? ir.remap(fact.byteOffset, logical) : fact.byteOffset;
     Value mask = ir.remap(fact.mask, logical);
     auto [entry, fresh] = clauses.try_emplace(mask);
     if (fresh)
@@ -323,7 +337,7 @@ SmallVector<BatchAccessLayout, 0> BatchLayoutPlanner::plan(int axis,
       plan.projection = &ir;
       plan.gridAxis = axis;
       plan.shape = input.fact.shape;
-      LayoutProof proof{plan, input.fact, factor};
+      LayoutProof proof{plan, input.fact, factor, origins};
       plan.reason =
           !input.fact.loopIDs.empty() && !input.offset
               ? "LOOP_ORIGIN_UNPROVEN"

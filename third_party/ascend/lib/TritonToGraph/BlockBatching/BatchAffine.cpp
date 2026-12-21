@@ -33,7 +33,8 @@ std::optional<BatchCoefficient> BatchCoefficient::divide(int64_t d) const {
 std::optional<BatchAffineForm>
 BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
                          ArrayRef<BatchInput::Kind> leaves, Profile profile,
-                         unsigned rank) {
+                         unsigned rank,
+                         const DenseMap<Value, int64_t> *origins) {
   using K = BatchInput;
   const bool coordinates = profile == Profile::Coordinates;
   const bool parameter = profile == Profile::Parameter;
@@ -101,7 +102,19 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
       if (split && extent <= 0)
         return {};
       auto it = dims.try_emplace(Key{kind, id, split ? extent : 0}, a).first;
-      return Term{getAffineDimExpr(it - dims.begin(), ctx), 1, true, false};
+      AffineExpr dim = getAffineDimExpr(it - dims.begin(), ctx);
+      if (origins && kind == K::Induction && origins->contains(a)) {
+        // Substitute lower + IV at this leaf. Charge the same addition and
+        // literal as the explicit remap, including a zero lower bound.
+        if (budget < 2)
+          return {};
+        budget -= 2;
+        auto lower = literal(origins->lookup(a));
+        if (lower.bound >= INT64_MAX)
+          return {};
+        return Term{dim + lower.value, 1 + lower.bound, true, false};
+      }
+      return Term{dim, 1, true, false};
     }
     auto operand = [&](unsigned i) { return sourceOperand(op->getOperand(i)); };
     if (isa<arith::ExtSIOp>(op))
