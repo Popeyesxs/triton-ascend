@@ -74,10 +74,14 @@ BatchIntegerFacts BatchProjection::integerFacts(Value v) const {
     if (x.range && y.range)
       out.range = infer(iface, *x.range, *y.range);
     if (x.constant && y.constant) {
-      if (out.range && out.range->first == out.range->second)
-        out.constant = out.range->first;
-      else if (auto r = infer(iface, {*x.constant, *x.constant},
-                              {*y.constant, *y.constant}))
+      // Reuse the range even when it proved overflow. Casts can leave
+      // a known constant outside a useful interval.
+      if (x.range == Interval{*x.constant, *x.constant} &&
+          y.range == Interval{*y.constant, *y.constant}) {
+        if (out.range)
+          out.constant = out.range->first;
+      } else if (auto r = infer(iface, {*x.constant, *x.constant},
+                                {*y.constant, *y.constant}))
         out.constant = r->first;
     }
     if (!isa<arith::MulIOp>(op))
@@ -85,10 +89,8 @@ BatchIntegerFacts BatchProjection::integerFacts(Value v) const {
     else if (llvm::MulOverflow(x.divisor, y.divisor, out.divisor))
       out.divisor = std::max(x.divisor, y.divisor);
   }
-  if (out.constant && *out.constant != INT64_MIN)
-    out.divisor = std::abs(*out.constant);
-  else if (out.constant)
-    out.divisor = 1;
+  if (out.constant)
+    out.divisor = *out.constant == INT64_MIN ? 1 : std::abs(*out.constant);
   return integers[v] = out;
 }
 

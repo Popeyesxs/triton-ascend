@@ -386,9 +386,9 @@ struct AccessAnalysis {
       return byteSummary(op->getOperand(i), depth + 1);
     };
     ByteSummary s;
-    APInt n;
     if (!op || !op->getNumOperands()) {
       s.cost = 1;
+      APInt n;
       if (matchPattern(v, m_ConstantInt(&n)))
         s.zeros = n.countTrailingZeros();
     } else if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op)) {
@@ -443,8 +443,13 @@ struct AccessAnalysis {
       }
       if (!isa<arith::AddIOp, arith::SubIOp>(op))
         return {};
-      auto child = [&](Value operand) {
-        auto summary = byteSummary(operand, depth + 1);
+      // Keep the original SSA summary for the selected byte step. A short
+      // provenance walk may still need a full, step-relative alignment proof.
+      ByteSummary steps[2];
+      auto child = [&](unsigned i) {
+        Value operand = op->getOperand(i);
+        auto &summary = steps[i];
+        summary = byteSummary(operand, depth + 1);
         if (summary.cost && (!axes || charge(summary.cost)))
           return Match{};
         if (axes || operand.hasOneUse())
@@ -455,23 +460,21 @@ struct AccessAnalysis {
         return memo.try_emplace(key, self(self, operand, {}, depth + 1))
             .first->second;
       };
-      auto lhs = child(op->getOperand(0));
-      auto rhs = child(op->getOperand(1));
+      auto lhs = child(0);
+      auto rhs = child(1);
       if (axes && lhs.base && rhs.base)
         fail(v, "MERGED_POINTER_ROOTS");
       bool subtract = isa<arith::SubIOp>(op);
       if (bool(lhs.base) == bool(rhs.base) || (rhs.base && subtract))
         return {};
-      Value delta = op->getOperand(lhs.base ? 1 : 0);
+      unsigned index = lhs.base ? 1 : 0;
+      Value delta = op->getOperand(index);
       auto &path = lhs.base ? lhs : rhs;
       if (axes)
         path.proof.shift(ir, evaluate(delta, projection), subtract);
       if (path.bytes) {
-        auto summary = byteSummary(delta, depth + 1);
-        // The alignment depth limit is relative to each byte step.
-        if (!summary.cost)
-          summary = byteSummary(delta, 0);
-        if (summary.zeros < llvm::Log2_32(path.bytes))
+        auto step = steps[index].cost ? steps[index] : byteSummary(delta, 0);
+        if (step.zeros < llvm::Log2_32(path.bytes))
           path.bytes = 0;
       }
       path.byteOffsets.emplace_back(delta, subtract);

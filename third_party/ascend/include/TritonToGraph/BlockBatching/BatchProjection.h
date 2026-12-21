@@ -123,9 +123,8 @@ inline Value sourceOperand(Value v) {
 }
 inline std::optional<int64_t> literal(Value v) {
   APInt n;
-  if (v && matchPattern(v, m_ConstantInt(&n)))
-    return n.getSExtValue();
-  return {};
+  return v && matchPattern(v, m_ConstantInt(&n)) ? n.trySExtValue()
+                                                 : std::nullopt;
 }
 } // namespace mlir::triton::cfg
 #endif
