@@ -208,10 +208,20 @@ int main() {
   assert(ir.constant(1, 1) == ir.constant(-1, 1));
   assert(ir.constant(-1, 32) == ir.constant(UINT32_MAX, 32));
   assert(ir.constant(-1, 32) != ir.constant(-1, 64));
-  assert(!ir.uses(ir.constant(1, 1)).upper);
-  assert(ir.uses(ir.constant(1, 32)).upper);
+  assert(ir.uses(ir.constant(1, 1)).booleanOp);
+  assert(!ir.uses(ir.constant(1, 32)).booleanOp);
   auto arg = ir.input(K::Argument, 1, 32);
   auto pid = ir.input(K::Program, 0, 32);
+  auto compare = [&](arith::CmpIPredicate pred) {
+    return ir.make<arith::CmpIOp>(pred, pid, arg);
+  };
+  auto slt = compare(arith::CmpIPredicate::slt);
+  auto ult = compare(arith::CmpIPredicate::ult);
+  assert(!ir.uses(slt).unsignedLessThan && ir.uses(slt).booleanOp);
+  assert(ir.uses(ir.make<arith::AndIOp>(ult, slt)).unsignedLessThan);
+  assert(!ir.uses(ir.castWidth(arg, 64)).zeroExtendOrTruncate);
+  assert(ir.uses(ir.castWidth(arg, 64, false)).zeroExtendOrTruncate);
+  assert(ir.uses(ir.castWidth(pid, 16)).zeroExtendOrTruncate);
   auto ordered = ir.make<arith::AddIOp>(pid, arg);
   assert(ordered == ir.make<arith::AddIOp>(pid, arg));
   assert(ordered != ir.make<arith::AddIOp>(arg, pid));

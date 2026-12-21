@@ -192,10 +192,18 @@ const char *planElementLayout(const BatchFacts::Access &fact,
     plan.symbolicBridge = Bridge::Proven;
   }
   plan.linearMemoryView = simple;
-  if (simple && ir.uses(plan.upper).upper &&
+  // The view can replay signed predicates and scalar bounds, but cannot
+  // yet reproduce narrowing or zero extension in the 64-bit lane domain.
+  auto canLower = [](const BatchUses &u) {
+    return !u.unknown && !u.induction && !u.zeroExtendOrTruncate &&
+           !u.unsignedLessThan;
+  };
+  auto upper = ir.uses(plan.upper);
+  if (simple && canLower(upper) && !upper.booleanOp && !upper.coordinates &&
+      !upper.programs && !upper.splits &&
       llvm::all_of(plan.residualMasks, [&](Value mask) {
         auto u = ir.uses(mask);
-        return u.predicate && !u.usesProgram(plan.gridAxis);
+        return canLower(u) && !u.usesProgram(plan.gridAxis);
       })) {
     plan.targetShape.assign(fact.shape.begin() + (plan.localAxes.size() - 1),
                             fact.shape.end());

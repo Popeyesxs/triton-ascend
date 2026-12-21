@@ -12,8 +12,9 @@ void BatchUses::merge(const BatchUses &o) {
   parameter |= o.parameter;
   induction |= o.induction;
   unknown |= o.unknown;
-  upper &= o.upper;
-  predicate &= o.predicate;
+  booleanOp |= o.booleanOp;
+  unsignedLessThan |= o.unsignedLessThan;
+  zeroExtendOrTruncate |= o.zeroExtendOrTruncate;
 }
 
 Value BatchProjection::input(BatchInput::Kind kind, int64_t id, unsigned bits,
@@ -26,11 +27,9 @@ Value BatchProjection::input(BatchInput::Kind kind, int64_t id, unsigned bits,
       block.addArgument(builder.getIntegerType(bits), builder.getUnknownLoc());
   auto &u = occurrences[v];
   using K = BatchInput;
-  u.upper = kind == K::Argument || kind == K::Grid;
   u.unknown = kind == K::Unknown;
   u.parameter = kind == K::Argument;
   u.induction = kind == K::Induction;
-  u.predicate = !u.unknown && !u.induction;
   assert(
       (kind == K::Argument || kind == K::Induction || (id >= 0 && id < 32)) &&
       "invalid projected axis");
@@ -57,10 +56,10 @@ Value BatchProjection::record(Operation *op) {
     use.group = use.coordinates;
   if (isa<arith::ExtUIOp, arith::TruncIOp>(op) &&
       !op->hasAttr("batch.implicit"))
-    use.upper = use.predicate = false;
+    use.zeroExtendOrTruncate = true;
   if (auto cmp = dyn_cast<arith::CmpIOp>(op))
-    use.predicate &= cmp.getPredicate() != arith::CmpIPredicate::ult;
-  use.upper &= !result.getType().isInteger(1);
+    use.unsignedLessThan |= cmp.getPredicate() == arith::CmpIPredicate::ult;
+  use.booleanOp |= result.getType().isInteger(1);
   return result;
 }
 

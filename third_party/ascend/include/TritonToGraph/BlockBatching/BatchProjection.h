@@ -36,7 +36,9 @@ struct BatchUses {
   // Empty means no range. Zero means mixed groups or a bare coordinate.
   std::optional<unsigned> group;
   bool parameter = false, induction = false, unknown = false;
-  bool upper = true, predicate = true;
+  // Record syntax, never a decision about a particular layout strategy.
+  bool booleanOp = false, unsignedLessThan = false,
+       zeroExtendOrTruncate = false;
   bool usesProgram(unsigned axis) const {
     return (programs | splits) & (1u << axis);
   }
