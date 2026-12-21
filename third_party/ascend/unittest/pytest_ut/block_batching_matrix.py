@@ -40,7 +40,7 @@ def cases():
 def replay(directory, output):
     api = ascend.passes.ttir
     for (name, text), axis, factor, policy in product(cases(), (-1, 0, 1, 2), (1, 2, 3, 4, 8, 64, 65),
-                                                       ("analyze", "semantic_only", "auto")):
+                                                      ("analyze", "semantic_only", "auto")):
         module = parse(directory, text)
         assert module.verify()
         before = str(module)
