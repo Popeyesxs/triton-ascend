@@ -2,35 +2,10 @@
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_FACTS_JSON_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_FACTS_JSON_H
 #include "TritonToGraph/BlockBatching/BatchFacts.h"
-#include "TritonToGraph/BlockBatching/BatchPlan.h"
+#include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "llvm/Support/JSON.h"
 
-// Serialization is separate from the fact data structures.
-//
-// This JSON is the compile-time/runtime contract. Eligibility can depend on
-// actual pointers and shapes that are unavailable during compilation, so the
-// compiler passes those conditions to the runtime. backend/compiler.py decodes
-// the JSON; RuntimeGuard in backend/block_batching_guard.py uses launch
-// arguments to evaluate access intervals. Overlap involving a write reports
-// WRITE_ALIAS and selects the unbatched baseline. Preserve this wire format.
-//
-// Only reporting code includes this header. The fact and legality layers use
-// owned MLIR scalar projections without depending on JSON.
 namespace mlir::triton::cfg {
-
-struct BatchRewriteReport;
-// Only the rewrite transaction can emit an executable contract, after
-// verifying the finalized IR. Standalone analysis has no publication API.
-class BatchGuardWriter {
-  friend class BatchRewrite;
-  // A missing outcome describes a decline. A verified schedule may have
-  // an empty outcome, for instance when it groups loop iterations.
-  static void
-  encodeGuard(BatchRewriteReport &report, const BatchFacts &facts,
-              const BatchEffects &effects, int axis, int64_t factor,
-              const BatchMatrixContract &matrix, const BatchPlan *plan,
-              std::optional<ArrayRef<BatchLayoutResult>> verified = {});
-};
 std::string batchEffectsText(const BatchFacts &facts);
 std::string batchLoopText(const BatchLoopFact &loop);
 

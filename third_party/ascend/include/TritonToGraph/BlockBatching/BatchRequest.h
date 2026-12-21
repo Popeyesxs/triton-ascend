@@ -51,6 +51,25 @@ struct BatchRewriteReport : BatchAnalysisReport {
   int selectedAxis = -1;
   int64_t laneWidth = 1;
 };
+class BatchFacts;
+class BatchPlan;
+struct BatchEffects;
+struct BatchMatrixContract;
+struct BatchLayoutResult;
+// Only the rewrite transaction can emit an executable contract, after
+// verifying the finalized IR. Standalone analysis has no publication API.
+class BatchGuardWriter {
+  friend class BatchRewrite;
+  friend std::string batchEffectsText(const BatchFacts &);
+  // A missing outcome describes a decline. A verified schedule may have
+  // an empty outcome, for instance when it groups loop iterations.
+  static void
+  encodeGuard(BatchRewriteReport &report, const BatchFacts &facts,
+              const BatchEffects *effects, int axis, int64_t factor,
+              const BatchMatrixContract &matrix, const BatchPlan *plan,
+              std::optional<ArrayRef<BatchLayoutResult>> verified = {});
+};
+
 BatchDiagnostic snapshotBatchDiagnostic(Operation *op, llvm::StringRef stage,
                                         llvm::StringRef reason);
 void applyBatchDiagnostic(BatchAnalysisReport &report,

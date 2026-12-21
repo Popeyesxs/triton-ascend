@@ -1,9 +1,10 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
-#include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
+#include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/IR/Verifier.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/Support/JSON.h"
 namespace mlir::triton::cfg {
 static constexpr llvm::StringLiteral effectID = "__vv_effect_id";
 static bool matchesBatchMemoryPolicy(Operation *op,
@@ -27,6 +28,77 @@ LogicalResult BatchRewrite::verifyEffects(ArrayRef<Operation *> effects) {
       op->setAttr(effectID, Builder(op->getContext()).getI64IntegerAttr(id));
   }
   return success();
+}
+
+std::string BatchRewrite::computationJSON() const {
+  std::string result;
+  llvm::raw_string_ostream out(result);
+  llvm::json::OStream s(out);
+  auto numbers = [&](StringRef key, const auto &values) {
+    s.attributeArray(key, [&] {
+      for (auto n : values)
+        s.value(n);
+    });
+  };
+  s.objectBegin();
+  s.attributeArray("aggregations", [&] {
+    for (auto [id, a] : llvm::enumerate(*aggregations)) {
+      s.objectBegin();
+      s.attribute("arity", a.inputs.size());
+      if (a.valid())
+        s.attribute("axis_extent", a.type.getDimSize(a.axis));
+      s.attribute("conditional_depth", a.branches);
+      numbers("direct_input_aggregations", a.inputs);
+      if (a.valid()) {
+        s.attribute("domain", !a.scan ? "original_program_reduction"
+                              : hasBatchIndependentScanDomain(a.type, a.axis)
+                                  ? "independent_row_scan"
+                                  : "unsupported_multidimensional_scan");
+        auto nonUnit = [](int64_t n) { return n != 1; };
+        auto shape = a.type.getShape();
+        std::optional<unsigned> axis;
+        if (nonUnit(shape[a.axis]))
+          axis = llvm::count_if(shape.take_front(a.axis), nonUnit);
+        s.attribute("effective_axis", axis);
+        numbers("effective_shape", llvm::make_filter_range(shape, nonUnit));
+      } else
+        s.attribute("domain", "unproven");
+      s.attribute("id", id);
+      s.attribute("kind", a.scan ? "scan" : "reduce");
+      if (a.valid())
+        s.attribute("lifted_axis",
+                    a.axis + (a.targets.empty() || a.targets.front().prefix));
+      s.attribute("loop_depth", a.loops);
+      if (!a.targets.empty()) {
+        s.attributeBegin("mapped_operations");
+        s.arrayBegin();
+        for (auto [target, type, prefix] : a.targets) {
+          s.objectBegin();
+          s.attribute("axis", a.axis + prefix);
+          s.attribute("batch_prefix", prefix);
+          s.attribute("id", target);
+          numbers("shape", type.getShape());
+          s.objectEnd();
+        }
+        s.arrayEnd();
+        s.attributeEnd();
+      }
+      if (a.valid()) {
+        s.attribute("original_axis", a.axis);
+        numbers("original_shape", a.type.getShape());
+      }
+      s.objectEnd();
+    }
+  });
+  s.attribute("lane_policy", "separate_original_domains");
+  if (!computationSchedule.empty())
+    s.attribute("schedule", computationSchedule);
+  s.attribute("scope", "normalized_original_program");
+  if (!computationSchedule.empty())
+    s.attribute("stage", "semantic_ttir_before_memory_views");
+  s.attribute("version", computationSchedule.empty() ? 1 : 2);
+  s.objectEnd();
+  return result;
 }
 
 // Finalization checks the candidate in its own sandbox. Do not accept a
@@ -101,7 +173,7 @@ BatchRewrite::publish(BatchSchedule emitted,
   }
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");
-  BatchGuardWriter::encodeGuard(report, plan->facts(), plan->effects(),
+  BatchGuardWriter::encodeGuard(report, plan->facts(), &plan->effects(),
                                 plan->axis(), plan->factor(), matrix,
                                 plan.get(), layouts);
   report.status = "REWRITTEN";

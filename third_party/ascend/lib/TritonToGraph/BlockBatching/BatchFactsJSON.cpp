@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
-#include "TritonToGraph/BlockBatching/BatchRequest.h"
+#include "TritonToGraph/BlockBatching/BatchPlan.h"
 #include "llvm/Support/JSON.h"
 
 namespace mlir::triton::cfg {
@@ -187,10 +187,13 @@ void writeMatrix(Stream &s, const BatchMatrixContract &matrix,
     });
 }
 
-void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
-                  const BatchEffects *effects, int axis, int64_t factor,
-                  const BatchMatrixContract &matrix, const BatchPlan *candidate,
-                  std::optional<ArrayRef<BatchLayoutResult>> verified) {
+} // namespace
+
+void BatchGuardWriter::encodeGuard(
+    BatchRewriteReport &report, const BatchFacts &facts,
+    const BatchEffects *effects, int axis, int64_t factor,
+    const BatchMatrixContract &matrix, const BatchPlan *candidate,
+    std::optional<ArrayRef<BatchLayoutResult>> verified) {
   Proof proof{&facts.projection()};
   std::string guard, layout;
   llvm::raw_string_ostream guardOS(guard), layoutOS(layout);
@@ -198,6 +201,7 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
   Fragment checks;
   Stream &c = checks.out;
   bool hasLayout = candidate && !candidate->layouts().empty();
+  bool hasChecks = false;
   const BatchLayoutResult pending;
   auto outcome = [&](unsigned id) -> const BatchLayoutResult & {
     return verified && hasLayout ? (*verified)[id] : pending;
@@ -238,6 +242,7 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
       proof.emit(stride.out, slot.elementStride);
       layoutRow(l, slot, outcome(id), stride);
       if (const auto &view = outcome(id).projection) {
+        hasChecks = true;
         c.objectBegin();
         c.attribute("access_id", id);
         c.attribute("axis", candidate->axis());
@@ -263,7 +268,7 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
     g.attribute("axis", axis);
     writeMatrix(g, matrix, report);
     g.attribute("factor", factor);
-    if (checks.text != "[]")
+    if (hasChecks)
       checks.write(g, "layout_checks");
     if (verified && candidate->preservesGrid())
       g.attributeObject("loop_schedule", [&] {
@@ -301,26 +306,19 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
   }
   g.attribute("version", effects ? 3 : 2);
   g.objectEnd();
+  if (!proof.remaining && !effects)
+    report.guardJSON = "null";
   if (proof.remaining) {
     report.guardJSON = std::move(guard);
     if (verified || hasLayout)
       report.layoutJSON = std::move(layout);
   }
 }
-} // namespace
 
 std::string batchEffectsText(const BatchFacts &facts) {
   BatchRewriteReport report;
-  writeReports(report, facts, nullptr, 0, 0, {}, nullptr, {});
-  return report.guardJSON.empty() ? "null" : std::move(report.guardJSON);
-}
-
-void BatchGuardWriter::encodeGuard(
-    BatchRewriteReport &report, const BatchFacts &facts,
-    const BatchEffects &effects, int axis, int64_t factor,
-    const BatchMatrixContract &matrix, const BatchPlan *plan,
-    std::optional<ArrayRef<BatchLayoutResult>> verified) {
-  writeReports(report, facts, &effects, axis, factor, matrix, plan, verified);
+  BatchGuardWriter::encodeGuard(report, facts, nullptr, 0, 0, {}, nullptr);
+  return std::move(report.guardJSON);
 }
 
 std::string batchLoopText(const BatchLoopFact &loop) {
