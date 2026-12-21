@@ -12,35 +12,21 @@
 
 namespace mlir::triton::cfg {
 namespace {
-const BatchOpDescriptor descriptors[] = {
+constexpr BatchOpDescriptor descriptors[] = {
 #define BATCH_OP(name, spec, model, attrs, inactive, enabled)                  \
   {name,                                                                       \
    #spec[0],                                                                   \
    BatchModel::model,                                                          \
    BatchAttributePolicy::attrs,                                                \
    BatchInactivePolicy::inactive,                                              \
-   enabled},
+   enabled,                                                                    \
+   #model,                                                                     \
+   #attrs,                                                                     \
+   #inactive},
 #include "TritonToGraph/BlockBatching/BatchOps.def"
 #undef BATCH_OP
 };
 static_assert(std::size(descriptors) == 185);
-
-// Derive the public spellings from the same catalog without storing strings
-// in every hot descriptor. An out-of-bounds policy fails constant evaluation.
-constexpr auto policyNames = [] {
-  struct {
-    StringRef model[unsigned(BatchModel::Rejected) + 1];
-    StringRef attributes[unsigned(BatchAttributePolicy::Dot) + 1];
-    StringRef inactive[unsigned(BatchInactivePolicy::FloatToInt) + 1];
-  } names{};
-#define BATCH_OP(name, spec, m, a, i, enabled)                                 \
-  names.model[unsigned(BatchModel::m)] = #m;                                   \
-  names.attributes[unsigned(BatchAttributePolicy::a)] = #a;                    \
-  names.inactive[unsigned(BatchInactivePolicy::i)] = #i;
-#include "TritonToGraph/BlockBatching/BatchOps.def"
-#undef BATCH_OP
-  return names;
-}();
 
 // Discardable attributes are not in the ODS table. Keep only the explicit
 // compatibility spelling and the legacy default fast-math check on cmpi.
@@ -79,15 +65,6 @@ const BatchOpDescriptor *lookupBatchOp(llvm::StringRef name) {
     return map;
   }();
   return index.lookup(name);
-}
-llvm::StringRef getBatchModelName(BatchModel model) {
-  return policyNames.model[unsigned(model)];
-}
-llvm::StringRef getBatchAttributePolicyName(BatchAttributePolicy policy) {
-  return policyNames.attributes[unsigned(policy)];
-}
-llvm::StringRef getBatchInactivePolicyName(BatchInactivePolicy policy) {
-  return policyNames.inactive[unsigned(policy)];
 }
 LogicalResult verifyBatchAttributes(Operation *op,
                                     const BatchOpDescriptor &descriptor) {

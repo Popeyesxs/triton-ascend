@@ -10,7 +10,7 @@
 
 namespace mlir::triton::cfg {
 inline constexpr unsigned kBatchImplementationVersion = 65;
-enum class BatchModel {
+enum class BatchModel : uint8_t {
   Domain,
   Constant,
   Elementwise,
@@ -25,7 +25,7 @@ enum class BatchModel {
   Deferred,
   Rejected
 };
-enum class BatchAttributePolicy {
+enum class BatchAttributePolicy : uint8_t {
   None,
   Constant,
   Axis,
@@ -42,7 +42,7 @@ enum class BatchAttributePolicy {
   External,
   Dot
 };
-enum class BatchInactivePolicy {
+enum class BatchInactivePolicy : uint8_t {
   Preserve,
   IEEE,
   Zero,
@@ -58,13 +58,13 @@ struct BatchOpDescriptor {
   BatchAttributePolicy attributes;
   BatchInactivePolicy inactiveInputs;
   bool implemented;
+  // The public catalog uses the original spellings, without indexing a
+  // second table by the underlying values of these enums.
+  const char *modelName, *attributePolicyName, *inactivePolicyName;
 };
 
 llvm::ArrayRef<BatchOpDescriptor> getBatchOpRegistry();
 const BatchOpDescriptor *lookupBatchOp(llvm::StringRef name);
-llvm::StringRef getBatchModelName(BatchModel model);
-llvm::StringRef getBatchAttributePolicyName(BatchAttributePolicy policy);
-llvm::StringRef getBatchInactivePolicyName(BatchInactivePolicy policy);
 LogicalResult verifyBatchAttributes(Operation *op,
                                     const BatchOpDescriptor &descriptor);
 } // namespace mlir::triton::cfg

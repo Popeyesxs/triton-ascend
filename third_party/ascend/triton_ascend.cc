@@ -143,15 +143,9 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
           descriptor.implemented
               ? "supported"
               : (descriptor.specLevel == 'R' ? "rejected" : "deferred");
-      row["model"] =
-          mlir::triton::cfg::getBatchModelName(descriptor.model).str();
-      row["attribute_policy"] =
-          mlir::triton::cfg::getBatchAttributePolicyName(descriptor.attributes)
-              .str();
-      row["inactive_input_policy"] =
-          mlir::triton::cfg::getBatchInactivePolicyName(
-              descriptor.inactiveInputs)
-              .str();
+      row["model"] = descriptor.modelName;
+      row["attribute_policy"] = descriptor.attributePolicyName;
+      row["inactive_input_policy"] = descriptor.inactivePolicyName;
       row["implementation_version"] =
           mlir::triton::cfg::kBatchImplementationVersion;
       row["type_scope"] =
