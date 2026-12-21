@@ -5,9 +5,16 @@
 
 namespace mlir::triton::cfg {
 namespace {
-using llvm::json::Array;
 using llvm::json::Object;
 using Stream = llvm::json::OStream;
+
+template <typename Range>
+void numbers(Stream &s, StringRef key, const Range &values) {
+  s.attributeArray(key, [&] {
+    for (auto n : values)
+      s.value(n);
+  });
+}
 
 // Charge expanded uses, not distinct SSA definitions. A failed write still
 // balances the stream, but cannot authorize publishing either report.
@@ -106,16 +113,16 @@ void layoutRow(Stream &s, const BatchAccessLayout &slot,
                             ? "direct_pointwise"
                             : "ordered_view");
   s.attribute("control_flow_independent", slot.controlFlowIndependent);
-  s.attribute("effective_shape", Array(effectiveShape));
+  numbers(s, "effective_shape", effectiveShape);
   s.attributeBegin("element_stride");
   s.rawValue(stride);
   s.attributeEnd();
   s.attribute("expected_memory_form",
               rewritten ? "strided_block_candidate" : "semantic");
-  s.attribute("local_axes", Array(plan.localAxes));
+  numbers(s, "local_axes", plan.localAxes);
   s.attribute("mask_class", masks[plan.maskClass]);
   s.attribute("origin", plan.origin);
-  s.attribute("original_shape", Array(plan.shape));
+  numbers(s, "original_shape", plan.shape);
   s.attribute("proof_scope", rewritten ? "original_and_layout_runtime_guard"
                                        : "existing_guard_no_wrap");
   s.attribute("reason", refused ? outcome.refusal : plan.reason);
@@ -143,7 +150,6 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
   Stream g(guardOS), l(layoutOS), c(checkOS);
   bool hasLayout = candidate && !candidate->layouts().empty();
   bool hasChecks = false;
-  Array obligations;
   const BatchLayoutResult pending;
   l.objectBegin();
   l.attributeBegin("accesses");
@@ -175,8 +181,9 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
       proof.field(g, "offset", joint.offset ? joint.offset : fact.byteOffset);
       proof.checks(g, "pointer_checks", fact.pointerChecks);
       g.attribute("root", fact.root);
-      g.attribute("shape",
-                  joint.width ? Array{joint.width} : Array(fact.shape));
+      numbers(g, "shape",
+              joint.width ? ArrayRef<int64_t>(joint.width)
+                          : ArrayRef<int64_t>(fact.shape));
       g.attribute("volatile", fact.isVolatile);
       g.attribute("write", fact.write);
       g.objectEnd();
@@ -199,25 +206,11 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
           proof.checks(c, "pointer_checks", {view->byteBase, view->byteOffset});
           c.attributeArray("positive", [&] { c.rawValue(stride); });
           c.attribute("root", fact.root);
-          c.attribute("shape", Array(slot.geometry->targetShape));
+          numbers(c, "shape", slot.geometry->targetShape);
           c.attribute("version", 1);
           c.objectEnd();
         }
       }
-      if (!effects)
-        continue;
-      bool uniform = effects->invariantLoads[id];
-      bool checkBytes = fact.write || fact.isVolatile ||
-                        fact.normalizedPointer || uniform || outcome.projection;
-      auto rule = fact.deviceAddress ? "ReplicateEffect"
-                  : fact.isVolatile  ? "PreserveVolatile"
-                  : uniform          ? "ShareInvariantLoad"
-                  : fact.write       ? "SupportedEffect"
-                                     : "ReplicateEffect";
-      obligations.push_back(Object{
-          {"access_id", id},
-          {"rule", rule},
-          {"proof", checkBytes ? "byte_domain" : "lane_correspondence"}});
     }
   });
   l.arrayEnd();
@@ -250,10 +243,29 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
         g.attribute("version", 1);
       });
     g.attribute("memory_policy", "disjoint_or_terminal_store");
-    g.attribute("obligations", std::move(obligations));
+    g.attributeArray("obligations", [&] {
+      for (auto [id, fact] : llvm::enumerate(facts.accesses())) {
+        const auto &outcome = verified && hasLayout ? (*verified)[id] : pending;
+        bool uniform = effects->invariantLoads[id];
+        bool checkBytes = fact.write || fact.isVolatile ||
+                          fact.normalizedPointer || uniform ||
+                          outcome.projection;
+        auto rule = fact.deviceAddress ? "ReplicateEffect"
+                    : fact.isVolatile  ? "PreserveVolatile"
+                    : uniform          ? "ShareInvariantLoad"
+                    : fact.write       ? "SupportedEffect"
+                                       : "ReplicateEffect";
+        g.objectBegin();
+        g.attribute("access_id", id);
+        g.attribute("proof",
+                    checkBytes ? "byte_domain" : "lane_correspondence");
+        g.attribute("rule", rule);
+        g.objectEnd();
+      }
+    });
     g.attribute("plan_kind", "unified");
     g.attribute("semantic_contract_version", 4);
-    g.attribute("terminal_read_ids", Array(effects->terminalReads));
+    numbers(g, "terminal_read_ids", effects->terminalReads);
   }
   g.attribute("version", effects ? 3 : 2);
   g.objectEnd();
