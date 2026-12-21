@@ -165,7 +165,9 @@ BatchRewrite::Result BatchRewrite::reject(StringRef reason) {
   return std::move(report);
 }
 
-BatchRewrite::Result BatchRewrite::run() {
+BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
+                                                    bool commit) {
+  diagnosticOp = source.getOperation();
   if (!request.isValid())
     return failure();
   if (request.factor == 1) {
@@ -180,6 +182,11 @@ BatchRewrite::Result BatchRewrite::run() {
   if (request.cv && !llvm::isPowerOf2_64(request.factor))
     return reject("CV_FACTOR_REQUIRES_POWER_OF_TWO");
 
+  // Request-only declines need no private IR. After this point every edit
+  // targets the sandbox and only a verified rewrite can replace the source.
+  sandbox = source.clone();
+  module = sandbox.get();
+  diagnosticOp = module.getOperation();
   // Matrix operand dimensions have a separate layout contract.
   request.semanticOnly |= request.cv;
   unsigned indexBits = getBatchIndexBitWidth(module);
@@ -187,15 +194,20 @@ BatchRewrite::Result BatchRewrite::run() {
   auto result = reason.empty() ? analyze(indexBits) : reject(reason);
   // Keep the original description on declines. Successful VV plans add the
   // actual generated domains before this single serialization.
-  if (succeeded(result) && aggregations && result->computationJSON.empty())
+  if (failed(result))
+    return failure();
+  if (aggregations && result->computationJSON.empty())
     result->computationJSON = llvm::formatv("{0}", computationJSON()).str();
-  if (succeeded(result) && result->status == "REJECTED") {
+  if (result->status == "REJECTED") {
     if (result->guardJSON.empty() && workspace.facts)
       result->guardJSON =
           llvm::formatv("{0}", batchEffectsJSON(*workspace.facts)).str();
     if (plan && (plan->strategy() == BatchStrategy::VectorLanes ||
                  plan->strategy() == BatchStrategy::MatrixBatch))
       result->layoutJSON = serializeBatchLayouts(plan->layouts());
+  } else if (commit && result->status == "REWRITTEN") {
+    source->setAttrs(module->getAttrs());
+    source.getBodyRegion().takeBody(module.getBodyRegion());
   }
   return result;
 }
@@ -691,29 +703,13 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
   return publish(BatchSchedule::ProgramLanes, layoutResults);
 }
 
-namespace {
-// Both entry points rewrite a private sandbox; they differ only in whether
-// a successful result is committed.
-FailureOr<BatchRewriteReport>
-rewriteInSandbox(ModuleOp module, BatchRequest request, bool commit) {
-  OwningOpRef<ModuleOp> sandbox(module.clone());
-  auto result = BatchRewrite(sandbox.get(), request).run();
-  if (commit && succeeded(result) && result->status == "REWRITTEN") {
-    ModuleOp candidate = sandbox.get();
-    module->setAttrs(candidate->getAttrs());
-    module.getBodyRegion().takeBody(candidate.getBodyRegion());
-  }
-  return result;
-}
-} // namespace
-
 FailureOr<BatchRewriteReport> rewriteBlockBatching(ModuleOp module,
                                                    BatchRequest request) {
-  return rewriteInSandbox(module, request, /*commit=*/true);
+  return BatchRewrite(request).rewriteInSandbox(module, /*commit=*/true);
 }
 
 FailureOr<BatchRewriteReport> probeBlockBatching(ModuleOp module,
                                                  BatchRequest request) {
-  return rewriteInSandbox(module, request, /*commit=*/false);
+  return BatchRewrite(request).rewriteInSandbox(module, /*commit=*/false);
 }
 } // namespace mlir::triton::cfg

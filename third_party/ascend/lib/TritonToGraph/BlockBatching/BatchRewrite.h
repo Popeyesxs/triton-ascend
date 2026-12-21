@@ -30,12 +30,12 @@ struct MatrixLanes {
 class BatchRewrite {
 public:
   using Result = FailureOr<BatchRewriteReport>;
-  BatchRewrite(ModuleOp module, BatchRequest request)
-      : module(module), request(request), diagnosticOp(module.getOperation()),
-        axis(request.axis) {}
-  Result run();
+  explicit BatchRewrite(BatchRequest request)
+      : request(request), axis(request.axis) {}
+  Result rewriteInSandbox(ModuleOp source, bool commit);
 
 private:
+  OwningOpRef<ModuleOp> sandbox;
   ModuleOp module;
   BatchRequest request;
   BatchRewriteWorkspace workspace;

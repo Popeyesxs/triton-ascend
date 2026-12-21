@@ -45,6 +45,18 @@ def test_native_rewrite_request_validation(tmp_path, options, reason):
     assert str(module) == before
 
 
+def test_native_request_only_outcomes_preserve_input(tmp_path):
+    ttir = ascend.passes.ttir
+    module = parse(tmp_path, 'module {}')
+    before = str(module)
+    for call in (ttir.analyze_block_batching, ttir.rewrite_block_batching):
+        assert call(module, 1, 0)['compile_status'] == 'DISABLED'
+    assert ttir.analyze_block_batching(module, 65, 0)['reason'] == 'EXPECTED_SINGLE_PUBLIC_ENTRY'
+    assert ttir.rewrite_block_batching(module, 65, 0)['reason'] == 'FACTOR_EXCEEDS_LANE_CAPACITY'
+    assert ttir.rewrite_block_batching(module, 3, 0, cv=True)['reason'] == 'CV_FACTOR_REQUIRES_POWER_OF_TWO'
+    assert str(module) == before
+
+
 # Normalized computation domains
 
 
