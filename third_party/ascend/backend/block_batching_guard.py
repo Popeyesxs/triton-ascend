@@ -407,7 +407,7 @@ class ByteDomain(_Expressions):
         if splits is None:
             cache[key] = splits = self._scan_splits(access, loops, projected)
         full = [*grid, *self.shape, *counts]
-        for axis, divisor in sorted(splits.items()):
+        for axis, divisor in splits:
             if grid[axis] % divisor:
                 raise GuardFailure("NON_RECTANGULAR_PROGRAM_SPLIT")
             self.program_splits[axis] = (divisor, len(full))
@@ -416,7 +416,7 @@ class ByteDomain(_Expressions):
         if projected:
             # Only PID counts change. Grid leaves and loop bounds retain original extents.
             axis, factor = access["axis"], access["factor"]
-            if axis in splits:
+            if axis in self.program_splits:
                 raise GuardFailure("INVALID_LAYOUT_PROGRAM_SPLIT")
             full[axis] = (grid[axis] + factor - 1) // factor
         self.full = tuple(full)
@@ -427,6 +427,8 @@ class ByteDomain(_Expressions):
         if projected:
             checks = access["positive"] + access["checks"] + checks
         pending = [access.get("offset"), access.get("mask"), *checks, *loop_bounds]
+        if isinstance(self.arguments, _BoundArguments) and len(pending) <= self.arguments.splits.free_roots:
+            return ()
         pending.reverse()
         splits = {}
         budget = 1024
@@ -449,7 +451,7 @@ class ByteDomain(_Expressions):
             for operand in reversed(node):
                 if isinstance(operand, list):
                     pending.append(operand)
-        return splits
+        return tuple(sorted(splits.items()))
 
     def coordinate(self, node):
         name = node[0]
@@ -1039,7 +1041,12 @@ def validate_plan_binding(guard):
         return False
 
 
-def copy_report(root, dependencies=None):
+class _ProgramSplits(dict):
+    # Above this many roots the expanded traversal may still hit its budget.
+    __slots__ = ("free_roots", )
+
+
+def copy_report(root, dependencies=None, *, splits=None):
     """Keep public containers independent. Only a private proof interns operands."""
     from copy import deepcopy
     if type(root) not in (list, dict):
@@ -1056,6 +1063,7 @@ def copy_report(root, dependencies=None):
             parent[index] = memo[id(value)] = pool.setdefault(key, node)
             continue
         if id(value) in memo:
+            splits = None  # Shared or cyclic input may expand a child more than once.
             parent[index] = memo[id(value)]
             continue
         parent[index] = memo[id(value)] = node = value.copy()
@@ -1063,6 +1071,8 @@ def copy_report(root, dependencies=None):
             if dependencies is not None and node and type(node[0]) is str:
                 if node[0] == "arg" and len(node) >= 2 and type(node[1]) is int and node[1] >= 0:
                     dependencies.add(node[1])
+                elif node[0] in ("pid_div", "pid_rem"):
+                    splits = None
                 pending.append((value, parent, index, True))
             items = enumerate(value)
         else:
@@ -1076,6 +1086,10 @@ def copy_report(root, dependencies=None):
                 node[k] = deepcopy(child, memo)
                 if dependencies is not None:
                     dependencies.add(None)  # Legacy tuples may hide reads outside the JSON traversal.
+    if splits is not None and dependencies is not None:
+        # In an unshared JSON tree each non-root visit consumes a distinct
+        # original list. Count before interning, including unused metadata.
+        splits.free_roots = 1024 - len(memo)
     return result[0]
 
 
@@ -1100,7 +1114,9 @@ class RuntimeGuard:
     def __init__(self, guard, factor):
         from functools import lru_cache
         dependencies = set()
-        specification = copy_report(guard, dependencies)
+        splits = _ProgramSplits()
+        splits.free_roots = 0
+        specification = copy_report(guard, dependencies, splits=splits)
         self._roots = {
             a["root"]
             for a in specification["accesses"]
@@ -1112,7 +1128,6 @@ class RuntimeGuard:
             return
         self._direct = None
         self._indices = indices = tuple(sorted(dependencies | self._roots))
-        splits = {}
 
         @lru_cache(maxsize=64)
         def prove(values, grid):

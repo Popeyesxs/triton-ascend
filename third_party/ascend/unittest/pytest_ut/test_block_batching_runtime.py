@@ -1126,3 +1126,28 @@ def test_invalid_native_guard_is_never_signed(field, value):
         reports.admit_batch_rewrite(report, opt, "auto", "source")
     assert (error.value.kind, error.value.stage) == ("InvalidArtifact", "ttir")
     assert 'plan_fingerprint' not in report['guard']
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_split_scan_accounts_for_expansion_before_skipping_opaque_masks(version):
+    access = dict(root=0, bytes=4, write=False, offset=['const', 0, 32], mask=None, shape=[], pointer_checks=[],
+                  loops=[], volatile=False, device_address=False)
+    spec = _guard_spec(version, [access])
+    args, grid = [4096], (5, 1, 1)
+
+    def check(mask, reason):
+        access['mask'] = mask
+        expected = reason == 'PROVEN_AT_RUNTIME', reason
+        direct = guard_module.check_guard(spec, args, grid, 2)
+        assert direct == guard_module.RuntimeGuard(spec, 2)(args, grid) == expected
+
+    # Ignoring an unknown predicate in the interval does not waive the
+    # separate budget or divisibility check on its nested operands.
+    check(['unknown', ['pid_div', 0, 4, 32]], 'NON_RECTANGULAR_PROGRAM_SPLIT')
+    shared = ['unknown']
+    for _ in range(9):
+        shared = ['unknown', shared, shared]
+    check(shared, 'PROVEN_AT_RUNTIME')  # 1 offset and 1023 predicate visits
+    check(['unknown', shared], 'ANALYSIS_BUDGET_EXCEEDED')
+    check(['unknown', *[[] for _ in range(1022)]], 'PROVEN_AT_RUNTIME')
+    check(['unknown', *[[] for _ in range(1023)]], 'ANALYSIS_BUDGET_EXCEEDED')
