@@ -14,7 +14,6 @@ namespace mlir::triton::cfg {
 // Only the proven packed matrix path needs lane-specific address changes.
 struct MatrixLanes {
   BatchRewriteWorkspace &workspace;
-  llvm::DenseMap<Operation *, int64_t> periods{};
 
   Value pointerRecurrence(Value argument, Value initial, Value yielded,
                           scf::ForOp loop, IRRewriter &r) const;

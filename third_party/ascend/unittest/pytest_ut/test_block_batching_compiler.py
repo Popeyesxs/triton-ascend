@@ -62,6 +62,8 @@ def _shared_accumulator_ir(direction, initializer):
     source = source.replace('%limit: i32)', '%limit: i32, %init: !tt.ptr<f32>)')
     if direction == 'batch':
         source = source.replace('%bp = tt.addptr %yp, %boff', '%bp = tt.addptr %yp, %coff')
+    if initializer == 'zero':
+        return source
     if initializer == 'same_operand':
         # The unchanged matrix input and the widened accumulator share one SSA value.
         inputs = '%a, %zero, %zero' if direction == 'm' else '%zero, %b, %zero'
@@ -962,3 +964,23 @@ def test_collect_normalizes_only_safe_reduction_reshapes(tmp_path, kind, extra, 
         assert json.loads(report["computation_json"])["aggregations"][0]["lifted_axis"] == 1
     else:
         assert report["compile_status"] == "REJECTED" and str(module) == before
+
+
+@pytest.mark.parametrize("opcode", ["divsi", "remsi"])
+@pytest.mark.parametrize("pid,period,accepted", [("x", 4, True), ("x", 3, False), ("x", None, False), ("y", 3, True)])
+def test_cv_split_period_is_checked_even_outside_the_address(tmp_path, opcode, pid, period, accepted):
+    # Keep the split out of the pointer. A dynamic period must still prevent
+    # a discontinuous group on the chosen axis, independent of the byte proof.
+    text = _shared_accumulator_ir('batch', 'zero').replace('tt.store %cp, %dot, %mask', 'tt.store %cp, %dot')
+    divisor = '%limit' if period is None else '%period'
+    setup = '' if period is None else f'%period = arith.constant {period} : i32\n    '
+    setup += f'%query = tt.get_program_id {pid} : i32\n    %split = arith.{opcode} %query, {divisor} : i32\n    '
+    module = parse(tmp_path, text.replace('%base =', setup + '%base ='))
+    before = str(module)
+    report = dict(ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, True))
+    assert module.verify()
+    if accepted:
+        assert report['compile_status'] == 'REWRITTEN' and report['cv_lowering'] == 'rank3_masked_batch_v1'
+    else:
+        assert report['reason'] == 'CV_BATCH_QUOTIENT_GROUP_CROSSES_PERIOD'
+        assert str(module) == before

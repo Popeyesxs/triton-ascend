@@ -355,6 +355,10 @@ std::string BatchRewrite::validateOp(Operation &op, unsigned indexBits) {
         isa<triton::PointerType>(
             getElementTypeOrSelf(op.getResult(0).getType())))
       return "UNSUPPORTED_POINTER_BITCAST";
+  if (isa<arith::DivSIOp, arith::RemSIOp>(op))
+    if (auto pid = op.getOperand(0).getDefiningOp<triton::GetProgramIdOp>())
+      workspace.programSplits[&op] = {static_cast<int>(pid.getAxis()),
+                                      literal(op.getOperand(1)).value_or(0)};
   if (isa<triton::GetProgramIdOp, triton::GetNumProgramsOp>(op)) {
     auto pid = dyn_cast<triton::GetProgramIdOp>(op);
     unsigned dim = static_cast<unsigned>(

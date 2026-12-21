@@ -25,6 +25,7 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   EXPECT_FALSE(workspace.aggregation(source));
   EXPECT_FALSE(workspace.sourceFact(op));
   workspace.recordLoop(op, 0);
+  workspace.programSplits[op] = {2, 16};
   workspace.recordAccess(op);
   EXPECT_EQ(workspace.loopID(op), 0u);
   EXPECT_TRUE(workspace.validSourceMapping(1));
@@ -39,6 +40,7 @@ TEST(BatchRewriteWorkspaceTest, MissingAndExpiredBindings) {
   EXPECT_FALSE(workspace.validSourceMapping(2));
   EXPECT_FALSE(workspace.sourceFact(op));
   workspace.invalidateSource();
+  EXPECT_TRUE(workspace.programSplits.empty());
   workspace.recordAccess(nullptr);
   EXPECT_FALSE(workspace.validSourceMapping(1));
   workspace.invalidateSource();

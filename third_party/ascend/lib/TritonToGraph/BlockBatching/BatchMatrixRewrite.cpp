@@ -20,13 +20,6 @@
 
 namespace mlir::triton::cfg {
 namespace {
-bool isSelectedProgramDivision(Operation *op, int axis) {
-  if (!isa<arith::DivSIOp, arith::RemSIOp>(op))
-    return false;
-  auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
-  return pid && static_cast<int>(pid.getAxis()) == axis;
-}
-
 auto coordinateProjection(const BatchProjection &ir, Value expr, unsigned rank,
                           unsigned &budget) {
   return BatchAffineForm::project(ir, expr, budget, kAddressLeaves,
@@ -547,10 +540,11 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
     MatrixLanes matrix{workspace};
     std::optional<llvm::json::Object> batchContract;
     bool batchMatmul = request.cvBatchMatmul.value_or(false);
+    auto splits = llvm::make_filter_range(
+        workspace.programSplits,
+        [&](const auto &entry) { return entry.second.axis == axis; });
     if (!request.cvBatchMatmul.has_value() && !cvControlFlow &&
-        !report.structuredMasks && llvm::none_of(validated, [&](Operation *op) {
-          return isSelectedProgramDivision(op, axis);
-        })) {
+        !report.structuredMasks && splits.empty()) {
       // Reuse the existing coordinate/footprint proof. Other shapes retain
       // their previous lowering without a second analysis or rewrite.
       batchContract = cvMaskContract(dots, workspace);
@@ -569,19 +563,11 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
       // A group that crosses a quotient period needs a discontinuous lane
       // address. The consumer's per-lane assembly before batch MMA is not
       // validated for this path; retain the transactional lane fallback.
-      for (Operation *op : validated) {
-        if (!isSelectedProgramDivision(op, axis))
-          continue;
-        auto constant = op->getOperand(1).getDefiningOp<arith::ConstantOp>();
-        auto period = constant ? dyn_cast<IntegerAttr>(constant.getValue())
-                               : IntegerAttr{};
-        if (!period || !period.getType().isInteger(32) ||
-            period.getInt() <= 0 || period.getInt() % request.factor) {
+      for (const auto &[op, split] : splits)
+        if (split.period <= 0 || split.period % request.factor) {
           diagnosticOp = op;
           return reject("CV_BATCH_QUOTIENT_GROUP_CROSSES_PERIOD");
         }
-        matrix.periods[op] = period.getInt();
-      }
       for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
         auto &ir = workspace.facts->projection();
         if (ir.uses(fact.mask).usesProgram(axis) ||

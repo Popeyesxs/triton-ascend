@@ -252,17 +252,12 @@ struct AccessAnalysis {
         return fail(value, "INVALID_INDEX_AXIS_MAP");
       return ir.range(range.getStart(), axes[0]);
     }
-    if (isa<arith::DivSIOp, arith::RemSIOp>(op)) {
-      auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
-      // Original program IDs are nonnegative. The runtime proof splits
-      // p = quotient * divisor + remainder only for complete rectangles.
-      // General signed division, nested quotients and tensor divisors stay
-      // outside the affine access model.
-      if (auto amount = literal(op->getOperand(1));
-          pid && bitWidth == 32 && amount && *amount > 0)
-        return ir.input(isa<arith::DivSIOp>(op) ? K::Quotient : K::Remainder,
-                        static_cast<int64_t>(pid.getAxis()), 32, *amount);
-    }
+    // Program IDs are nonnegative. The runtime checks the original grid
+    // is a complete rectangle before using quotient and remainder axes.
+    if (auto split = workspace.programSplits.lookup(op);
+        split.period > 0 && bitWidth == 32)
+      return ir.input(isa<arith::DivSIOp>(op) ? K::Quotient : K::Remainder,
+                      split.axis, 32, split.period);
     if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::IndexCastOp,
             arith::IndexCastUIOp>(op)) {
       Value input = op->getOperand(0);

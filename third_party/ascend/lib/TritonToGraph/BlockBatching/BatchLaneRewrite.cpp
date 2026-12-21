@@ -398,8 +398,10 @@ private:
         return success();
       }
     Operation *replacement = nullptr;
-    if (int64_t period = matrix ? matrix->periods.lookup(op) : 0)
-      replacement = matrix->division(op, period, folded, lane, rewriter);
+    if (auto split = matrix ? workspace.programSplits.lookup(op)
+                            : BatchRewriteWorkspace::ProgramSplit{};
+        split.axis == axis)
+      replacement = matrix->division(op, split.period, folded, lane, rewriter);
     else if (auto cast = dyn_cast<triton::IntToPtrOp>(op)) {
       if (failed(emitPointer(cast, var, replacement)))
         return failure();

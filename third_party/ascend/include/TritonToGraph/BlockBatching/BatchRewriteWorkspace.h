@@ -5,6 +5,7 @@
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallBitVector.h"
 namespace mlir::triton::cfg {
 class BatchRewriteWorkspace {
@@ -21,6 +22,13 @@ public:
   std::shared_ptr<const BatchFacts> facts;
   SmallVector<Operation *> semanticAccesses, aggregations;
   llvm::DenseMap<Value, BatchPointerPlan> integerAddresses;
+  // Only direct signed divisions of an original pid. A dynamic or invalid
+  // divisor is still a split and must not opt a matrix path into fusion.
+  struct ProgramSplit {
+    int axis = -1;
+    int64_t period = 0;
+  };
+  llvm::SmallMapVector<Operation *, ProgramSplit, 4> programSplits;
   void recordSource(Operation *op);
   ArrayRef<Value> combinerCaptures(Operation *op);
   // Scalar prefix of lanes entering the current program-loop iteration, before
@@ -78,6 +86,7 @@ public:
     aggregations.clear();
     captures.clear();
     integerAddresses.clear();
+    programSplits.clear();
     sourceIDs.clear();
     loopIDs.clear();
     variation.clear();
