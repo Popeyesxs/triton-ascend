@@ -5,7 +5,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
-#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include <memory>
 #include <optional>
@@ -108,6 +108,15 @@ public:
   Value castWidth(Value v, unsigned width, bool sign = true,
                   bool implicit = false);
   Value range(int64_t start, Value coordinate);
+  // Only for prevalidated two-input integer operations. Do not inherit
+  // tensor metadata or overflow flags from the source operation.
+  Value binary(OperationName name, Value a, Value b, unsigned bits) {
+    OperationState state(builder.getUnknownLoc(), name);
+    state.addOperands(
+        {castWidth(a, bits, true, true), castWidth(b, bits, true, true)});
+    state.addTypes(builder.getIntegerType(bits));
+    return record(builder.create(state));
+  }
   Value remap(Value v, IRMapping &mapping);
   template <class Op> Value combine(Value a, Value b, unsigned bits = 64) {
     if (!a || !b)

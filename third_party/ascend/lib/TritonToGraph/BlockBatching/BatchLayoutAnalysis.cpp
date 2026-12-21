@@ -10,67 +10,56 @@
 #include <utility>
 namespace mlir::triton::cfg {
 namespace {
-using Forms = DenseMap<Value, std::optional<BatchAffineForm>>;
-const BatchAffineForm *
-lookup(const BatchProjection &ir, Forms &forms, Value e,
-       BatchAffineForm::Profile profile,
-       const DenseMap<Value, int64_t> *origins = nullptr) {
-  auto [it, fresh] = forms.try_emplace(e);
-  if (fresh) {
-    bool address = profile == BatchAffineForm::Profile::Parameter;
-    unsigned budget = address ? 512 : 256;
-    it->second = BatchAffineForm::project(
-        ir, e, budget,
-        address ? ArrayRef<BatchInput::Kind>(kAddressLeaves)
-                : ArrayRef<BatchInput::Kind>(kBatchLoopLeaves),
-        profile, 0, origins);
-  }
-  return it->second ? &*it->second : nullptr;
-}
-using E = Value;
+using Form = BatchAffineForm;
 using K = BatchInput;
 using Key = BatchAffineForm::Key;
 using Bridge = BatchLayoutPlan::Bridge;
 bool leadingAxes(ArrayRef<int64_t> axes) {
   return llvm::equal(axes, llvm::seq<int64_t>(0, axes.size()));
 }
-// Block-pointer boundary checks include x >= 0, represented by -1 < x.
-// Program ids and local coordinates are nonnegative. Remove this predicate
-// from layout matching only when exact affine algebra proves it redundant.
-// The original access mask and its no-wrap guard remain unchanged; arbitrary
-// scalar parameters, induction variables and negative origins are not proven.
-bool redundantNonnegativeBound(const BatchProjection &ir, Forms &directions,
-                               E predicate) {
-  auto cmp = predicate.getDefiningOp<arith::CmpIOp>();
-  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
-      literal(cmp.getLhs()) != -1)
-    return false;
-  auto uses = ir.uses(cmp.getRhs());
-  if (uses.induction || uses.parameter)
-    return false;
-  auto *form =
-      lookup(ir, directions, cmp.getRhs(), BatchAffineForm::Profile::Integer);
-  return form && form->offset.constant >= 0 &&
-         llvm::all_of(form->terms, [](const auto &term) {
-           return term.coefficient.constant >= 0;
-         });
+} // namespace
+
+const Form *BatchLayoutPlanner::form(Value v, bool address) {
+  auto [it, fresh] = (address ? addresses : directions).try_emplace(v);
+  if (fresh) {
+    unsigned budget = address ? 512 : 256;
+    it->second = address ? Form::project(ir, v, budget, kAddressLeaves,
+                                         Form::Profile::Parameter, 0, &origins)
+                         : Form::project(ir, v, budget, kBatchLoopLeaves,
+                                         Form::Profile::Integer);
+  }
+  return it->second ? &*it->second : nullptr;
 }
-void conjuncts(const BatchProjection &ir, Forms &directions, E mask,
-               SmallVectorImpl<E> &out) {
+
+void BatchLayoutPlanner::conjuncts(Value mask, SmallVectorImpl<Value> &out) {
   if (!mask)
     return;
   if (auto both = mask.getDefiningOp<arith::AndIOp>()) {
-    conjuncts(ir, directions, both.getLhs(), out);
-    conjuncts(ir, directions, both.getRhs(), out);
-  } else if (!redundantNonnegativeBound(ir, directions, mask))
-    out.push_back(mask);
+    for (Value operand : both->getOperands())
+      conjuncts(operand, out);
+    return;
+  }
+  // Ignore -1 < x for direction matching only. Original width and mask
+  // remain in the guard, including parameters and moving inductions.
+  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+  if (cmp && cmp.getPredicate() == arith::CmpIPredicate::slt &&
+      literal(cmp.getLhs()) == -1) {
+    auto uses = ir.uses(cmp.getRhs());
+    auto *rhs = uses.induction || uses.parameter ? nullptr : form(cmp.getRhs());
+    if (rhs && rhs->offset.constant >= 0 &&
+        llvm::all_of(rhs->terms,
+                     [](const auto &t) { return t.coefficient.constant >= 0; }))
+      return;
+  }
+  out.push_back(mask);
 }
-struct LayoutProof {
+
+struct BatchLayoutPlanner::LayoutProof {
+  BatchLayoutPlanner &planner;
   BatchLayoutPlan &plan;
   const BatchFacts::Access &fact;
   int64_t factor;
-  const DenseMap<Value, int64_t> &origins;
-  BatchProjection &ir = *plan.projection;
+  BatchProjection &ir = planner.ir;
   unsigned fused = 0;
   bool multiAxisProven = false, canLowerMasks = true;
 
@@ -84,15 +73,14 @@ struct LayoutProof {
   // A bound on a coordinate, before byte scaling, associates that coordinate's
   // local projections with the selected program direction. It excludes all
   // other program directions, even if their strides happen to be equal.
-  const BatchAffineForm *bindProgramDirection(Forms &directions, E predicate) {
+  const Form *bindProgramDirection(Value predicate) {
     auto cmp = predicate.getDefiningOp<arith::CmpIOp>();
     if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt)
       return nullptr;
     auto upper = ir.uses(cmp.getRhs());
     if (upper.coordinates || upper.programs)
       return nullptr;
-    auto *form =
-        lookup(ir, directions, cmp.getLhs(), BatchAffineForm::Profile::Integer);
+    auto *form = planner.form(cmp.getLhs());
     if (!form)
       return nullptr;
     int64_t extent = 1;
@@ -132,18 +120,19 @@ struct LayoutProof {
 
   // Only after the direction and stride checks can byte coefficients become
   // element offsets. Preserve the reason, action and partial proof on refusal.
-  const char *planElementLayout(const BatchAffineForm &address,
+  const char *planElementLayout(const Form &address,
                                 const BatchCoefficient &byteStride,
                                 int64_t total) {
     plan.maskClass = BatchLayoutPlan::LinearPrefix;
     auto origin = address.offset.divide(fact.bytes);
-    auto stride = byteStride.divide(fact.bytes);
-    if (!origin || !stride)
+    if (origin)
+      plan.stride = byteStride.divide(fact.bytes);
+    if (!plan.stride)
       return "NON_ELEMENT_ALIGNED_LAYOUT";
-    plan.elements.columns = address.columns;
-    plan.elements.offset = std::move(*origin);
-    plan.stride = std::move(stride);
-    plan.symbolic = address.symbolic();
+    auto &elements = plan.elements;
+    elements.columns = address.columns;
+    elements.offset = std::move(*origin);
+    plan.symbolic = !address.columns.empty();
     bool leading = leadingAxes(plan.localAxes);
     bool column = fact.shape.size() == 2 && plan.localAxes.front() == 1;
     // A rank-one tile can have a separate, uniform grid row origin.
@@ -167,7 +156,7 @@ struct LayoutProof {
     };
     __int128 maxCoordinate = (__int128(INT32_MAX) + factor) * plan.tileExtent;
     __int128 magnitude = maxCoordinate * plan.stride->constant +
-                         magnitudeOf(plan.elements.offset.constant);
+                         magnitudeOf(elements.offset.constant);
     bool simple = (leading || column) && fact.shape.size() <= 3;
     // BatchInput order fixes the ABI order, then axis and divisor.
     for (const auto &[key, input, coefficient] : address.terms) {
@@ -189,9 +178,9 @@ struct LayoutProof {
       plan.symbolic |= division;
       magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
       if (kind == K::Induction)
-        plan.loopUnitsMatch &= plan.elements.offset.is(0) &&
+        plan.loopUnitsMatch &= elements.offset.is(0) &&
                                (plan.stride->is(1) || *scaled == *plan.stride);
-      plan.elements.terms.push_back({key, input, std::move(*scaled)});
+      elements.terms.push_back({key, input, std::move(*scaled)});
     }
     __int128 maxIndex = maxCoordinate + plan.origin;
     if ((!plan.symbolic && magnitude * fact.bytes > INT64_MAX) ||
@@ -215,18 +204,18 @@ struct LayoutProof {
                          : "PROVEN_DIRECTION_AND_STRIDE_CHAIN";
   }
 
-  const char *planAccess(Forms &directions, Forms &addresses, E offset, E mask,
-                         ArrayRef<E> predicates) {
-    const int axis = plan.gridAxis;
-    unsigned bit = 1u << axis;
-    auto offsetUses = ir.uses(offset);
+  const char *planAccess(const Input &input) {
+    if (!fact.loopIDs.empty() && !input.offset)
+      return "LOOP_ORIGIN_UNPROVEN";
+    unsigned bit = 1u << plan.gridAxis;
+    auto offsetUses = ir.uses(input.offset);
     // Keep occurrence order and count. A repeated selected-axis bound still
     // defeats the proof, even if both predicates share one projected Value.
-    const BatchAffineForm *direction = nullptr;
-    auto maskUses = ir.uses(mask);
+    const Form *direction = nullptr;
+    auto maskUses = ir.uses(input.mask);
     bool invalid = maskUses.unknown;
     unsigned residualAxes = 0;
-    for (Value predicate : predicates) {
+    for (Value predicate : planner.clauses.find(input.mask)->second) {
       auto uses = ir.uses(predicate);
       if (!(uses.programs & bit)) {
         residualAxes |= uses.coordinates;
@@ -235,7 +224,7 @@ struct LayoutProof {
       } else if (direction)
         invalid = true;
       else {
-        direction = bindProgramDirection(directions, predicate);
+        direction = bindProgramDirection(predicate);
         invalid |= !direction;
       }
     }
@@ -259,8 +248,7 @@ struct LayoutProof {
       return "MULTI_AXIS_PROVENANCE_UNPROVEN";
     // Reject selected-axis splits before cancellation, independently of the
     // shared mathematical decomposition.
-    auto *address = lookup(ir, addresses, offset,
-                           BatchAffineForm::Profile::Parameter, &origins);
+    auto *address = planner.form(input.offset, true);
     // A coupled column tail with an unproved parameterized pitch cannot
     // safely fall back to a full-tile read/select/write.
     if (!address && !leadingAxes(plan.localAxes) && offsetUses.parameter)
@@ -285,7 +273,6 @@ struct LayoutProof {
     return planElementLayout(*address, stride, total);
   }
 };
-} // namespace
 
 BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts)
     : ir(facts.projection()) {
@@ -306,14 +293,15 @@ BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts)
     origins[ir.input(K::Induction, loop.id, loop.bits)] = *start;
   }
   for (const auto &fact : facts.accesses()) {
-    for (unsigned id : llvm::reverse(fact.loopIDs))
-      bindBatchLogicalAxis(*facts.findLoop(id), logical);
+    if (fact.mask || origins.empty())
+      for (unsigned id : llvm::reverse(fact.loopIDs))
+        bindBatchLogicalAxis(*facts.findLoop(id), logical);
     Value offset =
         origins.empty() ? ir.remap(fact.byteOffset, logical) : fact.byteOffset;
     Value mask = ir.remap(fact.mask, logical);
     auto [entry, fresh] = clauses.try_emplace(mask);
     if (fresh)
-      conjuncts(ir, directions, mask, entry->second);
+      conjuncts(mask, entry->second);
     Geometry key{offset, mask, fact.shape, fact.bytes, fact.loopIDs};
     unsigned owner = first.try_emplace(key, inputs.size()).first->second;
     inputs.push_back({fact, offset, mask, owner});
@@ -328,20 +316,15 @@ SmallVector<BatchAccessLayout, 0> BatchLayoutPlanner::plan(int axis,
     slot.accessID = id;
     if (id != input.first) {
       slot.geometry = plans[input.first].geometry;
-    } else {
-      auto geometry = std::make_shared<BatchLayoutPlan>();
-      auto &plan = *geometry;
-      plan.projection = &ir;
-      plan.gridAxis = axis;
-      plan.shape = input.fact.shape;
-      LayoutProof proof{plan, input.fact, factor, origins};
-      plan.reason =
-          !input.fact.loopIDs.empty() && !input.offset
-              ? "LOOP_ORIGIN_UNPROVEN"
-              : proof.planAccess(directions, addresses, input.offset,
-                                 input.mask, clauses.find(input.mask)->second);
-      slot.geometry = std::move(geometry);
+      continue;
     }
+    auto plan = std::make_shared<BatchLayoutPlan>();
+    plan->projection = &ir;
+    plan->gridAxis = axis;
+    plan->shape = input.fact.shape;
+    plan->reason =
+        LayoutProof{*this, *plan, input.fact, factor}.planAccess(input);
+    slot.geometry = std::move(plan);
   }
   return plans;
 }

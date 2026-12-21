@@ -7,6 +7,9 @@
 namespace mlir::triton::cfg {
 // Prepare once per source. Axis selection only consumes immutable facts.
 class BatchLayoutPlanner {
+  struct LayoutProof;
+  const BatchAffineForm *form(Value v, bool address = false);
+  void conjuncts(Value mask, SmallVectorImpl<Value> &out);
   struct Input {
     const BatchFacts::Access &fact;
     Value offset, mask;

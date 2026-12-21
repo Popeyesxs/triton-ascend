@@ -11,7 +11,6 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MathExtras.h"
@@ -122,12 +121,9 @@ struct AccessAnalysis {
   Operation *operation = nullptr;
 
   bool spend(Value value) {
-    if (!reason.empty())
-      return false;
-    if (charge(1))
-      return true;
-    fail(value, "ANALYSIS_BUDGET_EXCEEDED");
-    return false;
+    if (reason.empty() && !charge(1))
+      fail(value, "ANALYSIS_BUDGET_EXCEEDED");
+    return reason.empty();
   }
   Value fail(Value value, llvm::StringLiteral why) {
     if (reason.empty()) {
@@ -145,9 +141,9 @@ struct AccessAnalysis {
   }
   unsigned bits(Value value) {
     Type type = getElementTypeOrSelf(value);
-    if (auto integer = dyn_cast<IntegerType>(type))
-      return integer.getWidth();
-    return type.isIndex() ? indexBits : 0;
+    return isa<IntegerType>(type) ? type.getIntOrFloatBitWidth()
+           : type.isIndex()       ? indexBits
+                                  : 0;
   }
   std::optional<Axes> sourceAxes(Operation *op, const Axes &axes) {
     if (isa<triton::SplatOp>(op))
@@ -240,31 +236,26 @@ struct AccessAnalysis {
     Operation *op = value.getDefiningOp();
     // A normalization can replace a sandbox value. Only borrow equivalent
     // scalar definitions, with no attributes that can change replay.
-    if (raw && (!raw.getDefiningOp() || raw.getType() != value.getType() ||
-                !raw.getDefiningOp()->getRawDictionaryAttrs().empty() ||
-                !OperationEquivalence::isEquivalentTo(
-                    raw.getDefiningOp(), op,
-                    OperationEquivalence::ignoreValueEquivalence, nullptr,
-                    OperationEquivalence::IgnoreLocations)))
+    auto *source = raw ? raw.getDefiningOp() : nullptr;
+    using Eq = OperationEquivalence;
+    if (!source || !source->getRawDictionaryAttrs().empty() ||
+        !Eq::isEquivalentTo(source, op, Eq::ignoreValueEquivalence, nullptr,
+                            Eq::IgnoreLocations))
       raw = {};
     if (auto n = literal(value))
       return ir.constant(*n, bitWidth,
                          raw && scalarBits(raw) == bitWidth ? raw : Value{});
     if (op->getNumOperands() == 1)
-      if (auto mapped = sourceAxes(op, axes)) {
-        if (depth)
-          ++*depth;
-        return evaluate(op->getOperand(0), *mapped, depth);
-      }
+      if (auto mapped = sourceAxes(op, axes))
+        return evaluate(op->getOperand(0), *mapped,
+                        depth ? std::optional(*depth + 1) : depth);
     if (depth)
       return readMask(op, axes, *depth);
-    if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
-      return ir.input(K::Program, static_cast<int64_t>(pid.getAxis()), 32, 0,
-                      raw);
-    } else if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op)) {
-      return ir.input(K::Grid, static_cast<int64_t>(grid.getAxis()), 32, 0,
-                      raw);
-    } else if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
+    if (auto pid = dyn_cast<triton::GetProgramIdOp>(op))
+      return ir.input(K::Program, int(pid.getAxis()), 32, 0, raw);
+    if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op))
+      return ir.input(K::Grid, int(grid.getAxis()), 32, 0, raw);
+    if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
       if (axes.size() != 1)
         return fail(value, "INVALID_INDEX_AXIS_MAP");
       return ir.range(range.getStart(), axes[0]);
@@ -283,31 +274,22 @@ struct AccessAnalysis {
       return ir.castWidth(evaluate(input, axes), bitWidth,
                           !isa<arith::ExtUIOp, arith::IndexCastUIOp>(op));
     }
-    auto unsupported = [&] {
+    bool limit = scalarBounds && !isa<RankedTensorType>(value.getType()) &&
+                 isa<arith::MinSIOp, arith::MaxSIOp>(op);
+    if (!limit && !isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op))
       return allowDeviceAddress ? ir.input(K::Unknown, 0, bitWidth)
                                 : fail(value, "UNSUPPORTED_ADDRESS_EXPRESSION");
-    };
-    // Rebuild only the typed arithmetic, dropping tensor metadata and flags.
-    // Preserve the source width, operand order and each no-wrap obligation.
-    return llvm::TypeSwitch<Operation *, Value>(op)
-        .Case<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp,
-              arith::MaxSIOp>([&](auto binary) {
-          if (isa<arith::MinSIOp, arith::MaxSIOp>(op) &&
-              (!scalarBounds || isa<RankedTensorType>(value.getType())))
-            return unsupported();
-          Value lhs = evaluate(binary.getLhs(), axes);
-          Value rhs = evaluate(binary.getRhs(), axes);
-          if (raw && raw.getDefiningOp()->getOperand(0) == lhs &&
-              raw.getDefiningOp()->getOperand(1) == rhs) {
-            auto flags = dyn_cast<arith::ArithIntegerOverflowFlagsInterface>(
-                raw.getDefiningOp());
-            if (!flags ||
-                (!flags.hasNoSignedWrap() && !flags.hasNoUnsignedWrap()))
-              return ir.observe(raw);
-          }
-          return ir.combine<decltype(binary)>(lhs, rhs, bitWidth);
-        })
-        .Default([&](Operation *) { return unsupported(); });
+    // Read both operands in source order, even for commutative operations.
+    Value lhs = evaluate(op->getOperand(0), axes);
+    Value rhs = evaluate(op->getOperand(1), axes);
+    if (!lhs || !rhs)
+      return {};
+    if (raw && source->getOperand(0) == lhs && source->getOperand(1) == rhs) {
+      auto flags = dyn_cast<arith::ArithIntegerOverflowFlagsInterface>(source);
+      if (!flags || (!flags.hasNoSignedWrap() && !flags.hasNoUnsignedWrap()))
+        return ir.observe(raw);
+    }
+    return ir.binary(op->getName(), lhs, rhs, bitWidth);
   }
   // Root provenance does not depend on an integer/coordinate summary.
   // Keep pointer normalization on its separately proved path.

@@ -72,10 +72,17 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
     __int128 bound;
     bool dimension, symbol;
   };
-  auto projectNode = [&](auto &self, Value a) -> std::optional<Term> {
+  // The budget counts expanded occurrences even for memoized SSA operands.
+  DenseMap<Value, std::pair<Term, unsigned>> shared;
+  auto read = [&](auto &self, Value a) -> std::optional<Term> {
     if (!a || !budget)
       return {};
-    --budget;
+    if (auto it = shared.find(a);
+        it != shared.end() && budget >= it->second.second) {
+      budget -= it->second.second;
+      return it->second.first;
+    }
+    unsigned before = budget--;
     auto *ctx = a.getContext();
     auto literal = [&](int64_t n) {
       return Term{getAffineConstantExpr(n, ctx), n < 0 ? -__int128(n) : n,
@@ -179,31 +186,26 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
         rows.pop_back();
         y->value = getAffineConstantExpr(0, ctx);
       }
-      bool reduceDegree = mul && conflict();
-      bool recoverBound = bound > INT64_MAX;
       __int128 product = 1;
       for (auto [i, row] : llvm::enumerate(rows)) {
         __int128 norm = 0;
         for (int64_t value : row)
           norm += value < 0 ? -__int128(value) : value;
-        if (norm > INT64_MAX)
+        if (norm > INT64_MAX || (product *= norm) > INT64_MAX)
           return {};
-        product *= norm;
-        if (product > INT64_MAX)
-          return {};
-        Term &t = i ? *y : *x;
+        auto &t = i ? *y : *x;
         t.value = getAffineExprFromFlatForm(row, dims.size(), symbols.size(),
                                             {}, ctx);
-        if (reduceDegree) {
+        if (mul) {
           t.dimension = !t.value.isSymbolicOrConstant();
           t.symbol = llvm::any_of(
               ArrayRef<int64_t>(row).slice(dims.size(), symbols.size()),
-              [](int64_t c) { return c != 0; });
+              [](int64_t c) { return c; });
         }
       }
       if (mul && conflict())
         return {};
-      if (recoverBound)
+      if (bound > INT64_MAX)
         bound = product;
     }
     AffineExpr v = mul   ? x->value * y->value
@@ -216,24 +218,10 @@ BatchAffineForm::project(const BatchProjection &ir, Value e, unsigned &budget,
         !flattenForm(v))
       return {};
     bool cancelled = profile != Profile::Integer && isa<AffineConstantExpr>(v);
-    return Term{v, bound, !cancelled && (x->dimension || y->dimension),
+    Term result{v, bound, !cancelled && (x->dimension || y->dimension),
                 !cancelled && (x->symbol || y->symbol)};
-  };
-  // Terms borrow this projection's dimension and symbol numbering. Share
-  // them only within this call, charging the original expanded occurrences.
-  DenseMap<Value, std::pair<Term, unsigned>> shared;
-  auto read = [&](auto &self, Value a) -> std::optional<Term> {
-    if (!a || !a.getDefiningOp() || a.hasOneUse())
-      return projectNode(self, a);
-    if (auto it = shared.find(a);
-        it != shared.end() && budget >= it->second.second) {
-      budget -= it->second.second;
-      return it->second.first;
-    }
-    unsigned before = budget;
-    auto result = projectNode(self, a);
-    if (result)
-      shared.try_emplace(a, *result, before - budget);
+    if (!a.hasOneUse())
+      shared.try_emplace(a, result, before - budget);
     return result;
   };
   auto term = read(read, e);
