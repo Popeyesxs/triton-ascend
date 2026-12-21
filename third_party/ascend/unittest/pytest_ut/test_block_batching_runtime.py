@@ -1185,3 +1185,39 @@ def test_bound_failure_preserves_direct_reason_and_order(error, slot):
     guard = guard_module.RuntimeGuard(spec, 2)
     assert guard(args, grid) == expected
     assert bad.reads == 1 and guard._prove.cache_info().currsize == 0
+
+
+def test_bound_proof_reuses_only_checked_arithmetic(monkeypatch):
+    # Equal full boxes share arithmetic. Every pointer still needs its own check.
+    node = ["muli", 32, ["pid", 0, 32], ["const", 4, 32]]
+    access = dict(root=0, bytes=4, write=False, shape=[], offset=node, pointer_checks=[node], loops=[], mask=None,
+                  volatile=False, device_address=False)
+    spec = _guard_spec(3, [access, dict(access, root=1)])
+    guard = guard_module.RuntimeGuard(spec, 2)
+    calls = []
+    original = guard_module.ByteDomain.coordinate
+
+    def record(self, expr):
+        calls.append(self.full)
+        return original(self, expr)
+
+    monkeypatch.setattr(guard_module.ByteDomain, "coordinate", record)
+    assert guard([4096, 8192], (2, 1, 1))[0]
+    assert calls == [(2, 1, 1)]
+    assert guard([4096, (1 << 64) - 1], (2, 1, 1)) == (False, "INDEX_OVERFLOW")
+    assert len(calls) == 2
+    assert not guard([4096, 8192], (1 << 30, 1, 1))[0]
+
+
+def test_bound_proof_separates_induction_origins():
+    iv = ["addi", 32, ["iv", 0, 32], ["const", 1, 32]]
+
+    def access(root, lower):
+        loop = dict(id=0, bits=32, lower=["const", lower, 32], upper=["const", lower + 1, 32], step=["const", 1, 32])
+        return dict(root=root, bytes=1, write=False, shape=[], offset=iv, pointer_checks=[iv], loops=[loop], mask=None,
+                    volatile=False, device_address=False)
+
+    spec = _guard_spec(3, [access(0, 0), access(1, 32)])
+    args, grid = [4096, (1 << 64) - 16], (2, 1, 1)
+    expected = guard_module.check_guard(spec, args, grid, 2)
+    assert not expected[0] and guard_module.RuntimeGuard(spec, 2)(args, grid) == expected

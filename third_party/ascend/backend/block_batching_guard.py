@@ -420,6 +420,13 @@ class ByteDomain(_Expressions):
                 raise GuardFailure("INVALID_LAYOUT_PROGRAM_SPLIT")
             full[axis] = (grid[axis] + factor - 1) // factor
         self.full = tuple(full)
+        # Scalar arguments and the original grid are fixed for this proof.
+        # Equal extents alone do not establish equal IVs or PID coordinates.
+        self.proofs = arguments.proofs if isinstance(arguments, _BoundArguments) and "root" in access else None
+        if self.proofs is not None:
+            self.domain = (projected, self.shape, self.full, tuple(self.loop_axes.items()), tuple(self.absorbed.items()),
+                           tuple(self.program_splits.items()))
+            self.memo = self.proofs.get(self.domain, self.memo)
 
     def _scan_splits(self, access, loops, projected):
         loop_bounds = [loop[name] for loop in loops for name in ("lower", "upper", "step")]
@@ -509,6 +516,9 @@ class ByteDomain(_Expressions):
         for step in steps:
             lo, hi = step.bounds(self.full)
             checked(pointer + lo, pointer + hi + last_byte, 64, unsigned=True)
+        # Accesses run serially. Failure aborts this proof, including its memo.
+        if self.proofs is not None:
+            self.proofs[self.domain] = self.memo
 
     @staticmethod
     def _conjuncts(mask, reason=None, allowed=("slt", "ult", "eq")):
@@ -939,6 +949,8 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
         input_axes = cv_reduction_axes(guard)
         if input_axes is None:
             raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
+    if unified and not cv_required and isinstance(arguments, _BoundArguments):
+        arguments.proofs = {}
     ranges = []
     for identity, access in enumerate(accesses):
         needs_interval = not unified or _effect_needs_interval(access, obligations[identity], identity, bool(write_ids))
@@ -1100,6 +1112,8 @@ def copy_report(root, dependencies=None, *, splits=None):
 
 class _BoundArguments(dict):
     """Report a failed argument read only when the original proof reaches it."""
+
+    proofs = None
 
     def __getitem__(self, index):
         value = super().__getitem__(index)
