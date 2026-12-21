@@ -21,9 +21,6 @@ struct BatchLayoutPlan {
   // Only a selected view needs SSA for the origin and residual weights.
   BatchAffineForm elements;
   std::optional<BatchCoefficient> stride;
-  Value elementStride() const {
-    return stride ? elements.emit(*projection, *stride) : Value{};
-  }
   enum class Bridge { NotRequired, Proven, Unsupported, Unknown };
   Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;
@@ -53,6 +50,7 @@ struct BatchAccessLayout {
   std::shared_ptr<const BatchLayoutPlan> geometry;
   std::string location;
   bool controlFlowIndependent = false;
+  Value elementStride;
 };
 // Results occupy the same immutable access slots as the accepted plan.
 // Only a refused view overrides the planned action and reason.

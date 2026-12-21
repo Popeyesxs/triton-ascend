@@ -339,7 +339,7 @@ struct ViewEmitter {
         Value lower = wide(loop.getLowerBound());
         inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
       }
-      if (failed(emitView(plan, fact, view)))
+      if (failed(emitView(slot, fact, view)))
         return failure();
     }
     auto pointer = buildPointer(op, function.getArgument(fact.root),
@@ -351,8 +351,9 @@ struct ViewEmitter {
     return success();
   }
 
-  LogicalResult emitView(const BatchLayoutPlan &plan,
+  LogicalResult emitView(const BatchAccessLayout &slot,
                          const BatchFacts::Access &fact, View &view) {
+    const auto &plan = *slot.geometry;
     int axis = batch.axis();
     unsigned fusedTarget = plan.localAxes.front();
     int64_t count = targetShape[fusedTarget];
@@ -437,7 +438,7 @@ struct ViewEmitter {
     // used by the two byte endpoints and all intermediate no-wrap checks.
     Value offset = local;
     if (!plan.stride->is(1)) {
-      Value stride = plan.elementStride();
+      Value stride = slot.elementStride;
       base = mul(base, stride);
       offset = mul(offset, stride);
     }
