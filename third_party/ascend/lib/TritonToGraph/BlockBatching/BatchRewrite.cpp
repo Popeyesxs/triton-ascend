@@ -226,6 +226,11 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
     } else if (workspace.facts)
       result->guardJSON =
           llvm::formatv("{0}", batchEffectsJSON(*workspace.facts)).str();
+  } else if (result->status == "REWRITTEN" && result->guardJSON.empty()) {
+    result->status = "REJECTED";
+    applyBatchDiagnostic(*result,
+                         snapshotBatchDiagnostic(module, "analysis",
+                                                 "ANALYSIS_BUDGET_EXCEEDED"));
   } else if (commit && result->status == "REWRITTEN") {
     source->setAttrs(module->getAttrs());
     source.getBodyRegion().takeBody(module.getBodyRegion());

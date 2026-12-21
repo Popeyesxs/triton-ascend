@@ -902,3 +902,34 @@ def test_mask_projection_keeps_boolean_literals(tmp_path, truth, splat):
     report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, "semantic_only")
     assert module.verify() and report["compile_status"] == "REWRITTEN", report
     assert [a["mask"] for a in json.loads(report["guard_json"])["accesses"]] == [[truth], [truth]]
+
+
+@pytest.mark.parametrize("depth", [510, 988, 990, 1006, 1008])
+def test_guard_nesting_is_checked_before_commit(tmp_path, depth):
+    steps, value = [], "%n"
+    for i in range(depth):
+        op, types = ("trunci", "i64 to i32") if i % 2 else ("extsi", "i32 to i64")
+        steps.append(f"%z{i} = arith.{op} {value} : {types}")
+        value = f"%z{i}"
+    steps.append(f"%nv = tt.splat {value} :")
+    source = pointwise(0).replace("%nv = tt.splat %n :", "\n    ".join(steps))
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, "auto")
+    if depth == 510:
+        assert report["compile_status"] == "REWRITTEN"
+        assert json.loads(report["guard_json"])["accesses"]
+    else:
+        assert report["compile_status"] == "REJECTED"
+        assert report["reason"] == "ANALYSIS_BUDGET_EXCEEDED"
+        assert module.verify() and str(module) == before
+
+
+def test_legacy_guard_decode_budget():
+    from types import SimpleNamespace
+    from triton.backends.ascend.block_batching_report import admit_batch_rewrite
+
+    report = dict(implementation_version=1, lane_width=2, compile_status="REWRITTEN", layout_json="{}",
+                  guard_json="[" * 2048 + "]" * 2048)
+    options = SimpleNamespace(block_batching_implementation=1, block_batching_factor=2, block_batching_layout="auto")
+    assert admit_batch_rewrite(report, options, "auto", "source").reason == "ANALYSIS_BUDGET_EXCEEDED"

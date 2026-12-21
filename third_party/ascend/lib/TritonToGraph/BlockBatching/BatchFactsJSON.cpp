@@ -6,40 +6,61 @@
 
 namespace mlir::triton::cfg {
 namespace {
-llvm::json::Value guardJSON(const BatchProjection &ir, Value v) {
-  if (!v)
-    return nullptr;
-  v = sourceOperand(v);
-  auto encode = [&](Value x) { return guardJSON(ir, x); };
-  unsigned bits = scalarBits(v);
-  using A = llvm::json::Array;
-  auto *op = v.getDefiningOp();
-  if (!op) {
-    static constexpr StringLiteral names[] = {
-        "pid", "pid_div", "pid_rem", "grid", "coord", "iv", "arg", "unknown"};
-    auto [kind, id, extent] = ir.binding(v);
-    StringRef name = names[kind];
-    if (kind == BatchInput::Unknown)
-      return A{name};
-    if (kind == BatchInput::Coordinate || kind == BatchInput::Quotient ||
-        kind == BatchInput::Remainder)
-      return A{name, id, extent, bits};
-    return A{name, id, bits};
+// The v3 wire expands SSA uses. Bound both expansion and nesting before
+// committing the sandbox: Python decoding and signing need stack headroom.
+struct WireBudget {
+  unsigned remaining = 1 << 20;
+  llvm::json::Value encode(const BatchProjection &ir, Value v,
+                           unsigned depth = 0) {
+    if (!v)
+      return nullptr;
+    if (depth >= 768 || !remaining) {
+      remaining = 0;
+      return nullptr;
+    }
+    --remaining;
+    v = sourceOperand(v);
+    auto encode = [&](Value x) { return this->encode(ir, x, depth + 1); };
+    unsigned bits = scalarBits(v);
+    using A = llvm::json::Array;
+    auto *op = v.getDefiningOp();
+    if (!op) {
+      static constexpr StringLiteral names[] = {
+          "pid", "pid_div", "pid_rem", "grid", "coord", "iv", "arg", "unknown"};
+      auto [kind, id, extent] = ir.binding(v);
+      StringRef name = names[kind];
+      if (kind == BatchInput::Unknown)
+        return A{name};
+      if (kind == BatchInput::Coordinate || kind == BatchInput::Quotient ||
+          kind == BatchInput::Remainder)
+        return A{name, id, extent, bits};
+      return A{name, id, bits};
+    }
+    if (auto n = literal(v))
+      return bits == 1 ? A{*n ? "true" : "false"} : A{"const", *n, bits};
+    StringRef name = op->getName().stripDialect();
+    Value x = op->getOperand(0);
+    if (op->getNumOperands() == 1)
+      return A{name, bits, encode(x), scalarBits(x)};
+    Value y = op->getOperand(1);
+    if (auto cmp = dyn_cast<arith::CmpIOp>(op))
+      return A{stringifyCmpIPredicate(cmp.getPredicate()), encode(x), encode(y),
+               scalarBits(x)};
+    if (isa<arith::AndIOp>(op))
+      return A{"and", encode(x), encode(y)};
+    return A{name, bits, encode(x), encode(y)};
   }
-  if (auto n = literal(v))
-    return bits == 1 ? A{*n ? "true" : "false"} : A{"const", *n, bits};
-  StringRef name = op->getName().stripDialect();
-  Value x = op->getOperand(0);
-  if (op->getNumOperands() == 1)
-    return A{name, bits, encode(x), scalarBits(x)};
-  Value y = op->getOperand(1);
-  if (auto cmp = dyn_cast<arith::CmpIOp>(op))
-    return A{stringifyCmpIPredicate(cmp.getPredicate()), encode(x), encode(y),
-             scalarBits(x)};
-  if (isa<arith::AndIOp>(op))
-    return A{"and", encode(x), encode(y)};
-  return A{name, bits, encode(x), encode(y)};
-}
+
+  llvm::json::Value loopJSON(const BatchLoopFact &loop) {
+    auto *ir = loop.owner();
+    auto encode = [&](Value v) { return ir ? this->encode(*ir, v) : nullptr; };
+    return llvm::json::Object{{"id", loop.id},
+                              {"bits", loop.bits},
+                              {"lower", encode(loop.lower)},
+                              {"upper", encode(loop.upper)},
+                              {"step", encode(loop.step)}};
+  }
+};
 
 llvm::json::Object layoutRow(const BatchAccessLayout &slot,
                              const BatchLayoutResult &outcome,
@@ -98,20 +119,21 @@ struct ProofJSON {
   llvm::json::Object wire;
   llvm::json::Array rows;
 };
-ProofJSON effectsJSON(const BatchFacts &facts, const BatchEffects *effects,
+ProofJSON effectsJSON(WireBudget &budget, const BatchFacts &facts,
+                      const BatchEffects *effects,
                       const BatchPlan *candidate = nullptr,
                       ArrayRef<BatchLayoutResult> layouts = {}) {
   assert(layouts.empty() ||
          (candidate && effects && layouts.size() == facts.accesses().size()));
   auto encode = [&](Value value) {
-    return guardJSON(facts.projection(), value);
+    return budget.encode(facts.projection(), value);
   };
   llvm::json::Array accesses, obligations, layoutChecks, rows;
   using A = llvm::json::Array;
   const BatchLayoutResult pending;
   for (auto [id, fact] : llvm::enumerate(facts.accesses())) {
     A loops(llvm::map_range(fact.loopIDs, [&](unsigned loopID) {
-      return batchLoopJSON(*facts.findLoop(loopID));
+      return budget.loopJSON(*facts.findLoop(loopID));
     }));
     const auto &outcome = layouts.empty() ? pending : layouts[id];
     bool rewritten = outcome.projection.has_value();
@@ -194,7 +216,9 @@ std::string encodeProof(llvm::json::Object object, int axis, int64_t factor,
 } // namespace
 
 llvm::json::Value batchEffectsJSON(const BatchFacts &facts) {
-  return effectsJSON(facts, nullptr).wire;
+  WireBudget budget;
+  auto result = effectsJSON(budget, facts, nullptr);
+  return budget.remaining ? llvm::json::Value(std::move(result.wire)) : nullptr;
 }
 
 // Refusal diagnostics are encoded on demand by the outer transaction. They
@@ -205,16 +229,20 @@ encodeBatchPendingGuard(const BatchFacts &facts, const BatchEffects &effects,
                         const llvm::json::Object &extensions) {
   if (!effects.validFor(facts))
     return std::nullopt;
-  return encodeProof(effectsJSON(facts, &effects).wire, axis, factor,
-                     extensions);
+  WireBudget budget;
+  auto result = effectsJSON(budget, facts, &effects);
+  if (!budget.remaining)
+    return std::string{};
+  return encodeProof(std::move(result.wire), axis, factor, extensions);
 }
 
 void BatchGuardWriter::encodeGuard(
     BatchRewriteReport &report, const BatchPlan &plan,
     std::optional<ArrayRef<BatchLayoutResult>> verified,
     const llvm::json::Object &extensions) {
+  WireBudget budget;
   auto [object, rows] =
-      effectsJSON(plan.facts(), &plan.effects(), &plan,
+      effectsJSON(budget, plan.facts(), &plan.effects(), &plan,
                   verified.value_or(ArrayRef<BatchLayoutResult>()));
   if (verified && plan.preservesGrid())
     object["loop_schedule"] =
@@ -222,7 +250,9 @@ void BatchGuardWriter::encodeGuard(
                            {"kind", "sequential_iterations_v1"},
                            {"grid_policy", "preserve"},
                            {"factor", plan.factor()},
-                           {"loop", batchLoopJSON(*plan.groupedLoop())}};
+                           {"loop", budget.loopJSON(*plan.groupedLoop())}};
+  if (!budget.remaining)
+    return;
   if (verified || !rows.empty())
     report.layoutJSON = encodeLayouts(std::move(rows));
   report.guardJSON =
@@ -230,13 +260,9 @@ void BatchGuardWriter::encodeGuard(
 }
 
 llvm::json::Value batchLoopJSON(const BatchLoopFact &loop) {
-  auto *ir = loop.owner();
-  auto encode = [&](Value v) { return ir ? guardJSON(*ir, v) : nullptr; };
-  return llvm::json::Object{{"id", loop.id},
-                            {"bits", loop.bits},
-                            {"lower", encode(loop.lower)},
-                            {"upper", encode(loop.upper)},
-                            {"step", encode(loop.step)}};
+  WireBudget budget;
+  auto result = budget.loopJSON(loop);
+  return budget.remaining ? std::move(result) : nullptr;
 }
 
 } // namespace mlir::triton::cfg

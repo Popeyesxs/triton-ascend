@@ -47,6 +47,14 @@ def _has_dot(mod):
 
 def admit_batch_rewrite(report, opt, layout_policy, batch_source):
     """Decode native proofs and record admission only after both TTIR checks pass."""
+    try:
+        return _admit_batch_rewrite(report, opt, layout_policy, batch_source)
+    except RecursionError:
+        # Older native proofs can exceed either the decoder or the signer stack.
+        return BatchDecline("ANALYSIS_BUDGET_EXCEEDED", "ttir")
+
+
+def _admit_batch_rewrite(report, opt, layout_policy, batch_source):
     import json
     if report.get("implementation_version") != opt.block_batching_implementation:
         raise BatchCompileError("REWRITER_IMPLEMENTATION_MISMATCH", stage="ttir")
