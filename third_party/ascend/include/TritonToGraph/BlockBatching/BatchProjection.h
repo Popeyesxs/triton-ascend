@@ -66,6 +66,7 @@ class BatchProjection {
   DenseMap<IntegerAttr, Value> constants;
   DenseMap<Value, BatchUses> occurrences;
   mutable DenseMap<Value, BatchIntegerFacts> integers;
+  Value observe(Value value);
   Value record(Operation *op) { return observe(builder.reuse(op)); }
 
 public:
@@ -75,7 +76,6 @@ public:
   }
   Value input(BatchInput::Kind kind, int64_t id, unsigned bits = 32,
               int64_t extent = 0, Value original = {});
-  Value observe(Value value);
   Operation *definition(Value v) const {
     auto *op = v.getDefiningOp();
     return op && !op->getNumOperands() && inputs.contains(v) ? nullptr : op;
@@ -108,21 +108,11 @@ public:
   Value castWidth(Value v, unsigned width, bool sign = true,
                   bool implicit = false);
   Value range(int64_t start, Value coordinate);
-  // Only for prevalidated two-input integer operations. Do not inherit
-  // tensor metadata or overflow flags from the source operation.
-  Value binary(OperationName name, Value a, Value b, unsigned bits) {
-    OperationState state(builder.getUnknownLoc(), name);
-    state.addOperands(
-        {castWidth(a, bits, true, true), castWidth(b, bits, true, true)});
-    state.addTypes(builder.getIntegerType(bits));
-    return record(builder.create(state));
-  }
+  Value binary(StringRef name, Value a, Value b, unsigned bits,
+               Value original = {});
   Value remap(Value v, IRMapping &mapping);
   template <class Op> Value combine(Value a, Value b, unsigned bits = 64) {
-    if (!a || !b)
-      return {};
-    return make<Op>(castWidth(a, bits, true, true),
-                    castWidth(b, bits, true, true));
+    return binary(Op::getOperationName(), a, b, bits);
   }
 };
 inline unsigned scalarBits(Value v) {

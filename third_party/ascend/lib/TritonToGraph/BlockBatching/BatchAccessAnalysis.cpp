@@ -27,9 +27,8 @@ E scale(BatchProjection &ir, E value, int64_t factor) {
   return ir.combine<arith::MulIOp>(value, ir.constant(factor));
 }
 
-// One convex hull per scalar column falsely aliases interleaved row fields.
-// Group only unconditional, adjacent fields of the same scalar SSA pointer.
-// The IR and layout access IDs remain unchanged; only the proof is normalized.
+// Only adjacent unconditional scalar stores may share an alias hull.
+// Keep each member's original pointer checks and effect identity.
 void jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
                              MutableArrayRef<BatchFacts::Access> accesses,
                              ArrayRef<Operation *> sources) {
@@ -44,8 +43,7 @@ void jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
     auto column = add ? literal(add.getOffset()) : std::nullopt;
     groups[column ? add.getPtr() : base].emplace_back(column.value_or(0), id);
   }
-  for (auto &entry : groups) {
-    auto &members = entry.second;
+  for (auto &[base, members] : groups) {
     if (members.size() < 2 || members.size() > 64)
       continue;
     llvm::sort(members);
@@ -57,15 +55,12 @@ void jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
                  accesses[id].bytes == leader.bytes;
         }))
       continue;
-    // Existing ByteDomain joint injectivity still rejects short row strides,
-    // repeated grid axes and aliases with all other read/write effects.
     int64_t count = members.size();
     leader.joint.width = count;
     leader.joint.offset = ir.combine<arith::AddIOp>(
         leader.byteOffset,
         scale(ir, ir.input(K::Coordinate, 0, 32, count), leader.bytes));
-    // Keep member slots and original address/pointer checks. False suppresses
-    // only redundant alias hulls, after the guard checks their arithmetic.
+    // False suppresses only redundant alias hulls after arithmetic validation.
     for (auto member : llvm::drop_begin(members))
       accesses[member.second].joint.mask = ir.constant(0, 1);
   }
@@ -95,7 +90,6 @@ struct AccessAnalysis {
   unsigned budget = kBudget;
   bool scalarBounds = false, allowDeviceAddress = false,
        normalizedPointer = false;
-  // A short budget must replay in source order to name the failing op.
   bool charge(unsigned cost) {
     if (budget < cost)
       return false;
@@ -110,7 +104,7 @@ struct AccessAnalysis {
     unsigned cost;
     E result;
   };
-  llvm::DenseMap<Value, SmallVector<Summary, 0>> summaries{};
+  DenseMap<Value, SmallVector<Summary, 0>> summaries{};
   // Positive cost proves this source subtree cannot carry a pointer root.
   // It charges occurrences, even when two operands are the same SSA value.
   struct ByteSummary {
@@ -155,7 +149,7 @@ struct AccessAnalysis {
     if (isa<triton::UnsplatOp>(op))
       return Axes(source.getRank(), ir.constant(0));
     auto result = cast<RankedTensorType>(op->getResult(0).getType());
-    if (static_cast<int64_t>(axes.size()) != result.getRank()) {
+    if (axes.size() != result.getShape().size()) {
       fail(op->getResult(0), "INVALID_INDEX_AXIS_MAP");
       return Axes{};
     }
@@ -177,41 +171,32 @@ struct AccessAnalysis {
         return Axes{};
       }
       E linear = ir.constant(0);
-      for (auto [axis, extent] : llvm::enumerate(result.getShape()))
-        linear =
-            ir.combine<arith::AddIOp>(scale(ir, linear, extent), axes[axis]);
-      return Axes{std::move(linear)};
+      for (auto [extent, axis] : llvm::zip_equal(result.getShape(), axes))
+        linear = ir.combine<arith::AddIOp>(scale(ir, linear, extent), axis);
+      return Axes{linear};
     }
     return mapped;
   }
-  // Value fixes the type and data layout in this source. Projections and the
-  // evaluation mode can differ, even for two uses in the same access.
   E evaluate(Value value, const Axes &axes,
-             std::optional<unsigned> maskDepth = {}) {
+             std::optional<unsigned> depth = {}) {
     if (!value || !reason.empty())
       return {};
-    auto project = [&] {
-      return spend(value) ? read(value, axes, maskDepth) : Value{};
-    };
-    if (value.hasOneUse())
-      return project();
-    for (const Summary &s : summaries[value]) {
-      // Device reads permit unknown addresses. A known numeric result is
-      // identical under either policy, including its expanded source cost.
-      if (s.maskDepth == maskDepth && s.scalarBounds == scalarBounds &&
-          axes == s.axes &&
-          (s.deviceAddress == allowDeviceAddress ||
-           (!maskDepth && !ir.uses(s.result).unknown)) &&
-          charge(s.cost))
-        return s.result;
-    }
-    // Replay a short budget to preserve the first failing operand. Recursive
-    // evaluation may grow the table, so reacquire the bucket afterwards.
+    // Only known numeric values cross the device-address policy. Charging
+    // expanded occurrences preserves the first failure on a short budget.
+    bool shared = !value.hasOneUse();
+    if (shared)
+      for (const auto &s : summaries[value])
+        if (s.maskDepth == depth && s.scalarBounds == scalarBounds &&
+            axes == s.axes &&
+            (s.deviceAddress == allowDeviceAddress ||
+             (!depth && !ir.uses(s.result).unknown)) &&
+            charge(s.cost))
+          return s.result;
     unsigned before = budget;
-    E result = project();
-    if (result && reason.empty() && !missingLoop)
-      summaries[value].push_back({axes, maskDepth, scalarBounds,
-                                  allowDeviceAddress, before - budget, result});
+    Value result = spend(value) ? read(value, axes, depth) : Value{};
+    if (shared && result && reason.empty() && !missingLoop)
+      summaries[value].push_back({axes, depth, scalarBounds, allowDeviceAddress,
+                                  before - budget, result});
     return result;
   }
 
@@ -245,10 +230,11 @@ struct AccessAnalysis {
     if (auto n = literal(value))
       return ir.constant(*n, bitWidth,
                          raw && scalarBits(raw) == bitWidth ? raw : Value{});
-    if (op->getNumOperands() == 1)
-      if (auto mapped = sourceAxes(op, axes))
-        return evaluate(op->getOperand(0), *mapped,
-                        depth ? std::optional(*depth + 1) : depth);
+    if (auto mapped = sourceAxes(op, axes)) {
+      if (depth)
+        ++*depth;
+      return evaluate(op->getOperand(0), *mapped, depth);
+    }
     if (depth)
       return readMask(op, axes, *depth);
     if (auto pid = dyn_cast<triton::GetProgramIdOp>(op))
@@ -282,17 +268,8 @@ struct AccessAnalysis {
     // Read both operands in source order, even for commutative operations.
     Value lhs = evaluate(op->getOperand(0), axes);
     Value rhs = evaluate(op->getOperand(1), axes);
-    if (!lhs || !rhs)
-      return {};
-    if (raw && source->getOperand(0) == lhs && source->getOperand(1) == rhs) {
-      auto flags = dyn_cast<arith::ArithIntegerOverflowFlagsInterface>(source);
-      if (!flags || (!flags.hasNoSignedWrap() && !flags.hasNoUnsignedWrap()))
-        return ir.observe(raw);
-    }
-    return ir.binary(op->getName(), lhs, rhs, bitWidth);
+    return ir.binary(op->getName().getStringRef(), lhs, rhs, bitWidth, raw);
   }
-  // Root provenance does not depend on an integer/coordinate summary.
-  // Keep pointer normalization on its separately proved path.
   Pointer pointerRecurrence(BlockArgument arg, const Axes &axes,
                             bool normalizedBool, unsigned depth) {
     auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
@@ -321,21 +298,17 @@ struct AccessAnalysis {
     E iteration = ir.combine<arith::SubIOp>(
         ir.input(K::Induction, *id, bits(loop.getInductionVar())),
         evaluate(loop.getLowerBound(), {}));
-    // Pointer arithmetic is summarized, not rewritten. The byte-domain
-    // guard checks the complete original loop range and every pointer
-    // intermediate for overflow, allocation bounds and noninterference.
-    base.shift(ir, scale(ir,
-                         ir.combine<arith::MulIOp>(
-                             iteration, evaluate(advance.getOffset(), axes)),
-                         bytes));
+    // The guard checks every pointer intermediate over the full loop.
+    Value step = evaluate(advance.getOffset(), axes);
+    base.shift(ir,
+               scale(ir, ir.combine<arith::MulIOp>(iteration, step), bytes));
     return base;
   }
 
   Pointer pointer(Value value, const Axes &axes, bool normalizedBool = false,
                   unsigned depth = 0) {
-    // A shape failure loses the offset, not the root. Continue on the same
-    // pointer chain for eligible reads. This suffix consumes only the root
-    // depth limit, never the remaining mask or loop arithmetic budget.
+    // After a shape failure, eligible reads may still recover the root.
+    // This suffix consumes only the root depth limit.
     if (!reason.empty()) {
       if (!allowDeviceAddress || depth >= kBudget)
         return {};
@@ -373,11 +346,8 @@ struct AccessAnalysis {
     }
     return {};
   }
-  // Root search descends through add/sub and splat only on these numeric
-  // paths. Multiplication and extension affect divisibility but cost one search
-  // visit. Unknown paths, shape transforms and truncated proofs stay on the
-  // ordered visitor so their original projection and first failure are
-  // preserved.
+  // Add/sub and splat recurse in root search. Multiplication and casts
+  // affect divisibility but cost one visit. Incomplete summaries must replay.
   ByteSummary byteSummary(Value v, unsigned depth) {
     if (depth > 32)
       return {};
@@ -596,16 +566,13 @@ struct AccessAnalysis {
         if (!fresh && charge(entry->second))
           continue;
         unsigned before = budget;
-        BatchLoopFact fact{*id,
-                           bits(loop.getInductionVar()),
-                           evaluate(loop.getLowerBound(), {}),
-                           evaluate(loop.getUpperBound(), {}),
-                           evaluate(loop.getStep(), {}),
-                           batchLoopCarriesValues(loop),
-                           storage};
+        auto lower = evaluate(loop.getLowerBound(), {});
+        auto upper = evaluate(loop.getUpperBound(), {});
+        auto step = evaluate(loop.getStep(), {});
         if (fresh) {
           entry->second = before - budget;
-          table.push_back(std::move(fact));
+          table.push_back({*id, bits(loop.getInductionVar()), lower, upper,
+                           step, batchLoopCarriesValues(loop), storage});
         }
       }
       if (missingLoop)

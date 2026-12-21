@@ -70,9 +70,7 @@ struct BatchLayoutPlanner::LayoutProof {
            !u.unsignedLessThan;
   }
 
-  // A bound on a coordinate, before byte scaling, associates that coordinate's
-  // local projections with the selected program direction. It excludes all
-  // other program directions, even if their strides happen to be equal.
+  // A coordinate bound singles out a program axis before byte scaling.
   const Form *bindProgramDirection(Value predicate) {
     auto cmp = predicate.getDefiningOp<arith::CmpIOp>();
     if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt)
@@ -135,12 +133,12 @@ struct BatchLayoutPlanner::LayoutProof {
     plan.symbolic = !address.columns.empty();
     bool leading = leadingAxes(plan.localAxes);
     bool column = fact.shape.size() == 2 && plan.localAxes.front() == 1;
-    // A rank-one tile can have a separate, uniform grid row origin.
+    // Parameter forms omit zero rows. Only a second grid axis adds a
+    // uniform row origin to a rank-one tile.
     bool rowVector = fact.shape.size() == 1 && fact.loopIDs.empty() &&
                      llvm::any_of(address.terms, [&](const auto &term) {
                        auto [kind, id, divisor] = term.key;
-                       return kind == K::Program && id != plan.gridAxis &&
-                              !term.coefficient.is(0);
+                       return kind == K::Program && id != plan.gridAxis;
                      });
     bool contiguous = (column || rowVector) && plan.stride->is(1);
     auto unsupported = [&]() {
@@ -161,7 +159,7 @@ struct BatchLayoutPlanner::LayoutProof {
     // BatchInput order fixes the ABI order, then axis and divisor.
     for (const auto &[key, input, coefficient] : address.terms) {
       auto [kind, id, divisor] = key;
-      if (coefficient.is(0) || key == Key{K::Program, plan.gridAxis, 0} ||
+      if (key == Key{K::Program, plan.gridAxis, 0} ||
           (kind == K::Coordinate && llvm::is_contained(plan.localAxes, id)))
         continue;
       auto scaled = coefficient.divide(fact.bytes);
@@ -209,8 +207,7 @@ struct BatchLayoutPlanner::LayoutProof {
       return "LOOP_ORIGIN_UNPROVEN";
     unsigned bit = 1u << plan.gridAxis;
     auto offsetUses = ir.uses(input.offset);
-    // Keep occurrence order and count. A repeated selected-axis bound still
-    // defeats the proof, even if both predicates share one projected Value.
+    // Even a repeated SSA predicate counts twice.
     const Form *direction = nullptr;
     auto maskUses = ir.uses(input.mask);
     bool invalid = maskUses.unknown;
@@ -246,8 +243,7 @@ struct BatchLayoutPlanner::LayoutProof {
       return "ANALYSIS_BUDGET_EXCEEDED";
     if (!multiAxisProven)
       return "MULTI_AXIS_PROVENANCE_UNPROVEN";
-    // Reject selected-axis splits before cancellation, independently of the
-    // shared mathematical decomposition.
+    // Selected-axis splits remain illegal even after cancellation.
     auto *address = planner.form(input.offset, true);
     // A coupled column tail with an unproved parameterized pitch cannot
     // safely fall back to a full-tile read/select/write.

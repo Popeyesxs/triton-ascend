@@ -65,6 +65,24 @@ Value BatchProjection::observe(Value result) {
   return result;
 }
 
+Value BatchProjection::binary(StringRef name, Value a, Value b, unsigned bits,
+                              Value original) {
+  if (!a || !b)
+    return {};
+  if (auto *op = original ? original.getDefiningOp() : nullptr) {
+    auto flags = dyn_cast<arith::ArithIntegerOverflowFlagsInterface>(op);
+    if (op->getOperand(0) == a && op->getOperand(1) == b &&
+        (!flags || (!flags.hasNoSignedWrap() && !flags.hasNoUnsignedWrap())))
+      return observe(original);
+  }
+  // Rebuild only prevalidated arithmetic, omitting tensor metadata and flags.
+  OperationState state(builder.getUnknownLoc(), name);
+  state.addOperands(
+      {castWidth(a, bits, true, true), castWidth(b, bits, true, true)});
+  state.addTypes(builder.getIntegerType(bits));
+  return record(builder.create(state));
+}
+
 Value BatchProjection::castWidth(Value v, unsigned width, bool sign,
                                  bool implicit) {
   if (!v || scalarBits(v) == width)

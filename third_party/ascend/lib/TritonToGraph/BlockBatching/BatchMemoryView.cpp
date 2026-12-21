@@ -21,7 +21,7 @@ struct ColumnRegion {
   explicit ColumnRegion(Block *block) : block(block) {}
   Block *block;
   SmallVector<int64_t> semanticShape;
-  llvm::DenseSet<Operation *> loads, stores;
+  DenseSet<Operation *> loads, stores;
   bool needsActiveMask = false;
   // Keep the proven scalar or splat once for both variation and emission.
   DenseMap<Value, OpFoldResult> checked;
@@ -105,8 +105,7 @@ struct ColumnRegion {
     else if (loads.empty() || stores.empty())
       return false;
 
-    // All loads belong to the same immutable block. Follow each SSA edge,
-    // sharing visited results across diamonds and across multiple roots.
+    // Visit each edge, including non-data uses of shared store operands.
     llvm::SetVector<Value> pending;
     for (Operation *op : loads) {
       auto load = cast<triton::LoadOp>(op);
@@ -189,15 +188,15 @@ struct ViewEmitter {
           return {};
         return expandAxis(flatRange(extent), id);
       }
+      if (id < 0 || id >= (kind == K::Argument ? originalArgs : 3))
+        return {};
       if (kind == K::Argument || kind == K::Grid) {
         unsigned index = kind == K::Grid ? originalArgs + id : id;
-        return id >= 0 && id < (kind == K::Grid ? 3 : originalArgs) &&
-                       index < function.getNumArguments()
+        return index < function.getNumArguments()
                    ? wide(function.getArgument(index))
                    : Value{};
       }
-      if (id < 0 || id >= 3 ||
-          (kind != K::Program && kind != K::Quotient && kind != K::Remainder))
+      if (kind == K::Unknown || kind == K::Induction)
         return {};
       Value pid = wide(r.make<triton::GetProgramIdOp>(
           loc, static_cast<triton::ProgramIDDim>(id)));
@@ -266,17 +265,15 @@ struct ViewEmitter {
     r.setInsertionPoint(op);
     auto type = cast<RankedTensorType>(value.getType()).clone(targetShape);
     auto input = column.checked.lookup(value);
-    if (auto attr = dyn_cast_if_present<Attribute>(input))
+    auto loc = op->getLoc();
+    if (auto attr = dyn_cast_if_present<Attribute>(input)) {
+      auto literal = DenseElementsAttr::get(type, cast<TypedAttr>(attr));
       bindings.map(value,
-                   r.create<arith::ConstantOp>(
-                        op->getLoc(), type,
-                        DenseElementsAttr::get(type, cast<TypedAttr>(attr)))
-                       .getResult());
-    else if (auto scalar = dyn_cast_if_present<Value>(input))
-      bindings.map(
-          value,
-          r.create<triton::SplatOp>(op->getLoc(), type, scalar).getResult());
-    else {
+                   r.create<arith::ConstantOp>(loc, type, literal).getResult());
+    } else if (auto scalar = dyn_cast_if_present<Value>(input)) {
+      bindings.map(value,
+                   r.create<triton::SplatOp>(loc, type, scalar).getResult());
+    } else {
       for (Value operand : op->getOperands())
         if (!materializeRegion(operand))
           return {};
