@@ -543,6 +543,8 @@ def test_finalized_vv_effect_markers_never_escape_sandbox(tmp_path, semantic_onl
     report = ascend.passes.ttir.rewrite_block_batching(module, factor, 0, "semantic_only" if semantic_only else "auto")
     assert report['compile_status'] == 'REWRITTEN', report
     assert (report['vv_lowering'] == 'sequential_iterations_v1') == (not semantic_only)
+    if not semantic_only:
+        assert json.loads(report['layout_json']) == dict(accesses=[], planner_version=3)
     _check_batch_mapping(module, preserve=not semantic_only)
     assert '__vv_effect_id' not in str(module)
     assert '__vv_aggregation_id' not in str(module)
@@ -944,15 +946,56 @@ def test_cv_static_clones_resolve_nested_program_queries(tmp_path, factor):
     assert len({pid for _, pid in pairs}) == factor
 
 
-@pytest.mark.parametrize("factor", [2, 4])
-@pytest.mark.parametrize("initializer", ["matrix", "constant"])
-def test_cv_spatial_control_commit_or_retry(tmp_path, factor, initializer):
-    source = _shared_accumulator_ir('m', initializer)
-    source = source.replace(
+def _uniform_if(source):
+    return source.replace(
         '    %dot =', """    %ny = tt.get_num_programs y : i32
     %ok = arith.cmpi sgt, %limit, %ny : i32
     scf.if %ok {
       %dot =""").replace('    tt.return', '    }\n    tt.return')
+
+
+@pytest.mark.parametrize("factor", [2, 4])
+@pytest.mark.parametrize("integer,control,lowering", [
+    (False, False, "rank3_masked_batch_v1"),
+    (False, True, "rank3_uniform_control_batch_v1"),
+    (True, False, "static_integer_lanes_v1"),
+    (True, True, "static_uniform_control_lanes_v1"),
+])
+def test_cv_contract_belongs_to_committed_lowering(tmp_path, factor, integer, control, lowering):
+    source = _shared_accumulator_ir('batch', 'zero').replace('tt.store %cp, %dot, %mask', 'tt.store %cp, %dot')
+    if integer:
+        def typed(line):
+            if 'tt.func public' in line or 'tt.dot ' in line:
+                return line.replace('f32', 'i8', 2).replace('f32', 'i32')
+            if line.strip().startswith(('%xp =', '%yp =', '%ap =', '%bp =', '%a =', '%b =')):
+                return line.replace('f32', 'i8')
+            return line.replace('f32', 'i32').replace('dense<0.0>', 'dense<0>')
+
+        source = '\n'.join(map(typed, source.splitlines()))
+    module = parse(tmp_path, _uniform_if(source) if control else source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, factor, 0, 'semantic_only', True, True)
+    assert report['compile_status'] == 'REWRITTEN' and module.verify(), report
+    assert report['cv_lowering'] == lowering and report['vv_lowering'] == 'disabled'
+    guard = json.loads(report['guard_json'])
+    assert ('cv_mask_contract' in guard) == (not integer)
+    assert ('cv_integer_contract' in guard) == (integer and not control)
+    assert ('cv_control_flow_contract' in guard) == control
+    assert guard.get('cv_loop_fusion_rejection') == ('CV_INTEGER_BATCH_MATMUL_UNAVAILABLE'
+                                                     if integer and control else None)
+    if control:
+        proof = guard['cv_control_flow_contract']
+        assert proof['dot_rank'] == (2 if integer else 3)
+        assert proof['for_count'] == report['operations']['scf.for'] == 0
+        assert proof['if_count'] == report['operations']['scf.if'] == 1
+    else:
+        assert 'scf.for' not in report['operations'] and 'scf.if' not in report['operations']
+
+
+@pytest.mark.parametrize("factor", [2, 4])
+@pytest.mark.parametrize("initializer", ["matrix", "constant"])
+def test_cv_spatial_control_commit_or_retry(tmp_path, factor, initializer):
+    source = _shared_accumulator_ir('m', initializer)
+    source = _uniform_if(source)
     module = parse(tmp_path, source)
     report = ascend.passes.ttir.rewrite_block_batching(module, factor, 0, 'semantic_only', True, True)
     assert report['compile_status'] == 'REWRITTEN' and module.verify(), report
@@ -990,6 +1033,7 @@ def test_collect_normalizes_only_safe_reduction_reshapes(tmp_path, kind, extra, 
     assert module.verify()
     if accepted:
         assert report["compile_status"] == "REWRITTEN", report
+        assert report["operations"].get("tt.reshape", 0) == 0
         assert "allow_reorder" not in str(module) and "__vv_aggregation_id" not in str(module)
         assert json.loads(report["computation_json"])["aggregations"][0]["lifted_axis"] == 1
     else:
