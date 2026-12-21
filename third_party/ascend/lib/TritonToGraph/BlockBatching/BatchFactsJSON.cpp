@@ -128,13 +128,26 @@ ProofJSON effectsJSON(WireBudget &budget, const BatchFacts &facts,
   auto encode = [&](Value value) {
     return budget.encode(facts.projection(), value);
   };
+  // The generic Array range constructor copies nested JSON values.
+  auto encodeAll = [&](ArrayRef<Value> values) {
+    llvm::json::Array result;
+    result.reserve(values.size());
+    for (Value v : values)
+      result.push_back(encode(v));
+    return result;
+  };
   llvm::json::Array accesses, obligations, layoutChecks, rows;
+  accesses.reserve(facts.accesses().size());
+  if (effects)
+    obligations.reserve(facts.accesses().size());
+  if (candidate)
+    rows.reserve(facts.accesses().size());
   using A = llvm::json::Array;
   const BatchLayoutResult pending;
   for (auto [id, fact] : llvm::enumerate(facts.accesses())) {
-    A loops(llvm::map_range(fact.loopIDs, [&](unsigned loopID) {
-      return budget.loopJSON(*facts.findLoop(loopID));
-    }));
+    A loops;
+    for (unsigned id : fact.loopIDs)
+      loops.push_back(budget.loopJSON(*facts.findLoop(id)));
     const auto &outcome = layouts.empty() ? pending : layouts[id];
     bool rewritten = outcome.projection.has_value();
     if (candidate && !candidate->layouts().empty()) {
@@ -146,19 +159,19 @@ ProofJSON effectsJSON(WireBudget &budget, const BatchFacts &facts,
         // Every wide intermediate executes on the full physical tile, even
         // for inactive lanes. Only a verified rewrite may publish this guard.
         const auto &view = *outcome.projection;
-        layoutChecks.push_back(llvm::json::Object{
-            {"version", 1},
-            {"axis", candidate->axis()},
-            {"factor", candidate->factor()},
-            {"access_id", static_cast<int64_t>(id)},
-            {"root", fact.root},
-            {"bytes", fact.bytes},
-            {"shape", A(plan.targetShape)},
-            {"loops", A(loops)},
-            {"positive", A{stride}},
-            {"checks", A(llvm::map_range(view.checks, encode))},
-            {"pointer_checks",
-             A{encode(view.byteBase), encode(view.byteOffset)}}});
+        layoutChecks.push_back(
+            llvm::json::Object{{"version", 1},
+                               {"axis", candidate->axis()},
+                               {"factor", candidate->factor()},
+                               {"access_id", static_cast<int64_t>(id)},
+                               {"root", fact.root},
+                               {"bytes", fact.bytes},
+                               {"shape", A(plan.targetShape)},
+                               {"loops", A(loops)},
+                               {"positive", A{stride}},
+                               {"checks", encodeAll(view.checks)},
+                               {"pointer_checks", A{encode(view.byteBase),
+                                                    encode(view.byteOffset)}}});
       }
       rows.push_back(layoutRow(slot, outcome, std::move(stride)));
     }
@@ -170,7 +183,7 @@ ProofJSON effectsJSON(WireBudget &budget, const BatchFacts &facts,
         {"mask", encode(joint.mask ? joint.mask : fact.mask)},
         {"write", fact.write},
         {"bytes", fact.bytes},
-        {"pointer_checks", A(llvm::map_range(fact.pointerChecks, encode))},
+        {"pointer_checks", encodeAll(fact.pointerChecks)},
         {"loops", std::move(loops)},
         {"volatile", fact.isVolatile},
         {"device_address", fact.deviceAddress}});
