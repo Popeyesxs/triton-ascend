@@ -28,7 +28,7 @@ class BatchGuardWriter {
   static void
   encodeGuard(BatchRewriteReport &report, const BatchFacts &facts,
               const BatchEffects &effects, int axis, int64_t factor,
-              const llvm::json::Object &extensions, const BatchPlan *plan,
+              const BatchMatrixContract &matrix, const BatchPlan *plan,
               std::optional<ArrayRef<BatchLayoutResult>> verified = {});
 };
 std::string batchEffectsText(const BatchFacts &facts);

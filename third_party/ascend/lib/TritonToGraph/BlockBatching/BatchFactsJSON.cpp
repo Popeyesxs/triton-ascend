@@ -5,7 +5,6 @@
 
 namespace mlir::triton::cfg {
 namespace {
-using llvm::json::Object;
 using Stream = llvm::json::OStream;
 
 template <typename Range>
@@ -151,9 +150,46 @@ void layoutRow(Stream &s, const BatchAccessLayout &slot,
   s.objectEnd();
 }
 
+void writeMatrix(Stream &s, const BatchMatrixContract &matrix,
+                 BatchRewriteReport &report) {
+  if (!matrix.control.empty())
+    s.attributeObject("cv_control_flow_contract", [&] {
+      s.attribute("dot_rank", matrix.mask ? 3 : 2);
+      s.attribute("for_count", report.operations["scf.for"]);
+      s.attribute("if_count", report.operations["scf.if"]);
+      s.attribute("lane_semantics", matrix.control);
+      s.attribute("uniform_bounds", true);
+      s.attribute("version", 1);
+    });
+  if (matrix.integer)
+    s.attributeObject("cv_integer_contract", [&] {
+      s.attribute("accumulator_bits", 32);
+      s.attribute("dot_rank", 2);
+      s.attribute("input_bits", 8);
+      s.attribute("lane_semantics", "original_program_clone");
+      s.attribute("version", 1);
+    });
+  if (!matrix.rejection.empty())
+    s.attribute("cv_loop_fusion_rejection", matrix.rejection);
+  if (const auto &mask = matrix.mask)
+    s.attributeObject("cv_mask_contract", [&] {
+      s.attributeArray("inputs", [&] {
+        for (auto [index, input] : llvm::enumerate(mask->inputs)) {
+          s.objectBegin();
+          s.attribute("access", input.access);
+          numbers(s, "axes", input.axes);
+          s.attribute("operand", index);
+          s.objectEnd();
+        }
+      });
+      numbers(s, "outputs", mask->outputs);
+      s.attribute("version", 1);
+    });
+}
+
 void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
                   const BatchEffects *effects, int axis, int64_t factor,
-                  const Object &extensions, const BatchPlan *candidate,
+                  const BatchMatrixContract &matrix, const BatchPlan *candidate,
                   std::optional<ArrayRef<BatchLayoutResult>> verified) {
   Proof proof{&facts.projection()};
   std::string guard, layout;
@@ -225,12 +261,7 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
   c.arrayEnd();
   if (effects) {
     g.attribute("axis", axis);
-    SmallVector<StringRef> keys;
-    for (const auto &entry : extensions)
-      keys.push_back(entry.first);
-    llvm::sort(keys);
-    for (StringRef k : keys)
-      g.attribute(k, *extensions.get(k));
+    writeMatrix(g, matrix, report);
     g.attribute("factor", factor);
     if (checks.text != "[]")
       checks.write(g, "layout_checks");
@@ -287,10 +318,9 @@ std::string batchEffectsText(const BatchFacts &facts) {
 void BatchGuardWriter::encodeGuard(
     BatchRewriteReport &report, const BatchFacts &facts,
     const BatchEffects &effects, int axis, int64_t factor,
-    const Object &extensions, const BatchPlan *plan,
+    const BatchMatrixContract &matrix, const BatchPlan *plan,
     std::optional<ArrayRef<BatchLayoutResult>> verified) {
-  writeReports(report, facts, &effects, axis, factor, extensions, plan,
-               verified);
+  writeReports(report, facts, &effects, axis, factor, matrix, plan, verified);
 }
 
 std::string batchLoopText(const BatchLoopFact &loop) {

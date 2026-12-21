@@ -7,7 +7,6 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "llvm/Support/JSON.h"
 
 namespace mlir::triton::cfg {
 
@@ -61,7 +60,7 @@ private:
   };
   std::optional<SmallVector<Aggregation, 0>> aggregations;
   StringRef computationSchedule;
-  llvm::json::Object matrixExtensions;
+  BatchMatrixContract matrix;
   bool effectsPlanned = false;
   BatchRewriteReport report;
   triton::FuncOp function;

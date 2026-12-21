@@ -221,8 +221,7 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
       if (!plan && !effects.validFor(facts))
         return failure();
       BatchGuardWriter::encodeGuard(*result, facts, effects, axis,
-                                    request.factor, matrixExtensions,
-                                    plan.get());
+                                    request.factor, matrix, plan.get());
     } else if (workspace.facts)
       result->guardJSON = batchEffectsText(*workspace.facts);
   } else if (result->status == "REWRITTEN" && result->guardJSON.empty()) {

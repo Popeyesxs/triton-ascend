@@ -14,7 +14,6 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/JSON.h"
 #include <optional>
 
 namespace mlir::triton::cfg {
@@ -83,8 +82,6 @@ Value permuteAddress(Value value, ArrayRef<int32_t> order, IRRewriter &rewriter,
     cast<triton::ExpandDimsOp>(copy).setAxis(*newAxis);
   return copy->getResult(0);
 }
-
-using A = llvm::json::Array;
 
 // This is an eligibility proof, distinct from the conservative byte-domain
 // proof (which may ignore unknown masks). Never admit a data-loaded predicate
@@ -184,13 +181,13 @@ bool constantZero(Value value) {
 // Describe which original load coordinates feed dot M/K and K/N. The launch
 // proof permits output tails only: no observed result may consume an undefined
 // reduction lane from the packaged masked batch-DMA implementation.
-std::optional<llvm::json::Object>
+std::optional<BatchMatrixContract::Mask>
 cvMaskContract(ArrayRef<triton::DotOp> dots,
                const BatchRewriteWorkspace &access) {
   if (dots.size() != 1)
     return std::nullopt;
   auto dot = dots.front();
-  A inputs, outputs;
+  BatchMatrixContract::Mask mask;
   for (unsigned operand = 0; operand < 2; ++operand) {
     Value value = dot->getOperand(operand);
     SmallVector<int32_t> axes{0, 1};
@@ -204,9 +201,7 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
         auto id = access.sourceID(op);
         if (!id)
           return std::nullopt;
-        inputs.push_back(llvm::json::Object{{"access", *id},
-                                            {"operand", operand},
-                                            {"axes", A{axes[0], axes[1]}}});
+        mask.inputs[operand] = {*id, {axes[0], axes[1]}};
         break;
       }
       if (auto trans = dyn_cast<triton::TransOp>(op)) {
@@ -221,12 +216,10 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
   }
   for (auto [id, fact] : llvm::enumerate(access.facts->accesses()))
     if (fact.write)
-      outputs.push_back(static_cast<int64_t>(id));
-  if (outputs.empty())
+      mask.outputs.push_back(id);
+  if (mask.outputs.empty())
     return std::nullopt;
-  return llvm::json::Object{{"version", 1},
-                            {"inputs", std::move(inputs)},
-                            {"outputs", std::move(outputs)}};
+  return mask;
 }
 
 } // namespace
@@ -442,19 +435,6 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
     ++report.structuredMasks;
   }
 
-  auto extendGuard = [&](StringRef semantics, int dotRank, StringRef key = {},
-                         llvm::json::Value value = nullptr) {
-    if (!key.empty())
-      matrixExtensions[key] = std::move(value);
-    if (cvControlFlow)
-      matrixExtensions["cv_control_flow_contract"] = llvm::json::Object{
-          {"version", 1},
-          {"lane_semantics", semantics},
-          {"uniform_bounds", true},
-          {"dot_rank", dotRank},
-          {"for_count", static_cast<int64_t>(report.operations["scf.for"])},
-          {"if_count", static_cast<int64_t>(report.operations["scf.if"])}};
-  };
   auto finishRankTwo = [&]() -> Result {
     if (failed(setGridMapping())) {
       if (plan->strategy() == BatchStrategy::MatrixSpatial)
@@ -465,12 +445,15 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
     report.laneWidth = request.factor;
     return publish(BatchSchedule::ProgramLanes);
   };
-  auto staticLanes = [&](StringRef lowering, StringRef key = {},
-                         llvm::json::Value value = nullptr) -> Result {
+  auto staticLanes = [&](StringRef lowering,
+                         StringRef fallback = {}) -> Result {
     if (validated.size() > 8192 / request.factor)
       return reject("CV_STATIC_LANE_CODE_SIZE_EXCEEDED");
-    if (!key.empty())
-      extendGuard("original_program_clone", 2, key, std::move(value));
+    matrix.integer = integerCV && fallback.empty();
+    if (!fallback.empty()) {
+      matrix.control = "original_program_clone";
+      matrix.rejection = fallback.str();
+    }
     report.cvLowering = lowering.str();
     if (!acceptPlan(BatchStrategy::MatrixStaticLanes, logicalAxis) ||
         failed(rewriteStructuredCV()))
@@ -480,7 +463,6 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
 
   if (cvControlFlow && !sharedCV && !request.cvBatchMatmul.value_or(false))
     return staticLanes("static_uniform_control_lanes_v1",
-                       "cv_loop_fusion_rejection",
                        "CV_LOOP_BATCH_MATMUL_DISABLED");
 
   auto tryFusion = [&]() -> Result {
@@ -499,7 +481,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
         report.cvLowering = report.cvLowering == "m_concat_matmul"
                                 ? "m_concat_matmul_uniform_control"
                                 : "n_concat_matmul_uniform_control";
-        extendGuard("spatial_concatenation", 2);
+        matrix.control = "spatial_concatenation";
       }
       return finishRankTwo();
     }
@@ -509,16 +491,10 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
     if (integerCV) {
       if (cvControlFlow)
         return reject("CV_INTEGER_BATCH_MATMUL_UNAVAILABLE");
-      return staticLanes(
-          "static_integer_lanes_v1", "cv_integer_contract",
-          llvm::json::Object{{"version", 1},
-                             {"input_bits", 8},
-                             {"accumulator_bits", 32},
-                             {"lane_semantics", "original_program_clone"},
-                             {"dot_rank", 2}});
+      return staticLanes("static_integer_lanes_v1");
     }
-    MatrixLanes matrix{workspace};
-    std::optional<llvm::json::Object> batchContract;
+    MatrixLanes lanes{workspace};
+    std::optional<BatchMatrixContract::Mask> batchContract;
     bool batchMatmul = request.cvBatchMatmul.value_or(false);
     auto splits = llvm::make_filter_range(
         workspace.programSplits,
@@ -560,8 +536,9 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
         batchContract = cvMaskContract(dots, workspace);
       if (!batchContract)
         return reject("CV_MASKED_DOT_COORDINATES_NOT_PROVEN");
-      extendGuard("independent_batch", 3, "cv_mask_contract",
-                  std::move(*batchContract));
+      matrix.mask = std::move(batchContract);
+      if (cvControlFlow)
+        matrix.control = "independent_batch";
       // Keep the original masked-load values and masked-store effects. There
       // is no all-true launch proof and no mask erasure in this path.
       report.cvLowering = cvControlFlow ? "rank3_uniform_control_batch_v1"
@@ -571,7 +548,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
     }
     if (!acceptPlan(BatchStrategy::MatrixBatch, logicalAxis))
       return failure();
-    return lowerLanes(batchMatmul ? &matrix : nullptr);
+    return lowerLanes(batchMatmul ? &lanes : nullptr);
   };
   if (!cvControlFlow)
     return tryFusion();
@@ -585,13 +562,12 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
     return attempt;
   report = std::move(before);
   diagnosticOp = source;
-  matrixExtensions = llvm::json::Object{};
+  matrix = {};
   workspace.invalidateGenerated();
   if (plan) {
     pendingEffects = plan->effects();
     plan.reset();
   }
-  return staticLanes("static_uniform_control_lanes_v1",
-                     "cv_loop_fusion_rejection", attempt->reason);
+  return staticLanes("static_uniform_control_lanes_v1", attempt->reason);
 }
 } // namespace mlir::triton::cfg

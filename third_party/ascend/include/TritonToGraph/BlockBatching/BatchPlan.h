@@ -33,6 +33,25 @@ struct BatchEffects {
         terminalReads, [&](unsigned id) { return id < invariantLoads.size(); });
   }
 };
+// Only source access IDs and the two applied permutations outlive the dot.
+// No operation or region from a discarded matrix attempt may escape.
+struct BatchMatrixContract {
+  struct Mask {
+    struct Input {
+      unsigned access;
+      int32_t axes[2];
+    } inputs[2];
+    SmallVector<unsigned, 1> outputs;
+  };
+  std::optional<Mask> mask;
+  std::string rejection;
+  StringRef control;
+  bool integer = false;
+  bool empty() const {
+    return !mask && rejection.empty() && control.empty() && !integer;
+  }
+};
+
 // All consumers share exactly the decision validated by createChecked. Layout
 // and effect buffers transfer only on success so refusals can still report
 // the original obligations.

@@ -38,7 +38,7 @@ BatchRewrite::publish(BatchSchedule emitted,
     return module.emitError(reason), failure();
   };
   if (!plan || plan->schedule() != emitted || plan->isMatrix() != request.cv ||
-      (!request.cv && !matrixExtensions.empty()))
+      (!request.cv && !matrix.empty()))
     return fail("invalid finalized batch strategy");
   if (layouts.size() != plan->layouts().size())
     return fail("incomplete finalized batch layouts");
@@ -72,11 +72,7 @@ BatchRewrite::publish(BatchSchedule emitted,
         transform.gridStrideAbiVerified)
       return fail("invalid finalized batch grid transform");
   }
-  if (request.cv) {
-    for (const auto &entry : matrixExtensions)
-      if (!StringRef(entry.first).starts_with("cv_"))
-        return fail("invalid matrix guard extension");
-  } else {
+  if (!request.cv) {
     // Source memory policy is authoritative even after the original IR is gone.
     const auto &facts = plan->facts();
     SmallVector<size_t> counts(facts.accesses().size());
@@ -106,7 +102,7 @@ BatchRewrite::publish(BatchSchedule emitted,
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");
   BatchGuardWriter::encodeGuard(report, plan->facts(), plan->effects(),
-                                plan->axis(), plan->factor(), matrixExtensions,
+                                plan->axis(), plan->factor(), matrix,
                                 plan.get(), layouts);
   report.status = "REWRITTEN";
   report.reason.clear();
