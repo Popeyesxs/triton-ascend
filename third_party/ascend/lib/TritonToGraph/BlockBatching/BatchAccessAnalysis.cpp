@@ -200,8 +200,12 @@ struct AccessAnalysis {
     if (value.hasOneUse())
       return project();
     for (const Summary &s : summaries[value]) {
+      // Device reads permit unknown addresses. A known numeric result is
+      // identical under either policy, including its expanded source cost.
       if (s.maskDepth == maskDepth && s.scalarBounds == scalarBounds &&
-          s.deviceAddress == allowDeviceAddress && axes == s.axes &&
+          axes == s.axes &&
+          (s.deviceAddress == allowDeviceAddress ||
+           (!maskDepth && !ir.uses(s.result).unknown)) &&
           charge(s.cost))
         return s.result;
     }
