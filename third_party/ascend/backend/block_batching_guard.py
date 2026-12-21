@@ -467,9 +467,11 @@ class ByteDomain(_Expressions):
             for root in roots:
                 hit = self.memo.get(id(root))
                 if hit and self.budget >= hit[2] and _same_expression(node, root):
-                    node = root
+                    self.budget -= hit[2]
+                    steps.append(hit[1])
                     break
-            steps.append(self.expression(node))
+            else:
+                steps.append(self.expression(node))
         self.validate()
         pointer = _pointer(pointer)
         for step in steps:
