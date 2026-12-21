@@ -1,12 +1,10 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchAffine.h"
-#include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchLoopSchedule.h"
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
 #include <tuple>
 #include <utility>
@@ -335,62 +333,5 @@ SmallVector<BatchAccessLayout, 0> BatchLayoutPlanner::plan(int axis,
     }
   }
   return plans;
-}
-std::string serializeBatchLayouts(ArrayRef<BatchAccessLayout> plans,
-                                  ArrayRef<BatchLayoutResult> results) {
-  static constexpr StringLiteral masks[] = {
-      "unknown", "shared", "independent_axes", "linear_prefix"};
-  llvm::json::Array rows;
-  for (const auto &slot : plans) {
-    const auto &plan = *slot.geometry;
-    using Array = llvm::json::Array;
-    auto *outcome = results.empty() ? nullptr : &results[slot.accessID];
-    bool rewritten = outcome && outcome->projection;
-    bool refused = outcome && !outcome->refusal.empty();
-    auto action = refused ? BatchLayoutPlan::Keep : plan.action;
-    auto effectiveShape = llvm::make_filter_range(
-        plan.shape, [](int64_t extent) { return extent != 1; });
-    rows.push_back(llvm::json::Object{
-        {"access_id", slot.accessID},
-        {"action", action == BatchLayoutPlan::Keep         ? "Keep"
-                   : action == BatchLayoutPlan::MemoryView ? "MemoryView"
-                                                           : "PointwiseRegion"},
-        {"selected_grid_axis", plan.gridAxis},
-        {"local_axes", Array(plan.localAxes)},
-        {"original_shape", Array(plan.shape)},
-        {"effective_shape", Array(effectiveShape)},
-        {"control_flow_independent", slot.controlFlowIndependent},
-        {"tile_extent", plan.tileExtent},
-        {"origin", plan.origin},
-        {"reason", refused ? outcome->refusal : plan.reason},
-        {"mask_class", masks[plan.maskClass]},
-        {"source_location", slot.location},
-        {"rewritten", rewritten},
-        {"bridge", !rewritten ? "not_applied"
-                   : action == BatchLayoutPlan::PointwiseRegion
-                       ? "direct_pointwise"
-                       : "ordered_view"},
-        {"expected_memory_form",
-         rewritten ? "strided_block_candidate" : "semantic"},
-        {"symbolic_bridge",
-         plan.symbolicBridge == Bridge::Proven        ? "proven"
-         : plan.symbolicBridge == Bridge::Unsupported ? "unsupported"
-         : plan.symbolicBridge == Bridge::Unknown     ? "unknown"
-                                                      : "not_required"},
-        {"symbolic_layout", plan.symbolic},
-        {"symbolic_stride",
-         plan.projection->uses(plan.elementStride).parameter},
-        {"requires_layout_guard",
-         plan.action != BatchLayoutPlan::Keep && plan.linearMemoryView},
-        {"element_stride", guardJSON(*plan.projection, plan.elementStride)},
-        // A materialized view also needs absolute pointer bounds.
-        {"proof_scope", rewritten ? "original_and_layout_runtime_guard"
-                                  : "existing_guard_no_wrap"}});
-  }
-  return llvm::formatv("{0}",
-                       llvm::json::Value(llvm::json::Object{
-                           {"planner_version", kBatchLayoutPlannerVersion},
-                           {"accesses", std::move(rows)}}))
-      .str();
 }
 } // namespace mlir::triton::cfg

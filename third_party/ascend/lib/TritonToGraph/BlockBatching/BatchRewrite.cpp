@@ -211,12 +211,21 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
   if (aggregations && result->computationJSON.empty())
     result->computationJSON = llvm::formatv("{0}", computationJSON()).str();
   if (result->status == "REJECTED") {
-    if (result->guardJSON.empty() && workspace.facts)
+    // Once a plan exists it owns the obligations. Otherwise the pending
+    // proof or the original effects are the only available diagnostics.
+    if (plan)
+      BatchGuardWriter::encodeGuard(*result, *plan, std::nullopt,
+                                    matrixExtensions);
+    else if (effectsPlanned) {
+      auto guard =
+          encodeBatchPendingGuard(*workspace.facts, pendingEffects, axis,
+                                  request.factor, matrixExtensions);
+      if (!guard)
+        return failure();
+      result->guardJSON = std::move(*guard);
+    } else if (workspace.facts)
       result->guardJSON =
           llvm::formatv("{0}", batchEffectsJSON(*workspace.facts)).str();
-    if (plan && (plan->strategy() == BatchStrategy::VectorLanes ||
-                 plan->strategy() == BatchStrategy::MatrixBatch))
-      result->layoutJSON = serializeBatchLayouts(plan->layouts());
   } else if (commit && result->status == "REWRITTEN") {
     source->setAttrs(module->getAttrs());
     source.getBodyRegion().takeBody(module.getBodyRegion());
@@ -521,18 +530,7 @@ BatchRewrite::Result BatchRewrite::checkLoops() {
 
   if (!request.cv && failed(planEffects()))
     return reject("UNPROVEN_MEMORY_NONINTERFERENCE");
-  auto result = request.cv ? rewriteCV() : rewriteVV();
-  // Before acceptance the candidate owns the obligations. After acceptance
-  // the immutable plan owns them. Declines retain diagnostic evidence only.
-  if (succeeded(result) && result->status == "REJECTED" && effectsPlanned) {
-    auto guard = encodeBatchPendingGuard(
-        *workspace.facts, plan ? plan->effects() : pendingEffects, axis,
-        request.factor, matrixExtensions);
-    if (!guard)
-      return failure();
-    result->guardJSON = std::move(*guard);
-  }
-  return result;
+  return request.cv ? rewriteCV() : rewriteVV();
 }
 
 LogicalResult BatchRewrite::planEffects() {

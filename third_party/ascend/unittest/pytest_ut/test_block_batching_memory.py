@@ -822,7 +822,10 @@ def test_layout_proof_scope_follows_materialized_access_ids(tmp_path, policy):
     report = ascend.passes.ttir.rewrite_block_batching(parse(tmp_path, source), 2, 1, policy)
     assert report['compile_status'] == 'REWRITTEN', report
     actual = json.loads(report['layout_json'])['accesses']
-    checked = [x['access_id'] for x in json.loads(report['guard_json']).get('layout_checks', [])]
+    checks = json.loads(report['guard_json']).get('layout_checks', [])
+    checked = [x['access_id'] for x in checks]
+    for check in checks:
+        assert check['positive'] == [actual[check['access_id']]['element_stride']]
     assert checked == ([0, 1] if policy == 'auto' else [])
     assert all(a['proof_scope'] == 'existing_guard_no_wrap' for a in planned)
     for a in planned + actual:

@@ -105,9 +105,7 @@ BatchRewrite::publish(BatchSchedule emitted,
   }
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");
-  report.layoutJSON = serializeBatchLayouts(plan->layouts(), layouts);
-  report.guardJSON =
-      BatchGuardWriter::encodeGuard(*plan, layouts, matrixExtensions);
+  BatchGuardWriter::encodeGuard(report, *plan, layouts, matrixExtensions);
   report.status = "REWRITTEN";
   report.reason.clear();
   return std::move(report);

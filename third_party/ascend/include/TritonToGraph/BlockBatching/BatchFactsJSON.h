@@ -2,7 +2,6 @@
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_FACTS_JSON_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_FACTS_JSON_H
 #include "TritonToGraph/BlockBatching/BatchFacts.h"
-#include "TritonToGraph/BlockBatching/BatchLoopFacts.h"
 #include "TritonToGraph/BlockBatching/BatchPlan.h"
 #include "llvm/Support/JSON.h"
 
@@ -19,13 +18,16 @@
 // owned MLIR scalar projections without depending on JSON.
 namespace mlir::triton::cfg {
 
+struct BatchRewriteReport;
 // Only the rewrite transaction can emit an executable contract, after
 // verifying the finalized IR. Standalone analysis has no publication API.
 class BatchGuardWriter {
   friend class BatchRewrite;
-  static std::string encodeGuard(const BatchPlan &plan,
-                                 ArrayRef<BatchLayoutResult> layouts,
-                                 const llvm::json::Object &extensions);
+  // A missing outcome describes a decline. A verified schedule may have
+  // an empty outcome, for instance when it groups loop iterations.
+  static void encodeGuard(BatchRewriteReport &report, const BatchPlan &plan,
+                          std::optional<ArrayRef<BatchLayoutResult>> verified,
+                          const llvm::json::Object &extensions);
 };
 llvm::json::Value batchEffectsJSON(const BatchFacts &facts);
 // Diagnostic-only pending proof; successful contracts require a finalized
@@ -34,8 +36,6 @@ std::optional<std::string>
 encodeBatchPendingGuard(const BatchFacts &facts, const BatchEffects &effects,
                         int axis, int64_t factor,
                         const llvm::json::Object &extensions);
-
-llvm::json::Value guardJSON(const BatchProjection &ir, Value expr);
 
 // These five keys and their shapes predate the in-memory type refactoring;
 // changing the data types must not change the wire format.
