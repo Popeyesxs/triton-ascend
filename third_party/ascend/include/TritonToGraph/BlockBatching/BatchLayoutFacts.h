@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
-#include "TritonToGraph/BlockBatching/BatchProjection.h"
+#include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include <memory>
@@ -18,7 +18,12 @@ struct BatchLayoutPlan {
   int gridAxis = -1;
   SmallVector<int64_t> localAxes, shape;
   int64_t tileExtent = 0, origin = 0;
-  Value elementOrigin, elementStride;
+  // Only a selected view needs SSA for the origin and residual weights.
+  BatchAffineForm elements;
+  std::optional<BatchCoefficient> stride;
+  Value elementStride() const {
+    return stride ? elements.emit(*projection, *stride) : Value{};
+  }
   enum class Bridge { NotRequired, Proven, Unsupported, Unknown };
   Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;
@@ -33,8 +38,6 @@ struct BatchLayoutPlan {
       return {};
     return id - (shape.size() - targetShape.size());
   }
-  // Original SSA inputs paired with their element or mask coefficients.
-  SmallVector<std::pair<Value, Value>> restTerms;
   SmallVector<std::pair<Value, int64_t>, 0> maskInductions;
   bool loopUnitsMatch = true;
   SmallVector<Value> residualMasks;

@@ -436,14 +436,17 @@ struct ViewEmitter {
     // Keep the scalar and tensor addptr steps separate. Lower the same values
     // used by the two byte endpoints and all intermediate no-wrap checks.
     Value offset = local;
-    if (literal(plan.elementStride) != 1) {
-      base = mul(base, plan.elementStride);
-      offset = mul(offset, plan.elementStride);
+    if (!plan.stride->is(1)) {
+      Value stride = plan.elementStride();
+      base = mul(base, stride);
+      offset = mul(offset, stride);
     }
-    if (literal(plan.elementOrigin) != 0)
-      base = add(base, plan.elementOrigin);
-    for (auto [v, weight] : plan.restTerms) {
-      auto [kind, id, divisor] = ir.binding(v);
+    const auto &elements = plan.elements;
+    if (!elements.offset.is(0))
+      base = add(base, elements.emit(ir, elements.offset));
+    for (const auto &[key, input, weight] : elements.terms) {
+      Value v = input;
+      auto [kind, id, divisor] = key;
       if (kind == K::Coordinate) {
         auto axis = plan.mappedAxis(id);
         if (!axis)
@@ -452,7 +455,7 @@ struct ViewEmitter {
       } else if (kind == K::Induction)
         v = iv(v);
       Value &part = kind == K::Coordinate ? offset : base;
-      part = add(part, literal(weight) == 1 ? v : mul(v, weight));
+      part = add(part, weight.is(1) ? v : mul(v, elements.emit(ir, weight)));
     }
     view.scalar = lower(base);
     view.tensor = lower(offset);
@@ -571,7 +574,7 @@ bool BatchRewrite::probeColumnRegion(
   if (plans.empty() || llvm::any_of(plans, [](const BatchAccessLayout &slot) {
         const auto &plan = *slot.geometry;
         return plan.action != BatchLayoutPlan::PointwiseRegion ||
-               cfg::literal(plan.elementStride) != 1;
+               !plan.stride || !plan.stride->is(1);
       }))
     return false;
   ColumnRegion region(&function.getBody().front());

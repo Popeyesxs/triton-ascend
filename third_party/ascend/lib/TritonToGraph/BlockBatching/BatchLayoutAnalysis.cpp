@@ -140,21 +140,20 @@ struct LayoutProof {
     auto stride = byteStride.divide(fact.bytes);
     if (!origin || !stride)
       return "NON_ELEMENT_ALIGNED_LAYOUT";
+    plan.elements.columns = address.columns;
+    plan.elements.offset = std::move(*origin);
+    plan.stride = std::move(stride);
     plan.symbolic = address.symbolic();
     bool leading = leadingAxes(plan.localAxes);
-    bool column =
-        fact.shape.size() == 2 && plan.localAxes == SmallVector<int64_t>{1};
+    bool column = fact.shape.size() == 2 && plan.localAxes.front() == 1;
     // A rank-one tile can have a separate, uniform grid row origin.
     bool rowVector = fact.shape.size() == 1 && fact.loopIDs.empty() &&
-                     plan.localAxes == SmallVector<int64_t>{0} &&
                      llvm::any_of(address.terms, [&](const auto &term) {
                        auto [kind, id, divisor] = term.key;
                        return kind == K::Program && id != plan.gridAxis &&
                               !term.coefficient.is(0);
                      });
-    plan.elementOrigin = address.emit(ir, *origin);
-    plan.elementStride = address.emit(ir, *stride);
-    bool contiguous = (column || rowVector) && stride->is(1);
+    bool contiguous = (column || rowVector) && plan.stride->is(1);
     auto unsupported = [&]() {
       plan.symbolicBridge = Bridge::Unsupported;
       return "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
@@ -167,8 +166,8 @@ struct LayoutProof {
       return n < 0 ? -__int128(n) : __int128(n);
     };
     __int128 maxCoordinate = (__int128(INT32_MAX) + factor) * plan.tileExtent;
-    __int128 magnitude =
-        maxCoordinate * stride->constant + magnitudeOf(origin->constant);
+    __int128 magnitude = maxCoordinate * plan.stride->constant +
+                         magnitudeOf(plan.elements.offset.constant);
     bool simple = (leading || column) && fact.shape.size() <= 3;
     // BatchInput order fixes the ABI order, then axis and divisor.
     for (const auto &[key, input, coefficient] : address.terms) {
@@ -184,17 +183,15 @@ struct LayoutProof {
       // A closed unit-column region may retain dynamic pitches. Loop induction
       // offsets and uniform program splits carry their own runtime proofs.
       bool division = kind == K::Quotient || kind == K::Remainder;
-      if (kind != K::Induction && !division &&
-          ((kind != K::Coordinate && kind != K::Program && kind != K::Grid) ||
-           (!contiguous && !scaled->parameters.empty())))
+      if (kind != K::Induction && !division && !contiguous &&
+          !scaled->parameters.empty())
         simple = false;
       plan.symbolic |= division;
       magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
-      Value weight = address.emit(ir, *scaled);
       if (kind == K::Induction)
-        plan.loopUnitsMatch &=
-            origin->is(0) && (stride->is(1) || weight == plan.elementStride);
-      plan.restTerms.emplace_back(input, weight);
+        plan.loopUnitsMatch &= plan.elements.offset.is(0) &&
+                               (plan.stride->is(1) || *scaled == *plan.stride);
+      plan.elements.terms.push_back({key, input, std::move(*scaled)});
     }
     __int128 maxIndex = maxCoordinate + plan.origin;
     if ((!plan.symbolic && magnitude * fact.bytes > INT64_MAX) ||

@@ -100,7 +100,7 @@ llvm::json::Object layoutRow(const BatchAccessLayout &slot,
        rewritten ? "strided_block_candidate" : "semantic"},
       {"symbolic_bridge", bridges[static_cast<unsigned>(plan.symbolicBridge)]},
       {"symbolic_layout", plan.symbolic},
-      {"symbolic_stride", plan.projection->uses(plan.elementStride).parameter},
+      {"symbolic_stride", plan.stride && !plan.stride->parameters.empty()},
       {"requires_layout_guard",
        plan.action != BatchLayoutPlan::Keep && plan.linearMemoryView},
       {"element_stride", std::move(stride)},
@@ -154,7 +154,7 @@ ProofJSON effectsJSON(WireBudget &budget, const BatchFacts &facts,
       const auto &slot = candidate->layouts()[id];
       const auto &plan = *slot.geometry;
       // One encoding feeds both the diagnostic and the verified obligation.
-      auto stride = encode(plan.elementStride);
+      auto stride = encode(plan.elementStride());
       if (rewritten) {
         // Every wide intermediate executes on the full physical tile, even
         // for inactive lanes. Only a verified rewrite may publish this guard.
