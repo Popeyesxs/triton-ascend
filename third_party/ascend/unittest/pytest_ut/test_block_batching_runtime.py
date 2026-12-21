@@ -1253,3 +1253,42 @@ def test_bound_schema_reuses_only_validated_slots(monkeypatch):
     assert malformed([0, 0, 1], grid) == (False, "INVALID_MEMORY_ARGUMENT")
     assert malformed([4096, 8192, 1], grid) == (False, "INVALID_PROOF_SCHEMA")
     assert bound([8192, 16384, 1], grid)[0]
+
+
+@pytest.mark.parametrize("change", ["missing", "empty", "duplicate", "axis", "boolean_id", "legacy", "float",
+                                    "rewritten", "no_check", "extra_check", "wrong_check", "no_schedule"])
+def test_native_layout_covers_exactly_the_guarded_accesses(change):
+    reports = importlib.import_module(PACKAGE + '.block_batching_report')
+    report = _candidate_grid('lanes', 2)['block_batching']
+    report.update(owner='block_batching', layout=dict(planner_version=3, accesses=[]))
+    rows = report['layout']['accesses']
+    for i in range(2):
+        rows.append(dict(access_id=i, rewritten=i == 1, selected_grid_axis=2, original_shape=[4],
+                         symbolic_bridge="not_required"))
+    checks = [dict(access_id=1)]
+    report['guard'].update(accesses=[{}, {}], layout_checks=checks)
+    assert reports.vv_layout_refusal(report, current=True) is None
+    if change == "missing":
+        rows.pop()
+    elif change == "empty":
+        rows.clear()
+    elif change == "duplicate":
+        rows[1]['access_id'] = 0
+    elif change == "axis":
+        rows[0]['selected_grid_axis'] = 0
+    elif change == "boolean_id":
+        rows[0]['access_id'] = False
+    elif change in ("legacy", "float"):
+        report['layout']['planner_version'] = 2 if change == "legacy" else 3.0
+    elif change == "rewritten":
+        rows[1]['rewritten'] = 1
+    elif change == "no_check":
+        checks.clear()
+    elif change == "extra_check":
+        checks.append(dict(access_id=1))
+    elif change == "wrong_check":
+        checks[0]['access_id'] = 0
+    else:
+        report['vv_lowering'] = "sequential_iterations_v1"
+    with pytest.raises(worker_module.BatchCompileError, match="CANDIDATE_LAYOUT_MISMATCH"):
+        reports.vv_layout_refusal(report, current=True)

@@ -6,6 +6,7 @@ follow successful compilation and verification of the output binary.
 UB numbers are optional diagnostics, not another resource admission gate.
 """
 from .block_batching import _is_cv_report
+from .block_batching_guard import _matches_int
 from .block_batching_worker import BatchCompileError, BatchDecline
 
 VALIDATION_POLICY = "ta_only_v1"
@@ -71,6 +72,8 @@ def _admit_batch_rewrite(report, opt, layout_policy, batch_source):
         }
         return BatchDecline(report["reason"], "ttir", analysis={"stage": "source", **analysis})
     report["layout"] = json.loads(report.pop("layout_json"))
+    if type(report["layout"]) is not dict:
+        raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
     report["layout"].update(requested_policy=opt.block_batching_layout, selected_policy=layout_policy)
     report["guard"] = json.loads(report.pop("guard_json"))
     # Check the native mapping before signing it, without overwriting its axis.
@@ -85,16 +88,16 @@ def _admit_batch_rewrite(report, opt, layout_policy, batch_source):
             raise BatchCompileError("CV_MASKED_BATCH_DOT_CONTRACT_MISSING", kind="InvalidArtifact", stage="ttir")
         if reason:
             return BatchDecline(reason, "ttir")
-    bind_plan(report["guard"], batch_source)
     report["owner"] = "block_batching"
     refusal = vv_computation_refusal(report)
     if refusal:
         analysis = dict(stage="source", computation=report["computation"], operations=report["operations"])
         return BatchDecline(refusal, "ttir", analysis=analysis)
-    refusal = vv_layout_refusal(report)
+    refusal = vv_layout_refusal(report, current=True)
     if refusal:
         analysis = {key: report[key] for key in ("selected_axis", "operations", "layout", "computation")}
         return BatchDecline(refusal, "ttir", analysis=analysis)
+    bind_plan(report["guard"], batch_source)
     report["admission"] = {"version": 1, "source": "proven", "layout": "proven", "memory_lowering": "pending"}
 
 
@@ -120,7 +123,7 @@ def _independent_rows(rows, operations):
         and a.get("mask_class") == "independent_axes" for a, rank in rows)
 
 
-def vv_layout_refusal(report):
+def vv_layout_refusal(report, *, current=False):
     """Conservative structural matching for independent row pointwise bodies.
 
     Proven top-level rows may use the structured backend path. Incomplete
@@ -135,6 +138,26 @@ def vv_layout_refusal(report):
     # proves disjoint writes. Require the layout proof before backend lowering.
     layout = report.get("layout", {})
     accesses = layout.get("accesses", [])
+    if current:
+        guard = report["guard"]
+        grouped = report.get("vv_lowering") == "sequential_iterations_v1"
+        checks = guard.get("layout_checks", [])
+        if (not _matches_int(layout, "planner_version", 3) or not isinstance(layout.get("accesses"), list)
+                or not isinstance(checks, list) or grouped != ("loop_schedule" in guard)
+                or not isinstance(guard.get("accesses"), list)
+                or len(accesses) != (0 if grouped else len(guard["accesses"])) or (not grouped and not accesses)):
+            raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
+        pos = 0
+        for i, a in enumerate(accesses):
+            if (type(a) is not dict or not _matches_int(a, "access_id", i) or type(a.get("rewritten")) is not bool
+                    or not _matches_int(a, "selected_grid_axis", guard["axis"])):
+                raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
+            if a["rewritten"]:
+                if pos >= len(checks) or type(checks[pos]) is not dict or not _matches_int(checks[pos], "access_id", i):
+                    raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
+                pos += 1
+        if pos != len(checks):
+            raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
     if layout.get("planner_version", 2) >= 3:
         if any(a.get("symbolic_bridge") not in ("not_required", "proven") for a in accesses):
             return "VV_SYMBOLIC_LAYOUT_NOT_PROVEN"
