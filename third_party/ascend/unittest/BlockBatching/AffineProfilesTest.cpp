@@ -81,6 +81,7 @@ static void checkLoopArithmetic(std::shared_ptr<BatchProjection> storage) {
     assert(batchLoopIterationArithmetic(loop, 3) == status);
   };
   check(Result::StaticSafe, 3);
+  assert(!batchLoopBoundsAreLaneUniform(loop, 32));
   loop.upper = c(2);
   check(Result::StaticSafe, 0);
   loop.upper = ir.input(K::Argument, 0, 64);
@@ -210,7 +211,30 @@ static void checkLocalReuse(mlir::MLIRContext &context) {
   assert(make(1) != x && make(1) != early);
 }
 
+static void checkMissingLoop() {
+  auto straight = isSafeToBatchLoop(nullptr, 0);
+  assert(straight.hasValue() && !std::move(straight).takeValue());
+  BatchLoopFact invalid;
+  assert(!batchLoopConstantStep(invalid));
+  assert(!batchLoopHasProvenPositiveStep(invalid));
+  assert(!batchLoopBoundsAreLaneUniform(invalid, 0));
+  assert(!batchLoopConstantTripCount(invalid));
+  assert(batchLoopTripCountDivisor(invalid) == 1);
+  assert(batchLoopIterationArithmetic(invalid, 2) ==
+         BatchLoopArithmetic::Unsafe);
+  BatchLogicalAxis axis{BatchLogicalAxis::Cyclic, 0, 0, 1};
+  assert(selectBatchLoopLowering(&invalid, &axis, 2) ==
+         BatchSchedule::ProgramLanes);
+  mlir::IRMapping missing;
+  bindBatchLogicalAxis(invalid, missing);
+  assert(missing.getValueMap().empty());
+  auto refusal = isSafeToBatchLoop(&invalid, 0);
+  assert(!refusal.hasValue() &&
+         refusal.diagnostic().reason == "UNPROVEN_LOOP_COALESCING");
+}
+
 int main() {
+  checkMissingLoop();
   mlir::MLIRContext context;
   auto storage = std::make_shared<BatchProjection>(&context);
   checkLocalReuse(context);
@@ -259,6 +283,9 @@ int main() {
   assert(range.getDefiningOp<arith::AddIOp>());
   auto iv = ir.input(K::Induction, 2, 32);
   BatchLoopFact loop{2, 32, pid, value(12), value(1), true, storage};
+  BatchProjection foreign(pid.getContext());
+  auto external = foreign.input(K::Induction, 2, 32);
+  assert(!normalizeBatchAccessOnLogicalAxis(external, loop));
   auto normalized = normalizeBatchAccessOnLogicalAxis(iv, iv, loop);
   assert(normalized.first == normalized.second &&
          normalized.first == ir.make<arith::AddIOp>(pid, iv));
@@ -471,10 +498,4 @@ int main() {
   assert(ir.integerFacts(mul(narrow, value(5))).constant == -5);
   assert(ir.integerFacts(mul(negative, value(-1))).constant ==
          -int64_t(UINT32_MAX));
-  auto straight = isSafeToBatchLoop(nullptr, 0);
-  assert(straight.hasValue() && !std::move(straight).takeValue());
-  BatchLoopFact invalid;
-  auto refusal = isSafeToBatchLoop(&invalid, 0);
-  assert(!refusal.hasValue() &&
-         refusal.diagnostic().reason == "UNPROVEN_LOOP_COALESCING");
 }

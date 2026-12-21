@@ -93,6 +93,28 @@ int main() {
         "loop table order is independent of the access nesting order");
   BatchFacts::Access dangling;
   auto owner = std::make_shared<BatchProjection>(&context);
+  auto borrowed = vv->access(0);
+  borrowed.loopIDs.clear();
+  check(!BatchFacts::createChecked({borrowed}, {}, owner),
+        "the borrowed offset belongs to an older projection");
+  borrowed.byteOffset = owner->constant(0);
+  check(!BatchFacts::createChecked({borrowed}, {}, owner),
+        "a pointer check cannot outlive its original block");
+  borrowed.pointerChecks.clear();
+  borrowed.mask = vv->projection().constant(0, 1);
+  check(!BatchFacts::createChecked({borrowed}, {}, owner),
+        "a predicate cannot be imported from another projection");
+  borrowed.joint.mask = borrowed.mask;
+  borrowed.mask = {};
+  check(!BatchFacts::createChecked({borrowed}, {}, owner),
+        "joint writes require the same projection");
+  auto staleLoop = vv->loops().front();
+  staleLoop.projection = owner;
+  check(!BatchFacts::createChecked({}, {staleLoop}, owner),
+        "updating the owner cannot rebind old bounds");
+  auto emptyLoop = batchLoopJSON({});
+  check(emptyLoop.getAsObject()->get("step")->getAsNull().has_value(),
+        "missing bounds have no serialized proof");
   dangling.joint.width = 2;
   check(!BatchFacts::createChecked({dangling}, {}, owner),
         "a joint store must carry its replacement byte offset");

@@ -158,11 +158,13 @@ llvm::json::Value guardJSON(const BatchProjection &ir, Value v) {
   return A{name, bits, encode(x), encode(y)};
 }
 llvm::json::Value batchLoopJSON(const BatchLoopFact &loop) {
+  auto *ir = loop.owner();
+  auto encode = [&](Value v) { return ir ? guardJSON(*ir, v) : nullptr; };
   return llvm::json::Object{{"id", loop.id},
                             {"bits", loop.bits},
-                            {"lower", guardJSON(*loop.projection, loop.lower)},
-                            {"upper", guardJSON(*loop.projection, loop.upper)},
-                            {"step", guardJSON(*loop.projection, loop.step)}};
+                            {"lower", encode(loop.lower)},
+                            {"upper", encode(loop.upper)},
+                            {"step", encode(loop.step)}};
 }
 
 } // namespace mlir::triton::cfg

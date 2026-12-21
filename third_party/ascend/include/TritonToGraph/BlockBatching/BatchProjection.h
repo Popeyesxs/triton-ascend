@@ -6,6 +6,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/STLExtras.h"
 #include <memory>
 #include <optional>
 namespace mlir::triton::cfg {
@@ -75,6 +76,11 @@ public:
   }
   Value input(BatchInput::Kind kind, int64_t id, unsigned bits = 32,
               int64_t extent = 0);
+  // An absent optional operand carries no reference to another generation.
+  bool owns(ArrayRef<Value> values) const {
+    return llvm::all_of(values,
+                        [&](Value v) { return !v || occurrences.contains(v); });
+  }
   BatchInput binding(Value value) const {
     auto arg = cast<BlockArgument>(value);
     assert(arg.getOwner() == &block);

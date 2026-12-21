@@ -13,6 +13,16 @@ struct BatchLoopFact {
   // Unknown iter_args conservatively prevent reassociation.
   bool carriesValues = true;
   std::shared_ptr<BatchProjection> projection;
+  // Standalone loop queries may receive empty or partially built facts.
+  BatchProjection *owner() const {
+    return projection && projection->owns({lower, upper, step})
+               ? projection.get()
+               : nullptr;
+  }
+  BatchIntegerFacts stepFacts() const {
+    auto *ir = owner();
+    return ir ? ir->integerFacts(step) : BatchIntegerFacts{};
+  }
 };
 
 } // namespace mlir::triton::cfg

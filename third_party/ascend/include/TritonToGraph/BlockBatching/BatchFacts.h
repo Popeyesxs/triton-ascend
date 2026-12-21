@@ -39,12 +39,15 @@ public:
     BatchFacts facts(std::move(accesses), std::move(loops),
                      std::move(projection));
     for (auto [i, loop] : llvm::enumerate(facts.loopFacts))
-      if (loop.projection != facts.storage ||
+      if (loop.owner() != facts.storage.get() ||
           (i && facts.loopFacts[i - 1].id == loop.id))
         return std::nullopt;
     for (const auto &access : facts.accessFacts) {
       const auto &joint = access.joint;
-      if ((joint.offset ? joint.width < 2 || joint.width > 64 || joint.mask
+      if (!facts.projection().owns(
+              {access.byteOffset, access.mask, joint.offset, joint.mask}) ||
+          !facts.projection().owns(access.pointerChecks) ||
+          (joint.offset ? joint.width < 2 || joint.width > 64 || joint.mask
                         : joint.width != 0) ||
           (joint.mask && literal(joint.mask) != 0))
         return std::nullopt;

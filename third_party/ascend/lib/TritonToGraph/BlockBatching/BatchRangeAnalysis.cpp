@@ -94,30 +94,34 @@ BatchIntegerFacts BatchProjection::integerFacts(Value v) const {
 
 bool BatchProjection::isLaneUniform(Value e, unsigned axis) const {
   auto u = uses(e);
-  return e && !e.getType().isInteger(1) && !u.coordinates && !u.unknown &&
-         !u.splits && !u.usesProgram(axis);
+  return axis < 3 && e && !e.getType().isInteger(1) && !u.coordinates &&
+         !u.unknown && !u.splits && !u.usesProgram(axis);
 }
 
 std::optional<int64_t> batchLoopConstantStep(const BatchLoopFact &loop) {
-  return loop.projection->integerFacts(loop.step).constant;
+  return loop.stepFacts().constant;
 }
 
 bool batchLoopHasProvenPositiveStep(const BatchLoopFact &loop) {
-  auto stepRange = loop.projection->integerFacts(loop.step).range;
+  auto stepRange = loop.stepFacts().range;
   return stepRange && stepRange->first > 0;
 }
 
 bool batchLoopBoundsAreLaneUniform(const BatchLoopFact &loop,
                                    unsigned mergeAxis) {
-  return llvm::all_of(
-      ArrayRef<Value>{loop.lower, loop.upper, loop.step},
-      [&](Value v) { return loop.projection->isLaneUniform(v, mergeAxis); });
+  auto *ir = loop.owner();
+  return ir &&
+         llvm::all_of(ArrayRef<Value>{loop.lower, loop.upper, loop.step},
+                      [&](Value v) { return ir->isLaneUniform(v, mergeAxis); });
 }
 
 BatchLoopConstants BatchLoopConstants::get(const BatchLoopFact &loop) {
-  auto &ir = *loop.projection;
-  return {loop.bits, ir.integerFacts(loop.lower).constant,
-          ir.integerFacts(loop.upper).constant, batchLoopConstantStep(loop)};
+  auto *ir = loop.owner();
+  if (!ir)
+    return {};
+  return {loop.bits, ir->integerFacts(loop.lower).constant,
+          ir->integerFacts(loop.upper).constant,
+          ir->integerFacts(loop.step).constant};
 }
 
 std::optional<int64_t> BatchLoopConstants::tripCount() const {

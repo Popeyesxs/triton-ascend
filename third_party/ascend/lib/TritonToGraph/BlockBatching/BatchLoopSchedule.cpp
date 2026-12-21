@@ -78,7 +78,7 @@ BatchSchedule selectBatchLoopLowering(const BatchLoopFact *loop,
 
 BatchResult<BatchLogicalAxis>
 normalizeBatchLoopCoordinates(const BatchLoopFact &loop, int gridAxis) {
-  if (!loop.projection || !loop.lower || !loop.upper || !loop.step ||
+  if (!loop.owner() || !loop.lower || !loop.upper || !loop.step ||
       gridAxis < 0 || gridAxis >= 3)
     return reject("UNPROVEN_LOOP_COALESCING");
 
@@ -130,20 +130,22 @@ Value normalizeBatchAccessOnLogicalAxis(Value e, const BatchLoopFact &loop) {
 std::pair<Value, Value>
 normalizeBatchAccessOnLogicalAxis(Value offset, Value mask,
                                   const BatchLoopFact &loop) {
-  if (!loop.projection)
+  auto *ir = loop.owner();
+  if (!ir || !loop.bits || !ir->owns({offset, mask}))
     return {};
-  auto &ir = *loop.projection;
   IRMapping substitution;
   bindBatchLogicalAxis(loop, substitution);
-  return {ir.remap(offset, substitution), ir.remap(mask, substitution)};
+  return {ir->remap(offset, substitution), ir->remap(mask, substitution)};
 }
 
 void bindBatchLogicalAxis(const BatchLoopFact &loop, IRMapping &mapping) {
-  auto &ir = *loop.projection;
-  auto iv = ir.input(BatchInput::Induction, loop.id, loop.bits);
+  auto *ir = loop.owner();
+  if (!ir || !loop.bits)
+    return;
+  auto iv = ir->input(BatchInput::Induction, loop.id, loop.bits);
   if (!mapping.contains(iv)) {
-    Value lower = ir.remap(loop.lower, mapping);
-    mapping.map(iv, ir.combine<arith::AddIOp>(lower, iv, loop.bits));
+    Value lower = ir->remap(loop.lower, mapping);
+    mapping.map(iv, ir->combine<arith::AddIOp>(lower, iv, loop.bits));
   }
 }
 } // namespace mlir::triton::cfg
