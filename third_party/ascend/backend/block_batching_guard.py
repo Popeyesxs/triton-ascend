@@ -9,9 +9,11 @@ import math
 import operator
 
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import combinations
 
 I32_MAX = (1 << 31) - 1
+_MAX_NODES = 1024
 
 
 class GuardFailure(ValueError):
@@ -56,8 +58,10 @@ class Affine:
         lo = hi = self.offset
         for coefficient, count in zip(self.coefficients, counts):
             delta = coefficient * (count - 1)
-            lo += min(0, delta)
-            hi += max(0, delta)
+            if delta < 0:
+                lo += delta
+            else:
+                hi += delta
         return lo, hi
 
 
@@ -73,16 +77,14 @@ def integer(value):
 def checked(lo, hi, bits=64, unsigned=False):
     minimum = 0 if unsigned else -(1 << (bits - 1))
     maximum = (1 << bits) - 1 if unsigned else (1 << (bits - 1)) - 1
-    if lo < minimum or hi > maximum or lo > hi:
-        raise GuardFailure("INDEX_OVERFLOW")
+    _require(minimum <= lo <= hi <= maximum, "INDEX_OVERFLOW")
     return lo, hi
 
 
 def positive_span(dimensions, span, is_exclusive, overlap_reason):
     for stride, count in dimensions:
         _require(stride >= 0, "NEGATIVE_STRIDE")
-        if count > 1 and stride == 0 and is_exclusive():
-            raise GuardFailure(overlap_reason)
+        _require(count <= 1 or stride != 0 or not is_exclusive(), overlap_reason)
     for stride, count in sorted((s, n) for s, n in dimensions if n > 1 and s):
         _require(not is_exclusive() or stride > span, overlap_reason)
         span += stride * (count - 1)
@@ -91,8 +93,7 @@ def positive_span(dimensions, span, is_exclusive, overlap_reason):
 
 def check_write_alias(ranges):
     for (lo, hi, write), (a, b, other_write) in combinations(ranges, 2):
-        if (write or other_write) and lo < b and a < hi:
-            raise GuardFailure("WRITE_ALIAS")
+        _require(not (write or other_write) or lo >= b or a >= hi, "WRITE_ALIAS")
 
 
 def _pointer(value):
@@ -106,8 +107,9 @@ def _memory_pointer(arguments, access):
 
 
 def _grid(grid):
-    grid = tuple(integer(n) for n in grid)
+    grid = tuple(map(integer, grid))
     _require(len(grid) == 3 and all(0 <= n <= I32_MAX for n in grid), "GRID_OUT_OF_RANGE")
+    _require(0 not in grid, "EMPTY_GRID")
     return grid
 
 
@@ -128,18 +130,6 @@ def _interval(start, end, access):
     checked(start, end, 64, unsigned=True)
     _require(end > start, "INVALID_MEMORY_INTERVAL")
     return start, end, access["write"]
-
-
-def _check_element_accesses(guard, arguments, grid):
-    ranges = []
-    for access in guard["accesses"]:
-        lo, hi = Domain(arguments, grid).access(access)
-        pointer = _memory_pointer(arguments, access)
-        width = access["bytes"]
-        _require(width in (2, 4) and pointer > 0, "INVALID_MEMORY_ARGUMENT")
-        start, end = pointer + lo * width, pointer + (hi + 1) * width
-        ranges.append(_interval(start, end, access))
-    return ranges
 
 
 class _Expressions:
@@ -180,8 +170,7 @@ class _Expressions:
                 _require(lhs.uniform and rhs.uniform, "NON_UNIFORM_SCALAR_BOUND")
                 result = self.constant((min if name == "minsi" else max)(lhs.offset, rhs.offset))
             elif name == "muli":
-                if not lhs.uniform and not rhs.uniform:
-                    raise GuardFailure("NON_AFFINE_ADDRESS")
+                _require(lhs.uniform or rhs.uniform, "NON_AFFINE_ADDRESS")
                 result = rhs.scale(lhs.offset) if lhs.uniform else lhs.scale(rhs.offset)
             else:
                 result = lhs.add(rhs, -1 if name == "subi" else 1)
@@ -190,8 +179,7 @@ class _Expressions:
             if name == "extui" and not self.element_units:
                 source_bits = self.bits(node[3])
                 lo, hi = result.bounds(self.full)
-                if lo < 0 <= hi:
-                    raise GuardFailure("NON_AFFINE_UNSIGNED_EXTENSION")
+                _require(lo >= 0 or hi < 0, "NON_AFFINE_UNSIGNED_EXTENSION")
                 if hi < 0:
                     result = result.add(self.constant(1 << source_bits))
         else:
@@ -233,6 +221,13 @@ class Domain(_Expressions):
             self.extent = extent
             return Affine(node[1], (0, 0, 0, 1))
         raise GuardFailure("UNSUPPORTED_GUARD_EXPRESSION")
+
+    def interval(self, access):
+        lo, hi = self.access(access)
+        pointer = _memory_pointer(self.arguments, access)
+        width = access["bytes"]
+        _require(width in (2, 4) and pointer > 0, "INVALID_MEMORY_ARGUMENT")
+        return _interval(pointer + lo * width, pointer + (hi + 1) * width, access)
 
     def access(self, access):
         address = self.expression(access["offset"])
@@ -286,17 +281,16 @@ def _same_expression(a, b):
             continue
         if type(x) is not type(y):
             return False
-        if not isinstance(x, (list, dict)):
-            if x != y:
+        if isinstance(x, (list, dict)):
+            key = id(x), id(y)
+            if key in seen:
+                continue
+            seen.add(key)
+            if len(x) != len(y) or (isinstance(x, dict) and x.keys() != y.keys()):
                 return False
-            continue
-        key = id(x), id(y)
-        if key in seen:
-            continue
-        seen.add(key)
-        if len(x) != len(y) or (isinstance(x, dict) and x.keys() != y.keys()):
+            pending.extend(zip(x, y) if isinstance(x, list) else ((x[k], y[k]) for k in x))
+        elif x != y:
             return False
-        pending.extend(zip(x, y) if isinstance(x, list) else ((x[k], y[k]) for k in x))
     return True
 
 
@@ -330,11 +324,11 @@ class ByteDomain(_Expressions):
 
     def __init__(self, arguments, grid, access, bounds=None, *, projected=False):
         self.arguments, self.grid, self.access = arguments, grid, access
-        self.shape = tuple(integer(n) for n in access.get("shape", ()))
+        self.shape = tuple(map(integer, access.get("shape", ())))
         _require(len(self.shape) <= 8 and all(n > 0 for n in self.shape), "UNSUPPORTED_ACCESS_RANK")
         self.checks = []
         self.memo = {}
-        self.budget = 1024
+        self.budget = _MAX_NODES
         self.loop_axes = {}
         self.absorbed = {}
         loops = access.get("loops", ())
@@ -347,7 +341,7 @@ class ByteDomain(_Expressions):
             upper_lo, upper = upper_expr.bounds(full)
             bits = self.bits(loop["bits"])
             _require(step > 0, "UNPROVEN_POSITIVE_LOOP_STEP")
-            stride, absorbed = step, None
+            stride = step
             if not lower.uniform:
                 # With lower = off + p*R and step = grid*R, programs partition
                 # one IV of stride R. An independent trip axis invents extra pairs.
@@ -355,7 +349,8 @@ class ByteDomain(_Expressions):
                 rows = lower.coefficients[axes[0]] if len(axes) == 1 else 0
                 if (not upper_expr.uniform or rows <= 0 or axes[0] >= 3 or step != grid[axes[0]] * rows):
                     raise GuardFailure("NON_UNIFORM_LOOP_DOMAIN")
-                stride, absorbed = rows, axes[0]
+                stride = rows
+                self.absorbed[axes[0]] = identity
             checked(min(lower.offset, upper_lo), max(lower.offset, upper), bits)
             # An affine upper bound gives a superset only. Never erase a
             # mask or infer independence from this box.
@@ -366,8 +361,6 @@ class ByteDomain(_Expressions):
                 checked(lower.offset, lower.offset + (count - 1) * stride + step, bits)
             position = 3 + len(self.shape) + len(counts)
             self.loop_axes[identity] = (position, lower.offset, stride, bits)
-            if absorbed is not None:
-                self.absorbed[absorbed] = identity
             counts.append(count)
         self.loop_counts = tuple(counts)
         self.program_splits = {}
@@ -391,11 +384,11 @@ class ByteDomain(_Expressions):
         self.full = tuple(full)
         # Scalar arguments and the original grid are fixed for this proof.
         # Equal extents alone do not establish equal IVs or PID coordinates.
-        self.proofs = arguments.proofs if isinstance(schema, _ProofSchema) else None
-        if self.proofs is not None:
-            self.domain = (projected, self.shape, self.full, tuple(self.loop_axes.items()),
-                           tuple(self.absorbed.items()), tuple(self.program_splits.items()))
-            self.memo = self.proofs.get(self.domain, self.memo)
+        if isinstance(schema, _ProofSchema) and arguments.proofs is not None:
+            domain = (projected, self.shape, self.full, tuple(self.loop_axes.items()), tuple(self.absorbed.items()),
+                      tuple(self.program_splits.items()))
+            # Accesses run serially. Failure aborts this proof, including its memo.
+            self.memo = arguments.proofs.setdefault(domain, self.memo)
 
     def _scan_splits(self, access, loops, projected):
         loop_bounds = [loop[name] for loop in loops for name in ("lower", "upper", "step")]
@@ -407,11 +400,9 @@ class ByteDomain(_Expressions):
             return ()
         pending.reverse()
         splits = {}
-        budget = 1024
-        while pending:
-            if not budget:
-                raise GuardFailure("ANALYSIS_BUDGET_EXCEEDED")
-            budget -= 1
+        for _ in range(_MAX_NODES):
+            if not pending:
+                break
             node = pending.pop()
             if not isinstance(node, list) or not node:
                 continue
@@ -424,6 +415,7 @@ class ByteDomain(_Expressions):
             for operand in reversed(node):
                 if isinstance(operand, list):
                     pending.append(operand)
+        _require(not pending, "ANALYSIS_BUDGET_EXCEEDED")
         return tuple(sorted(splits.items()))
 
     def coordinate(self, node):
@@ -443,9 +435,7 @@ class ByteDomain(_Expressions):
             axis = integer(node[1])
             _require(0 <= axis < 3, "INVALID_PROGRAM_AXIS")
             if axis in self.program_splits:
-                divisor, remainder = self.program_splits[axis]
-                coefficients[axis] = divisor
-                axis = remainder
+                coefficients[axis], axis = self.program_splits[axis]
         elif name in ("pid_div", "pid_rem"):
             axis, divisor = integer(node[1]), integer(node[2])
             split = self.program_splits.get(axis)
@@ -477,29 +467,28 @@ class ByteDomain(_Expressions):
         for step in steps:
             lo, hi = step.bounds(self.full)
             checked(pointer + lo, pointer + hi + last_byte, 64, unsigned=True)
-        # Accesses run serially. Failure aborts this proof, including its memo.
-        if self.proofs is not None:
-            self.proofs[self.domain] = self.memo
 
-    @staticmethod
-    def _conjuncts(mask, reason=None, allowed=("slt", "ult", "eq")):
-        # Intervals can ignore an unknown condition. CV must prove every
-        # conjunct. Preserve source order, including repeated conditions.
+    def _conjuncts(self, mask, reason=None, allowed=("slt", "ult", "eq"), *, static=False):
+        # Static CV filtering visits the right operand first and skips unknown
+        # clauses. At launch, preserve left-to-right failure order and all uses.
         pending = [(None, mask)]
-        while pending:
+        while pending and (not static or self.budget > 0):
+            if static:
+                self.budget -= 1
             parent, child = pending.pop()
             node = child if parent is None else parent[child]
-            if node is None or node == ["true"]:
+            if node is None or node == ["true"] or (static and (not isinstance(node, list) or not node)):
                 continue
-            if reason and (not isinstance(node, list) or not node):
-                raise GuardFailure(reason)
-            if node[0] == "and" and (not reason or len(node) == 3):
-                pending.extend(((node, 2), (node, 1)))
-            elif node[0] in allowed and (not reason or len(node) == 4):
+            if reason:
+                _require(isinstance(node, list) and node, reason)
+            strict = static or reason
+            if node[0] == "and" and (not strict or len(node) == 3):
+                pending.extend(((node, 1), (node, 2)) if static else ((node, 2), (node, 1)))
+            elif node[0] in allowed and (not strict or len(node) == 4):
                 yield node
             elif reason:
                 raise GuardFailure(reason)
-            elif node == ["false"]:
+            elif node == ["false"] and not static:
                 yield node
 
     def _cv_delta(self, node, lhs, rhs, *, full=False):
@@ -513,8 +502,7 @@ class ByteDomain(_Expressions):
 
     def _check_full(self, node, lhs, rhs):
         lo, hi = self._cv_delta(node, lhs, rhs, full=True).bounds(self.full)
-        if (node[0] == "eq" and (lo != 0 or hi != 0)) or (node[0] != "eq" and hi >= 0):
-            raise GuardFailure("CV_FULL_TILE_MASK_NOT_PROVEN")
+        _require(lo == hi == 0 if node[0] == "eq" else hi < 0, "CV_FULL_TILE_MASK_NOT_PROVEN")
 
     def require_full_mask(self, mask):
         """Prove every conjunct on the full original box before eliding the mask."""
@@ -558,39 +546,41 @@ class ByteDomain(_Expressions):
             reason = "CV_BATCH_REDUCTION_MASK_NOT_PROVEN"
             if self.budget < cost:
                 self._cv_prefix(mask, reason, axes)
-            elif _cv_reduction_incomplete(self.shape, active, axes):
-                raise GuardFailure(reason)
             else:
+                _require(not _cv_reduction_incomplete(self.shape, active, axes), reason)
                 self.budget -= cost
 
-    def _cv_limit(self, node, lhs, rhs, reason):
-        delta = self._cv_delta(node, lhs, rhs)
-        local = delta.coefficients[3:5]
-        _require(local in ((0, 1), (1, 0)), reason)
-        _, highest_offset = delta.bounds((*self.full[:3], 1, 1, *self.full[5:]))
-        return local.index(1), max(0, -highest_offset)
-
-    def _cv_prefix(self, mask, reason, reduction=()):
+    def _cv_prefix(self, mask, reason=None, reduction=()):
+        """Static filtering skips unknown clauses. A runtime proof requires every clause."""
         active = list(self.shape)
-
-        for node in self._conjuncts(mask, reason, ("slt", "ult")):
+        for node in self._conjuncts(mask, reason, ("slt", "ult"), static=reason is None):
             before = self.budget
-            lhs, rhs = self.expression(node[1]), self.expression(node[2])
-            if node[0] == "slt" and lhs.uniform and lhs.offset == -1:
-                # Charge the full-box obligation for -1 < x without evaluating it twice.
-                self.budget -= before - self.budget
-                if self.budget < 0:
-                    raise GuardFailure(reason)
-                try:
-                    self._check_full(node, lhs, rhs)
-                except GuardFailure:
-                    raise GuardFailure(reason)
-                continue
-            axis, limit = self._cv_limit(node, lhs, rhs, reason)
-            active[axis] = min(active[axis], limit)
-            if axis in reduction and active[axis] < self.shape[axis]:
-                raise GuardFailure(reason)
-
+            try:
+                lhs, rhs = self.expression(node[1]), self.expression(node[2])
+                if reason is None:
+                    self.validate()
+                elif node[0] == "slt" and lhs.uniform and lhs.offset == -1:
+                    # Charge the full-box obligation without evaluating it twice.
+                    self.budget -= before - self.budget
+                    _require(self.budget >= 0, reason)
+                    try:
+                        self._check_full(node, lhs, rhs)
+                    except GuardFailure:
+                        raise GuardFailure(reason)
+                    continue
+                delta = self._cv_delta(node, lhs, rhs)
+                local = delta.coefficients[3:5]
+                _require(local in ((0, 1), (1, 0)), reason)
+                _, highest = delta.bounds((*self.full[:3], 1, 1, *self.full[5:]))
+                axis = local.index(1)
+                active[axis] = min(active[axis], max(0, -highest))
+                _require(axis not in reduction or active[axis] == self.shape[axis], reason)
+            except (GuardFailure, KeyError, IndexError, TypeError, OverflowError):
+                if reason is not None:
+                    raise
+                # Static filtering may skip an unknown clause but cannot retain its proofs.
+                self.checks.clear()
+                self.memo.clear()
         self.validate()
         return active
 
@@ -621,20 +611,17 @@ class ByteDomain(_Expressions):
                 return None
             if not bound.uniform:
                 continue
+            limit = bound.offset
             if predicate == "ult":
-                lo, hi = index.bounds(self.full)
-                if lo < 0:
+                if index.bounds(self.full)[0] < 0:
                     continue
-                limit = bound.offset % (1 << bits)
-            else:
-                limit = bound.offset
+                limit %= 1 << bits
             if index.uniform:
-                truth = index.offset == limit if predicate == "eq" else index.offset < limit
-                if not truth:
+                if not (index.offset == limit if predicate == "eq" else index.offset < limit):
                     return None
                 continue
             nonzero = [axis for axis, c in enumerate(index.coefficients) if c]
-            if index.offset < 0 or any(c < 0 for c in index.coefficients):
+            if index.offset < 0 or min(index.coefficients) < 0:
                 continue
             remaining = limit - index.offset
             if predicate == "eq":
@@ -679,8 +666,8 @@ class ByteDomain(_Expressions):
         if any(count <= 0 for _, count in dimensions):
             return None
         span = positive_span(dimensions, width - 1, lambda: exclusive, overlap_reason)
-        start, end = pointer + address.offset, pointer + address.offset + span + 1
-        return _interval(start, end, self.access)
+        start = pointer + address.offset
+        return _interval(start, start + span + 1, self.access)
 
 
 def _matches_int(row, key, expected):
@@ -689,38 +676,39 @@ def _matches_int(row, key, expected):
 
 def _layout_proofs(guard, factor):
     """Validate each layout at its first use, preserving source failure order."""
-    layouts = guard.get("layout_checks", [])
-    _require(isinstance(layouts, list) and len(layouts) <= min(1024, len(guard["accesses"])), "INVALID_LAYOUT_GUARD")
+    layouts, accesses = guard.get("layout_checks", []), guard["accesses"]
+    reason = "INVALID_LAYOUT_GUARD"
+    _require(isinstance(layouts, list) and len(layouts) <= min(1024, len(accesses)), reason)
     fields = {
         "version", "access_id", "axis", "factor", "root", "bytes", "shape", "loops", "positive", "checks",
         "pointer_checks"
     }
     seen = set()
     for layout in layouts:
-        _require(isinstance(layout, dict) and layout.keys() == fields, "INVALID_LAYOUT_GUARD")
+        _require(isinstance(layout, dict) and layout.keys() == fields, reason)
         identity = layout["access_id"]
-        if (type(identity) is not int or identity in seen or not 0 <= identity < len(guard["accesses"])
-                or not _matches_int(layout, "version", 1) or not _matches_int(layout, "axis", guard["axis"])
-                or not _matches_int(layout, "factor", factor)):
-            raise GuardFailure("INVALID_LAYOUT_GUARD")
-        source = guard["accesses"][identity]
-        if (not _index(layout["root"]) or layout["root"] != source["root"]
-                or not _matches_int(layout, "bytes", source["bytes"])
-                or not _same_expression(layout["loops"], source.get("loops", []))):
-            raise GuardFailure("INVALID_LAYOUT_GUARD")
+        _require(
+            _index(identity) and identity not in seen and identity < len(accesses)
+            and _matches_int(layout, "version", 1) and _matches_int(layout, "axis", guard["axis"])
+            and _matches_int(layout, "factor", factor), reason)
+        source = accesses[identity]
+        _require(
+            _index(layout["root"]) and layout["root"] == source["root"]
+            and _matches_int(layout, "bytes", source["bytes"])
+            and _same_expression(layout["loops"], source.get("loops", [])), reason)
         _require(guard["version"] != 3 or not source["device_address"], "INVALID_LAYOUT_PROOF")
         seen.add(identity)
         for key, minimum, maximum in (("positive", 1, 1), ("checks", 1, 16), ("pointer_checks", 2, 2)):
-            _require(isinstance(layout[key], list) and minimum <= len(layout[key]) <= maximum, "INVALID_LAYOUT_GUARD")
-        _require(isinstance(layout["shape"], list) and layout["shape"], "INVALID_LAYOUT_GUARD")
+            _require(isinstance(layout[key], list) and minimum <= len(layout[key]) <= maximum, reason)
+        _require(isinstance(layout["shape"], list) and layout["shape"], reason)
         yield layout
 
 
 def check_layout_guards(guard, arguments, grid, factor, bounds=None):
     """Physical PID counts change. Grid leaves retain the original extents."""
     schema = arguments.schema if isinstance(arguments, _BoundArguments) else None
-    layouts = schema.layouts if schema is not None else None
-    for layout in _layout_proofs(guard, factor) if layouts is None else layouts:
+    layouts = schema.layouts if schema is not None and schema.layouts is not None else _layout_proofs(guard, factor)
+    for layout in layouts:
         domain = ByteDomain(arguments, grid, layout, bounds, projected=True)
         stride = domain.expression(layout["positive"][0])
         _require(stride.uniform and stride.offset > 0, "NON_POSITIVE_LAYOUT_STRIDE")
@@ -735,10 +723,11 @@ def cv_reduction_axes(guard):
     """Validate dot operands once per contract and retain every K axis per load."""
     contract = guard.get("cv_mask_contract")
     accesses = guard.get("accesses")
-    if (type(contract) is not dict or not _matches_int(contract, "version", 1)
-            or type(contract.get("inputs")) is not list or len(contract["inputs"]) != 2
-            or type(contract.get("outputs")) is not list or not contract["outputs"]
-            or not isinstance(accesses, (tuple, list))):
+    if type(contract) is not dict or not _matches_int(contract, "version", 1) or not isinstance(
+            accesses, (tuple, list)):
+        return None
+    inputs, outputs = contract.get("inputs"), contract.get("outputs")
+    if type(inputs) is not list or len(inputs) != 2 or type(outputs) is not list or not outputs:
         return None
 
     def matches(index, write):
@@ -746,7 +735,7 @@ def cv_reduction_axes(guard):
                 and accesses[index].get("write") is write)
 
     axes, operands = {}, {0, 1}
-    for item in contract["inputs"]:
+    for item in inputs:
         if type(item) is not dict:
             return None
         aid, operand, order = item.get("access"), item.get("operand"), item.get("axes")
@@ -755,7 +744,7 @@ def cv_reduction_axes(guard):
             return None
         operands.remove(operand)
         axes.setdefault(aid, set()).add(order[1 - operand])
-    return axes if all(matches(i, True) for i in contract["outputs"]) else None
+    return axes if all(matches(i, True) for i in outputs) else None
 
 
 def static_cv_mask_refusal(guard):
@@ -773,29 +762,11 @@ def static_cv_mask_refusal(guard):
         if (access.get("write") or len(shape) != 2 or width not in (2, 4)
                 or any(type(n) is not int or n <= 0 for n in shape)):
             continue
-        active = list(shape)
-        pending = [access.get("mask")]
+        # Unit axes are placeholders. No launch leaf may read them.
         domain = ByteDomain((), (1, 1, 1), {"shape": shape})
-        # The three unit axes are placeholders. No launch leaf can read them.
         domain.allowed = ("const", "coord", "addi", "subi", "muli", "extsi", "extui", "trunci")
         domain.budget = 256
-        while pending and domain.budget > 0:
-            mask = pending.pop()
-            domain.budget -= 1
-            if not isinstance(mask, list) or not mask:
-                continue
-            if mask[0] == "and" and len(mask) == 3:
-                pending.extend(mask[1:])
-            elif len(mask) == 4 and mask[0] in ("slt", "ult"):
-                try:
-                    lhs, rhs = domain.expression(mask[1]), domain.expression(mask[2])
-                    domain.validate()
-                    axis, limit = domain._cv_limit(mask, lhs, rhs, "CV_BATCH_PADDING_NOT_PROVEN")
-                    active[axis] = min(active[axis], limit)
-                except (GuardFailure, KeyError, IndexError, TypeError, OverflowError):
-                    # An unproved clause cannot supply a cached subproof.
-                    domain.checks.clear()
-                    domain.memo.clear()
+        active = domain._cv_prefix(access.get("mask"))
         if _cv_padding_incomplete(shape, active, width):
             return "CV_BATCH_PADDING_NOT_PROVEN"
         if _cv_reduction_incomplete(shape, active, reduction_axes.get(aid, ())):
@@ -808,15 +779,16 @@ def iteration_schedule(guard, factor):
     schedule = guard.get('loop_schedule')
     if schedule is None:
         return None
-    if (type(schedule) is not dict or set(schedule) != {'version', 'kind', 'grid_policy', 'factor', 'loop'}
-            or not _matches_int(schedule, "version", 1) or schedule['kind'] != 'sequential_iterations_v1'
-            or schedule['grid_policy'] != 'preserve' or not _matches_int(schedule, "factor", factor)):
-        raise GuardFailure('INVALID_LOOP_SCHEDULE')
+    reason = 'INVALID_LOOP_SCHEDULE'
+    _require(
+        type(schedule) is dict and schedule.keys() == {'version', 'kind', 'grid_policy', 'factor', 'loop'}
+        and _matches_int(schedule, 'version', 1) and schedule['kind'] == 'sequential_iterations_v1'
+        and schedule['grid_policy'] == 'preserve' and _matches_int(schedule, 'factor', factor), reason)
     loop = schedule['loop']
-    if (type(loop) is not dict or set(loop) != {'id', 'bits', 'lower', 'upper', 'step'} or not any(
+    _require(
+        type(loop) is dict and loop.keys() == {'id', 'bits', 'lower', 'upper', 'step'} and any(
             _same_expression(loop, fact) for access in guard.get('accesses', []) for fact in access.get('loops', []))
-            or guard.get('layout_checks')):
-        raise GuardFailure('INVALID_LOOP_SCHEDULE')
+        and not guard.get('layout_checks'), reason)
     return loop
 
 
@@ -833,33 +805,34 @@ def check_iteration_arithmetic(loop, arguments, grid, factor, bounds=None):
 
 
 def _effect_needs_interval(access, proof, identity, has_writes):
-    if (not isinstance(proof, dict) or proof.keys() != {"access_id", "rule", "proof"}
-            or not _matches_int(proof, "access_id", identity) or type(access.get("device_address")) is not bool):
-        raise GuardFailure("INVALID_PROOF_SCHEMA")
+    _require(
+        isinstance(proof, dict) and proof.keys() == {"access_id", "rule", "proof"}
+        and _matches_int(proof, "access_id", identity) and type(access.get("device_address")) is bool,
+        "INVALID_PROOF_SCHEMA")
     fields = {
         "root", "shape", "offset", "mask", "bytes", "write", "pointer_checks", "loops", "volatile", "device_address"
     }
-    if (not isinstance(access, dict) or access.keys() != fields or not _index(access["root"])
-            or type(access["write"]) is not bool or type(access["volatile"]) is not bool
-            or not _memory_width(access["bytes"]) or not isinstance(access["shape"], list) or len(access["shape"]) > 8
-            or any(type(n) is not int or n <= 0 for n in access["shape"])
-            or not isinstance(access["pointer_checks"], list) or not isinstance(access["loops"], list)):
-        raise GuardFailure("INVALID_EFFECT_SCHEMA")
+    _require(
+        isinstance(access, dict) and access.keys() == fields and _index(access["root"])
+        and type(access["write"]) is bool and type(access["volatile"]) is bool and _memory_width(access["bytes"])
+        and isinstance(access["shape"], list) and len(access["shape"]) <= 8
+        and all(type(n) is int and n > 0 for n in access["shape"]) and isinstance(access["pointer_checks"], list)
+        and isinstance(access["loops"], list), "INVALID_EFFECT_SCHEMA")
     rule, scope = proof["rule"], proof["proof"]
     ordinary_read = not access["write"] and not access["volatile"]
-    if access["device_address"]:
-        if (rule == "ReplicateEffect" and scope == "lane_correspondence" and ordinary_read and access["offset"] is None
-                and not access["pointer_checks"]):
+    reason = "INVALID_EFFECT_PROOF"
+    if scope == "lane_correspondence":
+        _require(rule == "ReplicateEffect" and ordinary_read, reason)
+        if access["device_address"]:
+            _require(access["offset"] is None and not access["pointer_checks"], reason)
             return False
-        raise GuardFailure("INVALID_EFFECT_PROOF")
-    if rule == "ReplicateEffect" and scope == "lane_correspondence" and ordinary_read:
-        if not has_writes or access["offset"] is not None:
-            return has_writes
-    elif scope == "byte_domain" and access["offset"] is not None:
-        if (rule == "SupportedEffect" or (rule in ("ShareInvariantLoad", "ReplicateEffect") and ordinary_read)
-                or (rule == "PreserveVolatile" and access["volatile"])):
-            return True
-    raise GuardFailure("INVALID_EFFECT_PROOF")
+        _require(not has_writes or access["offset"] is not None, reason)
+        return has_writes
+    _require(not access["device_address"] and scope == "byte_domain" and access["offset"] is not None, reason)
+    _require(
+        rule == "SupportedEffect" or (rule in ("ShareInvariantLoad", "ReplicateEffect") and ordinary_read)
+        or (rule == "PreserveVolatile" and access["volatile"]), reason)
+    return True
 
 
 def _check_byte_accesses(guard, arguments, grid, bounds):
@@ -868,9 +841,9 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
     cv_required = any(key in guard for key in ("require_full_masks", "require_same_fractal_bounds", "cv_mask_contract"))
     if unified:
         obligations = guard["obligations"]
-        if (not isinstance(accesses, list) or not accesses or not isinstance(obligations, list)
-                or len(accesses) != len(obligations)):
-            raise GuardFailure("INVALID_PROOF_SCHEMA")
+        _require(
+            isinstance(accesses, list) and accesses and isinstance(obligations, list)
+            and len(accesses) == len(obligations), "INVALID_PROOF_SCHEMA")
         write_ids = [i for i, access in enumerate(accesses) if access["write"]]
         device_ids = [i for i, access in enumerate(accesses) if access["device_address"]]
         terminal = guard["terminal_read_ids"]
@@ -884,18 +857,18 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
     # The private snapshot is immutable. Cache only a validated prefix so a
     # malformed later slot never hides an earlier dynamic read failure.
     bound = unified and isinstance(arguments, _BoundArguments)
-    intervals = arguments.schema.intervals if bound else {}
+    # Integer effect IDs never collide with (access, projected) split keys.
+    intervals = arguments.schema if bound else {}
     if bound and not cv_required:
         arguments.proofs = {}
     ranges = []
     for identity, access in enumerate(accesses):
         if unified and identity not in intervals:
             intervals[identity] = _effect_needs_interval(access, obligations[identity], identity, bool(write_ids))
-        needs_interval = not unified or intervals[identity]
         pointer = _memory_pointer(arguments, access)
         _require(0 < pointer < 1 << 64, "INVALID_MEMORY_ARGUMENT")
         _require(not (unified and cv_required and access["device_address"]), "CV_DEVICE_ADDRESS_NOT_PROVEN")
-        if not needs_interval and not cv_required:
+        if unified and not intervals[identity] and not cv_required:
             continue
         # CV constraints and the interval proof share one fresh domain and its
         # expression budget. Effect correspondence alone cannot prove padding
@@ -905,24 +878,20 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
             domain.require_full_mask(access.get("mask"))
         if same_bounds:
             domain.require_same_fractal_bounds(input_axes.get(identity))
-        interval = domain.interval(pointer)
-        if interval is not None:
+        if (interval := domain.interval(pointer)) is not None:
             ranges.append(interval)
-    if unified:
-        if terminal:
-            if (len(write_ids) != 1 or terminal != device_ids or any(i >= write_ids[0] for i in terminal)
-                    or any(access["volatile"] for access in accesses)):
-                raise GuardFailure("INVALID_EFFECT_DEPENDENCY")
-        elif write_ids and device_ids:
-            raise GuardFailure("UNPROVEN_MEMORY_NONINTERFERENCE")
+    if unified and terminal:
+        _require(
+            len(write_ids) == 1 and terminal == device_ids and all(i < write_ids[0] for i in terminal)
+            and not any(access["volatile"] for access in accesses), "INVALID_EFFECT_DEPENDENCY")
+    elif unified:
+        _require(not write_ids or not device_ids, "UNPROVEN_MEMORY_NONINTERFERENCE")
     return ranges
 
 
 def _valid_header(guard, factor):
-    if not isinstance(guard, dict) or not isinstance(guard.get("accesses"), (list, tuple)):
-        return False
-    version = guard.get("version")
-    if type(version) is not int or version not in (1, 2, 3):
+    version = guard.get("version") if isinstance(guard, dict) else None
+    if type(version) is not int or version not in (1, 2, 3) or not isinstance(guard.get("accesses"), (list, tuple)):
         return False
     if version < 3:
         return bool(guard["accesses"])
@@ -948,15 +917,12 @@ def check_guard(guard, arguments, grid, factor):
     """Prove a schema 1/2/3 plan without changing arguments or device state."""
     try:
         if not isinstance(arguments, _BoundArguments):
-            if not _valid_header(guard, factor):
-                return False, "INVALID_GUARD_SCHEMA"
+            _require(_valid_header(guard, factor), "INVALID_GUARD_SCHEMA")
             grid = _grid(grid)
-        if 0 in grid:
-            return False, "EMPTY_GRID"
         bounds = {}
         _check_request(guard, arguments, grid, factor, bounds)
         if guard["version"] == 1:
-            ranges = _check_element_accesses(guard, arguments, grid)
+            ranges = [Domain(arguments, grid).interval(access) for access in guard["accesses"]]
         else:
             ranges = _check_byte_accesses(guard, arguments, grid, bounds)
             check_layout_guards(guard, arguments, grid, factor, bounds)
@@ -993,13 +959,9 @@ def validate_plan_binding(guard):
 
 
 class _ProofSchema(dict):
-    """Only snapshot-dependent facts. Never store launch values or successful ranges."""
+    """Private structural facts. Never retain launch arguments or ranges."""
     free_roots = 0
     layouts = None
-
-    def __init__(self):
-        super().__init__()
-        self.intervals = {}
 
 
 def copy_report(root, dependencies=None, *, splits=None):
@@ -1023,16 +985,13 @@ def copy_report(root, dependencies=None, *, splits=None):
             parent[index] = memo[id(value)]
             continue
         parent[index] = memo[id(value)] = node = value.copy()
-        if type(value) is list:
-            if dependencies is not None and node and type(node[0]) is str:
-                if node[0] == "arg" and len(node) >= 2 and _index(node[1]):
-                    dependencies.add(node[1])
-                elif node[0] in ("pid_div", "pid_rem"):
-                    splits = None
-                pending.append((value, parent, index, True))
-            items = enumerate(value)
-        else:
-            items = value.items()
+        if dependencies is not None and type(value) is list and node and type(node[0]) is str:
+            if node[0] == "arg" and len(node) >= 2 and _index(node[1]):
+                dependencies.add(node[1])
+            elif node[0] in ("pid_div", "pid_rem"):
+                splits = None
+            pending.append((value, parent, index, True))
+        items = enumerate(value) if type(value) is list else value.items()
         for k, child in items:
             if type(child) is int or type(child) is str:
                 continue
@@ -1045,7 +1004,7 @@ def copy_report(root, dependencies=None, *, splits=None):
     if splits is not None and dependencies is not None:
         # In an unshared JSON tree each non-root visit consumes a distinct
         # original list. Count before interning, including unused metadata.
-        splits.free_roots = 1024 - len(memo)
+        splits.free_roots = _MAX_NODES - len(memo)
     return result[0]
 
 
@@ -1065,7 +1024,6 @@ class RuntimeGuard:
     """Cache by current grid, addresses and scalar indices, retaining no tensors."""
 
     def __init__(self, guard, factor):
-        from functools import lru_cache
         dependencies = set()
         splits = _ProofSchema()
         specification = copy_report(guard, dependencies, splits=splits)
@@ -1093,8 +1051,6 @@ class RuntimeGuard:
             grid = _grid(grid)
         except _PROOF_ERRORS as error:
             return False, _failure_reason(error)
-        if 0 in grid:
-            return False, "EMPTY_GRID"
         values = []
         prove = self._prove
         for index in self._indices:
