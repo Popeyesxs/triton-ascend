@@ -1,5 +1,4 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-#include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
 #include "TritonToGraph/BlockBatching/BatchLoopForm.h"
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
@@ -8,6 +7,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -638,18 +638,19 @@ struct AccessAnalysis {
 };
 } // namespace
 
-unsigned getBatchIndexBitWidth(ModuleOp module) {
+// Most TTIR uses no index values. Parse the device layout on the first
+// scalar index and keep only the validated width for this source generation.
+bool BatchRewriteWorkspace::proveIndexLayout(ModuleOp module) {
+  if (indexBits)
+    return true;
   auto attr = module->getAttrOfType<StringAttr>("llvm.data_layout");
   if (!attr)
-    return 0;
-  auto layout = llvm::DataLayout::parse(attr.getValue());
-  if (!layout) {
-    llvm::consumeError(layout.takeError());
-    return 0;
-  }
-  // Scalar index support is restricted to the explicitly declared, validated
-  // 64-bit device layout; no host-size or missing-layout default is inferred.
-  return layout->getIndexSizeInBits(0) == 64 ? 64 : 0;
+    return false;
+  auto layout =
+      llvm::expectedToOptional(llvm::DataLayout::parse(attr.getValue()));
+  if (layout && layout->getIndexSizeInBits(0) == 64)
+    indexBits = 64;
+  return indexBits == 64;
 }
 
 void BatchRewriteWorkspace::recordSource(Operation *op) {
@@ -664,10 +665,10 @@ void BatchRewriteWorkspace::recordSource(Operation *op) {
 }
 
 BatchResult<std::shared_ptr<const BatchFacts>>
-collectBatchFacts(triton::FuncOp function, unsigned indexBits,
-                  BatchRewriteWorkspace &workspace, bool pointerRecurrences,
-                  Operation *fallbackLocation) {
-  return AccessAnalysis{function, indexBits, workspace, pointerRecurrences}
-      .collect(fallbackLocation);
+BatchRewriteWorkspace::collectBatchFacts(triton::FuncOp function,
+                                         bool pointerRecurrences,
+                                         Operation *fallbackLocation) {
+  return AccessAnalysis{function, indexBits, *this, pointerRecurrences}.collect(
+      fallbackLocation);
 }
 } // namespace mlir::triton::cfg

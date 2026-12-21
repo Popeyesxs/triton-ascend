@@ -80,10 +80,10 @@ private:
   LogicalResult verifyEffects(ArrayRef<Operation *> effects);
   LogicalResult verifyEmission(bool maskedBatch = false);
   Result reject(StringRef reason);
-  std::string validateSource(unsigned indexBits);
+  std::string validateSource();
   bool collect();
-  std::string validateOp(Operation &op, unsigned indexBits);
-  Result analyze(unsigned indexBits);
+  std::string validateOp(Operation &op);
+  Result analyze();
   Result checkLoops();
   LogicalResult planEffects();
   bool acceptPlan(BatchStrategy strategy,

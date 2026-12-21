@@ -1,6 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
-#include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchLoopForm.h"
@@ -189,9 +188,8 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
   diagnosticOp = module.getOperation();
   // Matrix operand dimensions have a separate layout contract.
   request.semanticOnly |= request.cv;
-  unsigned indexBits = getBatchIndexBitWidth(module);
-  auto reason = validateSource(indexBits);
-  auto result = reason.empty() ? analyze(indexBits) : reject(reason);
+  auto reason = validateSource();
+  auto result = reason.empty() ? analyze() : reject(reason);
   // Keep the original description on declines. Successful VV plans add the
   // actual generated domains before this single serialization.
   if (failed(result))
@@ -212,7 +210,7 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
   return result;
 }
 
-std::string BatchRewrite::validateSource(unsigned indexBits) {
+std::string BatchRewrite::validateSource() {
   if (module->hasAttr("hacc.block_mapping_owner") ||
       module->hasAttr(kProgramGridTransformsAttr) ||
       module->hasAttr("hacc.coalesce_factor"))
@@ -250,7 +248,7 @@ std::string BatchRewrite::validateSource(unsigned indexBits) {
   if (!valid)
     return "REGION_DEPTH_EXCEEDED";
   for (Operation *op : validated)
-    if (auto reason = validateOp(*op, indexBits); !reason.empty())
+    if (auto reason = validateOp(*op); !reason.empty())
       return reason;
   return {};
 }
@@ -302,7 +300,7 @@ bool BatchRewrite::collect() {
   return valid;
 }
 
-std::string BatchRewrite::validateOp(Operation &op, unsigned indexBits) {
+std::string BatchRewrite::validateOp(Operation &op) {
   diagnosticOp = &op;
   auto name = op.getName().getStringRef();
   ++report.operations[name.str()];
@@ -346,7 +344,8 @@ std::string BatchRewrite::validateOp(Operation &op, unsigned indexBits) {
     return "UNSUPPORTED_LAYOUT_HINT";
   auto checkType = [&](Type type, int64_t factor) -> const char * {
     if (type.isIndex())
-      return indexBits == 64 ? nullptr : "INDEX_LAYOUT_NOT_PROVEN";
+      return workspace.proveIndexLayout(module) ? nullptr
+                                                : "INDEX_LAYOUT_NOT_PROVEN";
     auto tile = dyn_cast<RankedTensorType>(type);
     int64_t count = tile ? batchTileElements(tile) : 1;
     if (!count || !supportedScalar(tile ? tile.getElementType() : type))
@@ -401,7 +400,7 @@ std::string BatchRewrite::validateOp(Operation &op, unsigned indexBits) {
   return {};
 }
 
-BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits) {
+BatchRewrite::Result BatchRewrite::analyze() {
   if (!request.cv) {
     auto reason = analyzeAggregation();
     if (failed(reason))
@@ -421,8 +420,8 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits) {
     return reject("NO_PROGRAM_AXIS");
   if (!pidSources[axis])
     return reject("UNUSED_BATCH_AXIS");
-  auto collected = collectBatchFacts(function, indexBits, workspace,
-                                     cvControlFlow, diagnosticOp);
+  auto collected =
+      workspace.collectBatchFacts(function, cvControlFlow, diagnosticOp);
   if (!collected.hasValue()) {
     workspace.invalidateSource();
     const auto &first = collected.diagnostic();

@@ -2,11 +2,15 @@
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_BATCHREWRITEWORKSPACE_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_BATCHREWRITEWORKSPACE_H
 #include "TritonToGraph/BlockBatching/BatchFacts.h"
+#include "TritonToGraph/BlockBatching/BatchResult.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallBitVector.h"
+namespace mlir::triton {
+class FuncOp;
+} // namespace mlir::triton
 namespace mlir::triton::cfg {
 class BatchRewriteWorkspace {
   // These tables have different lifetimes. A new axis invalidates variation,
@@ -14,6 +18,7 @@ class BatchRewriteWorkspace {
   DenseMap<Value, bool> variation;
   using Domain = std::pair<llvm::SmallBitVector, bool>;
   DenseMap<Value, Domain> domains;
+  unsigned indexBits = 0;
   SmallVector<Operation *> sources;
   llvm::DenseMap<Operation *, SmallVector<Value, 0>> captures;
   llvm::DenseMap<Operation *, unsigned> sourceIDs, loopIDs;
@@ -29,6 +34,10 @@ public:
     int64_t period = 0;
   };
   llvm::SmallMapVector<Operation *, ProgramSplit, 4> programSplits;
+  bool proveIndexLayout(ModuleOp module);
+  BatchResult<std::shared_ptr<const BatchFacts>>
+  collectBatchFacts(triton::FuncOp function, bool pointerRecurrences,
+                    Operation *fallbackLocation);
   void recordSource(Operation *op);
   ArrayRef<Value> combinerCaptures(Operation *op);
   // Scalar prefix of lanes entering the current program-loop iteration, before
@@ -82,6 +91,7 @@ public:
     return it == domains.end() ? std::nullopt : std::optional(it->second);
   }
   void invalidateSource() {
+    indexBits = 0;
     sources.clear();
     aggregations.clear();
     captures.clear();

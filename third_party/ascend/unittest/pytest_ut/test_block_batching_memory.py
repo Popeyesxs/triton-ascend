@@ -634,7 +634,7 @@ def test_view_widens_iv_before_subtracting_negative_origin(tmp_path):
     assert check_guard(guard, [1 << 36, 1 << 45, 8], (2, 1, 1), 2) == (True, 'PROVEN_AT_RUNTIME')
 
 
-@pytest.mark.parametrize('layout', ['e-p:64:64', 'e-p:32:32', None])
+@pytest.mark.parametrize('layout', ['e-p:64:64', 'e-p:32:32', 'e-p:64:64:64:32', 'e-p:32:32-p1:64:64', None])
 @pytest.mark.parametrize('mask_only', [True, False])
 def test_view_index_induction_requires_proven_layout(tmp_path, layout, mask_only):
     source = pointwise(0)
