@@ -16,6 +16,19 @@ void numbers(Stream &s, StringRef key, const Range &values) {
   });
 }
 
+// Only reuse complete values produced by this writer. User-provided strings
+// always go through OStream, never rawValue.
+struct Fragment {
+  SmallString<128> text;
+  llvm::raw_svector_ostream os{text};
+  Stream out{os};
+  void write(Stream &s, StringRef name) const {
+    s.attributeBegin(name);
+    s.rawValue(text.str());
+    s.attributeEnd();
+  }
+};
+
 // Charge expanded uses, not distinct SSA definitions. A failed write still
 // balances the stream, but cannot authorize publishing either report.
 struct Proof {
@@ -92,7 +105,7 @@ struct Proof {
 };
 
 void layoutRow(Stream &s, const BatchAccessLayout &slot,
-               const BatchLayoutResult &outcome, StringRef stride) {
+               const BatchLayoutResult &outcome, const Fragment &stride) {
   static constexpr StringLiteral masks[] = {
       "unknown", "shared", "independent_axes", "linear_prefix"};
   const auto &plan = *slot.geometry;
@@ -114,9 +127,7 @@ void layoutRow(Stream &s, const BatchAccessLayout &slot,
                             : "ordered_view");
   s.attribute("control_flow_independent", slot.controlFlowIndependent);
   numbers(s, "effective_shape", effectiveShape);
-  s.attributeBegin("element_stride");
-  s.rawValue(stride);
-  s.attributeEnd();
+  stride.write(s, "element_stride");
   s.attribute("expected_memory_form",
               rewritten ? "strided_block_candidate" : "semantic");
   numbers(s, "local_axes", plan.localAxes);
@@ -145,12 +156,16 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
                   const Object &extensions, const BatchPlan *candidate,
                   std::optional<ArrayRef<BatchLayoutResult>> verified) {
   Proof proof{&facts.projection()};
-  std::string guard, layout, checks;
-  llvm::raw_string_ostream guardOS(guard), layoutOS(layout), checkOS(checks);
-  Stream g(guardOS), l(layoutOS), c(checkOS);
+  std::string guard, layout;
+  llvm::raw_string_ostream guardOS(guard), layoutOS(layout);
+  Stream g(guardOS), l(layoutOS);
+  Fragment checks;
+  Stream &c = checks.out;
   bool hasLayout = candidate && !candidate->layouts().empty();
-  bool hasChecks = false;
   const BatchLayoutResult pending;
+  auto outcome = [&](unsigned id) -> const BatchLayoutResult & {
+    return verified && hasLayout ? (*verified)[id] : pending;
+  };
   l.objectBegin();
   l.attributeBegin("accesses");
   l.arrayBegin();
@@ -160,23 +175,15 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
     for (unsigned id = 0; id < facts.accesses().size(); ++id) {
       const auto &fact = facts.access(id);
       const auto &joint = fact.joint;
-      const auto &outcome = verified && hasLayout ? (*verified)[id] : pending;
-      std::string loops;
-      llvm::raw_string_ostream loopOS(loops);
-      Stream loopStream(loopOS);
-      loopStream.array([&] {
+      Fragment loops;
+      loops.out.array([&] {
         for (unsigned i : fact.loopIDs)
-          proof.loop(loopStream, *facts.findLoop(i));
+          proof.loop(loops.out, *facts.findLoop(i));
       });
-      auto writeLoops = [&](Stream &s) {
-        s.attributeBegin("loops");
-        s.rawValue(loops);
-        s.attributeEnd();
-      };
       g.objectBegin();
       g.attribute("bytes", fact.bytes);
       g.attribute("device_address", fact.deviceAddress);
-      writeLoops(g);
+      loops.write(g, "loops");
       proof.field(g, "mask", joint.mask ? joint.mask : fact.mask);
       proof.field(g, "offset", joint.offset ? joint.offset : fact.byteOffset);
       proof.checks(g, "pointer_checks", fact.pointerChecks);
@@ -187,29 +194,27 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
       g.attribute("volatile", fact.isVolatile);
       g.attribute("write", fact.write);
       g.objectEnd();
-      if (hasLayout) {
-        const auto &slot = candidate->layouts()[id];
-        std::string stride;
-        llvm::raw_string_ostream strideOS(stride);
-        Stream strideStream(strideOS);
-        proof.emit(strideStream, slot.elementStride);
-        layoutRow(l, slot, outcome, stride);
-        if (const auto &view = outcome.projection) {
-          hasChecks = true;
-          c.objectBegin();
-          c.attribute("access_id", id);
-          c.attribute("axis", candidate->axis());
-          c.attribute("bytes", fact.bytes);
-          proof.checks(c, "checks", view->checks);
-          c.attribute("factor", candidate->factor());
-          writeLoops(c);
-          proof.checks(c, "pointer_checks", {view->byteBase, view->byteOffset});
-          c.attributeArray("positive", [&] { c.rawValue(stride); });
-          c.attribute("root", fact.root);
-          numbers(c, "shape", slot.geometry->targetShape);
-          c.attribute("version", 1);
-          c.objectEnd();
-        }
+      if (!hasLayout)
+        continue;
+
+      const auto &slot = candidate->layouts()[id];
+      Fragment stride;
+      proof.emit(stride.out, slot.elementStride);
+      layoutRow(l, slot, outcome(id), stride);
+      if (const auto &view = outcome(id).projection) {
+        c.objectBegin();
+        c.attribute("access_id", id);
+        c.attribute("axis", candidate->axis());
+        c.attribute("bytes", fact.bytes);
+        proof.checks(c, "checks", view->checks);
+        c.attribute("factor", candidate->factor());
+        loops.write(c, "loops");
+        proof.checks(c, "pointer_checks", {view->byteBase, view->byteOffset});
+        c.attributeArray("positive", [&] { c.rawValue(stride.text.str()); });
+        c.attribute("root", fact.root);
+        numbers(c, "shape", slot.geometry->targetShape);
+        c.attribute("version", 1);
+        c.objectEnd();
       }
     }
   });
@@ -227,11 +232,8 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
     for (StringRef k : keys)
       g.attribute(k, *extensions.get(k));
     g.attribute("factor", factor);
-    if (hasChecks) {
-      g.attributeBegin("layout_checks");
-      g.rawValue(checks);
-      g.attributeEnd();
-    }
+    if (checks.text != "[]")
+      checks.write(g, "layout_checks");
     if (verified && candidate->preservesGrid())
       g.attributeObject("loop_schedule", [&] {
         g.attribute("factor", factor);
@@ -245,11 +247,10 @@ void writeReports(BatchRewriteReport &report, const BatchFacts &facts,
     g.attribute("memory_policy", "disjoint_or_terminal_store");
     g.attributeArray("obligations", [&] {
       for (auto [id, fact] : llvm::enumerate(facts.accesses())) {
-        const auto &outcome = verified && hasLayout ? (*verified)[id] : pending;
         bool uniform = effects->invariantLoads[id];
         bool checkBytes = fact.write || fact.isVolatile ||
                           fact.normalizedPointer || uniform ||
-                          outcome.projection;
+                          outcome(id).projection;
         auto rule = fact.deviceAddress ? "ReplicateEffect"
                     : fact.isVolatile  ? "PreserveVolatile"
                     : uniform          ? "ShareInvariantLoad"
