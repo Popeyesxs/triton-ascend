@@ -119,7 +119,7 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   source.bytes = 4;
   source.byteOffset = scale(linear, 4);
   source.mask = bound(linear);
-  llvm::SmallVector<BatchFacts::Access, 0> group(9, source);
+  llvm::SmallVector<BatchFacts::Access, 0> group(13, source);
   group[1].write = true;
   group[1].root = 1;
   group[2].bytes = 8;
@@ -133,6 +133,17 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   group[7].byteOffset = scale(add(scale(pid, 7), add(scale(x, 4), y)), 4);
   auto other = ir.input(K::Program, 1);
   group[8].mask = bound(add(linear, ir.make<arith::SubIOp>(other, other)));
+  // A residual split uses the selected axis even without a bare pid.
+  for (int axis : {0, 1}) {
+    Value residual = bound(ir.input(K::Quotient, axis, 32, 4));
+    group[9 + axis].mask = ir.make<arith::AndIOp>(residual, source.mask);
+  }
+  auto unsign = ir.make<arith::CmpIOp>(arith::CmpIPredicate::ult, other,
+                                       ir.constant(4, 32));
+  group[11].mask = ir.make<arith::AndIOp>(source.mask, unsign);
+  group[12].mask = ir.make<arith::CmpIOp>(
+      arith::CmpIPredicate::slt, linear,
+      ir.castWidth(ir.input(K::Argument, 3, 16), 32, false));
   auto facts = BatchFacts::createChecked(std::move(group), {}, storage);
   assert(facts);
   BatchLayoutPlanner planner(*facts);
@@ -167,6 +178,10 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
          plans[7].geometry->reason == "STRIDE_CHAIN_UNPROVEN" &&
          plans[8].geometry->reason == plans[0].geometry->reason &&
          plans[8].geometry->canMaterialize());
+  for (unsigned i : {9, 10, 11, 12}) {
+    assert(plans[i].geometry->reason == plans[0].geometry->reason);
+    assert(plans[i].geometry->canMaterialize() == (i == 10));
+  }
   auto shared = planner.plan(1, 2);
   assert(shared.front().geometry->reason == "SHARED_ACCESS" &&
          shared.front().geometry->maskClass == BatchLayoutPlan::Shared);
