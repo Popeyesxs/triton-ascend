@@ -1,7 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchPlan.h"
-#include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
 #include <cstdlib>
 #include <iostream>
 #include <optional>
@@ -29,7 +28,7 @@ struct CanEncodeGuard : std::false_type {};
 template <typename T>
 struct CanEncodeGuard<T, std::void_t<decltype(&T::encodeGuard)>>
     : std::true_type {};
-static_assert(!CanEncodeGuard<BatchRewriteFinalizer>::value,
+static_assert(!CanEncodeGuard<BatchGuardWriter>::value,
               "the executable guard requires final verification");
 static_assert(!std::is_copy_constructible_v<BatchPlan>);
 

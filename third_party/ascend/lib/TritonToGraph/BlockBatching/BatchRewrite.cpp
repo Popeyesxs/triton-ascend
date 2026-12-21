@@ -641,7 +641,7 @@ BatchRewrite::Result BatchRewrite::rewriteSequential(scf::ForOp scheduledLoop) {
   report.vvLowering = "sequential_iterations_v1";
   report.selectedAxis = plan->axis();
   report.laneWidth = plan->factor();
-  if (failed(verifyBatchEffects(*plan, workspace.sourceAccesses())))
+  if (failed(verifyEffects(workspace.sourceAccesses())))
     return module.emitError("missing source VV effect"), failure();
   workspace.invalidateSource();
   if (failed(groupBatchLoopIterations(scheduledLoop, plan->factor())))
@@ -685,18 +685,6 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
   workspace.invalidateGenerated();
 
   return publish(BatchSchedule::ProgramLanes, layoutResults);
-}
-
-// Check the emitted schedule and requested domain against the accepted plan
-// before publishing an executable runtime guard.
-BatchRewrite::Result
-BatchRewrite::publish(BatchSchedule emitted,
-                      ArrayRef<BatchLayoutResult> layouts) {
-  if (failed(BatchRewriteFinalizer::publish(
-          module, plan.get(), originalArgCount, layouts, request.cv, emitted,
-          matrixExtensions, report)))
-    return failure();
-  return std::move(report);
 }
 
 namespace {

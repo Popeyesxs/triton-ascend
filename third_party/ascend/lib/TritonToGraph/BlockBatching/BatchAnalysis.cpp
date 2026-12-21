@@ -88,8 +88,7 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch) {
   });
   if (checked.wasInterrupted())
     return failure();
-  if (!sequential &&
-      failed(verifyBatchEffects(*plan, workspace.semanticAccesses)))
+  if (!sequential && failed(verifyEffects(workspace.semanticAccesses)))
     return function.emitError("missing or invalid planned memory effect");
   if (request.cv)
     return success();

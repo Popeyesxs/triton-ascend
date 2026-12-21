@@ -1,8 +1,8 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_BATCH_REWRITE_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_BATCH_REWRITE_H
+#include "TritonToGraph/BlockBatching/BatchPlan.h"
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
-#include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
@@ -78,6 +78,7 @@ private:
   std::optional<BatchDiagnostic> analyzeVariation(int candidate);
   llvm::json::Value computationJSON() const;
   void markAggregations();
+  LogicalResult verifyEffects(ArrayRef<Operation *> effects);
   LogicalResult verifyEmission(bool maskedBatch = false);
   Result reject(StringRef reason);
   std::string validateSource(unsigned indexBits);

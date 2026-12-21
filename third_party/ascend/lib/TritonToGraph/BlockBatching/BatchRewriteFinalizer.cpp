@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-#include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
-#include "TritonToGraph/BlockBatching/BatchRequest.h"
+#include "BatchRewrite.h"
+#include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/IR/Verifier.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -17,28 +17,28 @@ static bool matchesBatchMemoryPolicy(Operation *op,
          static_cast<int64_t>(store.getCache()) == source.cache &&
          static_cast<int64_t>(store.getEvict()) == source.evict;
 }
-LogicalResult verifyBatchEffects(const BatchPlan &plan,
-                                 ArrayRef<Operation *> effects) {
-  if (effects.size() != plan.facts().accesses().size())
+LogicalResult BatchRewrite::verifyEffects(ArrayRef<Operation *> effects) {
+  if (effects.size() != plan->facts().accesses().size())
     return failure();
   for (auto [id, op] : llvm::enumerate(effects)) {
-    if (!op || !matchesBatchMemoryPolicy(op, plan.facts().access(id)))
+    if (!op || !matchesBatchMemoryPolicy(op, plan->facts().access(id)))
       return failure();
-    if (!plan.isMatrix())
+    if (!plan->isMatrix())
       op->setAttr(effectID, Builder(op->getContext()).getI64IntegerAttr(id));
   }
   return success();
 }
 
-LogicalResult BatchRewriteFinalizer::publish(
-    ModuleOp module, const BatchPlan *plan, unsigned originalArgCount,
-    ArrayRef<BatchLayoutResult> layouts, bool matrix, BatchSchedule schedule,
-    const llvm::json::Object &extensions, BatchRewriteReport &report) {
-  auto fail = [&](StringRef reason) -> LogicalResult {
-    return module.emitError(reason);
+// Finalization checks the candidate in its own sandbox. Do not accept a
+// separately supplied module, schedule contract or effect table.
+BatchRewrite::Result
+BatchRewrite::publish(BatchSchedule emitted,
+                      ArrayRef<BatchLayoutResult> layouts) {
+  auto fail = [&](StringRef reason) -> Result {
+    return module.emitError(reason), failure();
   };
-  if (!plan || plan->schedule() != schedule || plan->isMatrix() != matrix ||
-      (!matrix && !extensions.empty()))
+  if (!plan || plan->schedule() != emitted || plan->isMatrix() != request.cv ||
+      (!request.cv && !matrixExtensions.empty()))
     return fail("invalid finalized batch strategy");
   if (layouts.size() != plan->layouts().size())
     return fail("incomplete finalized batch layouts");
@@ -48,15 +48,12 @@ LogicalResult BatchRewriteFinalizer::publish(
          planned.geometry->action == BatchLayoutPlan::Keep ||
          !planned.geometry->canMaterialize()))
       return fail("invalid finalized batch layout outcome");
-  triton::FuncOp function;
   for (auto candidate : module.getOps<triton::FuncOp>())
-    if (candidate.isPublic()) {
-      if (function)
-        return fail("multiple finalized batch entry points");
-      function = candidate;
-    }
-  if (!function || function.getNumArguments() !=
-                       originalArgCount + plan->hiddenExtentCount())
+    if (candidate.isPublic() && candidate != function)
+      return fail("multiple finalized batch entry points");
+  if (!function || !function.isPublic() ||
+      function.getNumArguments() !=
+          originalArgCount + plan->hiddenExtentCount())
     return fail("invalid finalized batch entry ABI");
   auto grid = module->getAttr(kProgramGridTransformsAttr);
   if (plan->preservesGrid()) {
@@ -75,8 +72,8 @@ LogicalResult BatchRewriteFinalizer::publish(
         transform.gridStrideAbiVerified)
       return fail("invalid finalized batch grid transform");
   }
-  if (matrix) {
-    for (const auto &entry : extensions)
+  if (request.cv) {
+    for (const auto &entry : matrixExtensions)
       if (!StringRef(entry.first).starts_with("cv_"))
         return fail("invalid matrix guard extension");
   } else {
@@ -109,9 +106,10 @@ LogicalResult BatchRewriteFinalizer::publish(
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");
   report.layoutJSON = serializeBatchLayouts(plan->layouts(), layouts);
-  report.guardJSON = encodeGuard(*plan, layouts, extensions);
+  report.guardJSON =
+      BatchGuardWriter::encodeGuard(*plan, layouts, matrixExtensions);
   report.status = "REWRITTEN";
   report.reason.clear();
-  return success();
+  return std::move(report);
 }
 } // namespace mlir::triton::cfg

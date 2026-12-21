@@ -1,6 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
-#include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 
@@ -110,9 +109,9 @@ encodeBatchPendingGuard(const BatchFacts &facts, const BatchEffects &effects,
 }
 
 std::string
-BatchRewriteFinalizer::encodeGuard(const BatchPlan &plan,
-                                   ArrayRef<BatchLayoutResult> layouts,
-                                   const llvm::json::Object &extensions) {
+BatchGuardWriter::encodeGuard(const BatchPlan &plan,
+                              ArrayRef<BatchLayoutResult> layouts,
+                              const llvm::json::Object &extensions) {
   auto object = effectsJSON(plan.facts(), &plan.effects(), &plan, layouts);
   if (plan.preservesGrid())
     object["loop_schedule"] =

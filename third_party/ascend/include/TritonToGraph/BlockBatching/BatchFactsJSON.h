@@ -19,6 +19,14 @@
 // owned MLIR scalar projections without depending on JSON.
 namespace mlir::triton::cfg {
 
+// Only the rewrite transaction can emit an executable contract, after
+// verifying the finalized IR. Standalone analysis has no publication API.
+class BatchGuardWriter {
+  friend class BatchRewrite;
+  static std::string encodeGuard(const BatchPlan &plan,
+                                 ArrayRef<BatchLayoutResult> layouts,
+                                 const llvm::json::Object &extensions);
+};
 llvm::json::Value batchEffectsJSON(const BatchFacts &facts);
 // Diagnostic-only pending proof; successful contracts require a finalized
 // rewrite.
