@@ -160,5 +160,18 @@ private:
   llvm::SmallVector<BatchAccessLayout, 0> layoutPlans;
   BatchEffects proof;
 };
+// Only a verified rewrite can publish an executable contract.
+struct BatchRewriteReport;
+class BatchGuardWriter {
+  friend class BatchRewrite;
+  friend std::string batchEffectsText(const BatchFacts &);
+  // A missing outcome describes a decline. A verified schedule may have
+  // an empty outcome, for instance when it groups loop iterations.
+  static void
+  encodeGuard(BatchRewriteReport &report, const BatchFacts &facts,
+              const BatchEffects *effects, int axis, int64_t factor,
+              const BatchMatrixContract &matrix, const BatchPlan *plan,
+              std::optional<ArrayRef<BatchLayoutResult>> verified = {});
+};
 } // namespace mlir::triton::cfg
 #endif

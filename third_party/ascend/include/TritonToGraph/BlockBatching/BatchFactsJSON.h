@@ -2,7 +2,6 @@
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_FACTS_JSON_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_FACTS_JSON_H
 #include "TritonToGraph/BlockBatching/BatchFacts.h"
-#include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "llvm/Support/JSON.h"
 
 namespace mlir::triton::cfg {
