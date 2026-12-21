@@ -19,39 +19,25 @@ namespace mlir::triton::cfg {
 namespace {
 // Emit the plan into its private function. Traversal and bindings live here;
 // the emitter never selects an axis, a schedule, or a fallback strategy.
-class LaneEmitter {
+struct LaneEmitter {
   triton::FuncOp function;
   BatchRewriteWorkspace &workspace;
   const BatchPlan &plan;
   Operation *pidSource;
   scf::ForOp programLoopOp;
   unsigned originalArgCount;
-  bool cv;
   const MatrixLanes *matrix;
-  int axis;
-  int64_t lanes;
-  graph::BlockValueBuilder rewriter;
-  IRMapping generated;
-  Location loc;
-  IntegerType i32, i64;
-  RankedTensorType lane32;
-  Value folded, lane, live, pid;
+  const bool cv = plan.strategy() == BatchStrategy::MatrixBatch;
+  const int axis = plan.axis();
+  const int64_t lanes = plan.factor();
+  graph::BlockValueBuilder rewriter{function.getContext()};
+  IRMapping generated{};
+  Location loc = function.getLoc();
+  IntegerType i32 = rewriter.getI32Type(), i64 = rewriter.getI64Type();
+  RankedTensorType lane32 = RankedTensorType::get({lanes}, i32);
+  Value folded{}, lane{}, live{}, pid{};
   Operation *current = nullptr;
-  std::optional<BatchDiagnostic> rejection;
-
-public:
-  LaneEmitter(triton::FuncOp function, BatchRewriteWorkspace &workspace,
-              const BatchPlan &plan, Operation *pidSource,
-              scf::ForOp programLoopOp, unsigned originalArgCount,
-              const MatrixLanes *matrix)
-      : function(function), workspace(workspace), plan(plan),
-        pidSource(pidSource), programLoopOp(programLoopOp),
-        originalArgCount(originalArgCount),
-        cv(plan.strategy() == BatchStrategy::MatrixBatch), matrix(matrix),
-        axis(plan.axis()), lanes(plan.factor()),
-        rewriter(function.getContext()), loc(function.getLoc()),
-        i32(rewriter.getI32Type()), i64(rewriter.getI64Type()),
-        lane32(RankedTensorType::get({lanes}, i32)) {}
+  std::optional<BatchDiagnostic> rejection{};
 
   BatchResult<Value> emit() {
     auto &entry = function.getBody().front();
@@ -66,8 +52,8 @@ public:
         return rejection ? BatchResult<Value>::decline(std::move(*rejection))
                          : BatchResult<Value>::error({});
     }
-    generated =
-        {}; // Release value, block and operation bindings before erasure.
+    // Release value, block and operation bindings before erasure.
+    generated = {};
     workspace.invalidateSource();
     entry.clear();
     rewriter.mergeBlocks(output, &entry);
@@ -93,10 +79,6 @@ private:
   Value emitGrid() {
     auto lane64 = RankedTensorType::get({lanes}, i64);
     Value group = rewriter.clone(*pidSource)->getResult(0);
-    // First original program ID covered by the folded group. Program-axis
-    // loop bounds substitute this shared scalar for pid; the layout bridge
-    // reconstructs the lane-specific program terms.
-    folded = rewriter.create<arith::MulIOp>(loc, group, constant(i32, lanes));
     Value group64 = rewriter.create<arith::ExtSIOp>(loc, i64, group);
     lane = rewriter.create<triton::MakeRangeOp>(loc, lane32, 0, lanes);
     Value laneExt = rewriter.create<arith::ExtSIOp>(loc, lane64, lane);
@@ -116,8 +98,9 @@ private:
     // contiguous columns. Inactive lanes may wrap in ordinary integer ops (no
     // poison flags are admitted), but every varying memory effect is
     // live-masked.
-    Value base32 = rewriter.create<arith::TruncIOp>(loc, i32, base64);
-    Value base32Vec = rewriter.create<triton::SplatOp>(loc, lane32, base32);
+    // Retiled loop bounds and matrix divisions use the same first program.
+    folded = rewriter.create<arith::TruncIOp>(loc, i32, base64);
+    Value base32Vec = rewriter.create<triton::SplatOp>(loc, lane32, folded);
     pid = rewriter.create<arith::AddIOp>(loc, base32Vec, lane);
     generated.map(function.getArguments(), function.getArguments());
 
@@ -549,9 +532,10 @@ BatchRewrite::Result BatchRewrite::lowerLanes(const MatrixLanes *matrix) {
   if (failed(addProgramGridHiddenExtentArguments(function, 3)))
     return reject("HIDDEN_ARGUMENT_CONFLICT");
 
-  auto group = LaneEmitter(function, workspace, *plan, pidSources[axis],
-                           programLoopOp, originalArgCount, matrix)
-                   .emit();
+  auto group =
+      LaneEmitter{function,      workspace,        *plan, pidSources[axis],
+                  programLoopOp, originalArgCount, matrix}
+          .emit();
   if (!group.hasValue()) {
     if (group.status() == decltype(group)::Status::InternalError)
       return failure();

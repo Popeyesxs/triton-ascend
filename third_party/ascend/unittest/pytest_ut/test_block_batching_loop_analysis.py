@@ -131,3 +131,18 @@ def test_retile_all_program_queries_on_selected_axis(tmp_path, mode):
         width = re.search(r'(%\w+) = arith.constant 4 : i32', prefix).group(1)
         assert f'arith.maxsi {width},' in body
         assert f'tt.splat {width} : i32 -> tensor<2xi32>' in body
+
+
+@pytest.mark.parametrize('factor', [2, 3, 4])
+def test_loop_and_lanes_share_the_truncated_wide_group_base(tmp_path, factor):
+    from block_batching_test_utils import recurrent_ir
+    module = parse(tmp_path, recurrent_ir())
+    report = ascend.passes.ttir.rewrite_block_batching(module, factor, 0, 'semantic_only')
+    assert report['compile_status'] == 'REWRITTEN'
+    assert module.verify()
+    ir = str(module)
+    start = re.search(r'(%\w+) = arith.trunci (%\w+) : i64 to i32', ir)
+    assert start and f'{start[2]} = arith.muli ' in ir
+    assert f'tt.splat {start[1]} : i32 -> tensor<{factor}xi32>' in ir
+    lower = re.search(rf'(%\w+) = arith.muli {start[1]}, %\w+ : i32', ir)
+    assert lower and re.search(rf'scf.for %\w+ = {lower[1]} to ', ir)
