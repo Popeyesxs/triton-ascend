@@ -304,14 +304,16 @@ def test_cyclic_uniform_yield_preserves_inactive_lanes(tmp_path):
     assert any('arith.select' in line and 'tensor<2x4xf32>' in line for line in loop.splitlines())
 
 
-@pytest.mark.parametrize('field,value', [('axis', 0), ('shape', [4]), ('batch_prefix', False), ('id', 99)])
+@pytest.mark.parametrize('field,value', [('axis', 0), ('shape', [4]), ('shape', [3, 4.0]),
+                                         ('batch_prefix', False), ('id', 99)])
 def test_generated_mapping_tampering_is_rejected(tmp_path, field, value):
     _, report = rewrite(tmp_path, reduction_ir('sum'))
     report['computation']['aggregations'][0]['mapped_operations'][0][field] = value
     assert vv_computation_refusal(report) == 'VV_COMPUTATION_DOMAIN_NOT_PROVEN'
 
 
-@pytest.mark.parametrize('field,value', [('version', 1), ('schedule', 'sequential_iterations'), ('stage', 'device_ir')])
+@pytest.mark.parametrize('field,value', [('version', 1), ('version', 2.0), ('schedule', 'sequential_iterations'),
+                                         ('stage', 'device_ir')])
 def test_mapping_stage_and_schedule_cannot_be_substituted(tmp_path, field, value):
     _, report = rewrite(tmp_path, reduction_ir('sum'))
     report['computation'][field] = value
@@ -1058,3 +1060,10 @@ def test_cv_split_period_is_checked_even_outside_the_address(tmp_path, opcode, p
     else:
         assert report['reason'] == 'CV_BATCH_QUOTIENT_GROUP_CROSSES_PERIOD'
         assert str(module) == before
+
+
+@pytest.mark.parametrize('count', [True, 1.0, -1, None])
+def test_aggregation_counts_are_exact_integers(tmp_path, count):
+    _, report = rewrite(tmp_path, reduction_ir('sum'))
+    report['operations']['tt.reduce'] = count
+    assert vv_computation_refusal(report) == 'VV_COMPUTATION_DOMAIN_NOT_PROVEN'

@@ -59,7 +59,7 @@ def _admit_batch_rewrite(report, opt, layout_policy, batch_source):
     import json
     if report.get("implementation_version") != opt.block_batching_implementation:
         raise BatchCompileError("REWRITER_IMPLEMENTATION_MISMATCH", stage="ttir")
-    if report.get("lane_width") != opt.block_batching_factor and report["compile_status"] == "REWRITTEN":
+    if report["compile_status"] == "REWRITTEN" and not _matches_int(report, "lane_width", opt.block_batching_factor):
         raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", stage="ttir")
     # Retain native evidence even when admission fails before layout.
     report["computation"] = json.loads(report.pop("computation_json", "") or "{}")
@@ -196,7 +196,7 @@ def vv_computation_refusal(report):
         return None
     computation = report.get("computation", {})
     schedule = "sequential_iterations" if report.get("vv_lowering") == "sequential_iterations_v1" else "program_lanes"
-    if (computation.get("version") != 2 or computation.get("scope") != "normalized_original_program"
+    if (not _matches_int(computation, "version", 2) or computation.get("scope") != "normalized_original_program"
             or computation.get("stage") != "semantic_ttir_before_memory_views"
             or computation.get("schedule") != schedule or computation.get("lane_policy") != "separate_original_domains"
             or not isinstance(computation.get("aggregations"), list)):
@@ -227,13 +227,16 @@ def vv_computation_refusal(report):
                     or type(target_id) is not int or target_id < 0 or target_id in target_ids
                     or type(target.get("axis")) is not int or type(aggregation.get("lifted_axis")) is not int
                     or target.get("axis") != axis + int(prefix) or aggregation.get("lifted_axis") != target.get("axis")
-                    or target.get("shape") != ([report["lane_width"]] + shape if prefix else shape)):
+                    or target.get("shape") != ([report["lane_width"]] + shape if prefix else shape)
+                    or any(type(d) is not int for d in target["shape"])):
                 return "VV_COMPUTATION_DOMAIN_NOT_PROVEN"
             target_ids.add(target_id)
         counts[kind] += 1
     if target_ids != set(range(len(target_ids))):
         return "VV_COMPUTATION_DOMAIN_NOT_PROVEN"
-    if any(count != report.get("operations", {}).get("tt." + kind, 0) for kind, count in counts.items()):
+    operations = report.get("operations", {})
+    if type(operations) is not dict or any(not _matches_int(operations, "tt." + kind, count)
+                                          for kind, count in counts.items() if count or "tt." + kind in operations):
         return "VV_COMPUTATION_DOMAIN_NOT_PROVEN"
     return None
 
@@ -367,11 +370,13 @@ def _validate_cv_contract(metadata):
     if report.get("cv_lowering") in uniform_contracts:
         semantics, rank = uniform_contracts[report["cv_lowering"]]
         proof = report.get("guard", {}).get("cv_control_flow_contract", {})
-        if (type(proof) is not dict or proof.get("version") != 1 or proof.get("lane_semantics") != semantics
-                or proof.get("uniform_bounds") is not True or proof.get("dot_rank") != rank
+        if (type(proof) is not dict or not _matches_int(proof, "version", 1) or proof.get("lane_semantics") != semantics
+                or proof.get("uniform_bounds") is not True or not _matches_int(proof, "dot_rank", rank)
                 or type(proof.get("for_count")) is not int or proof["for_count"] < 0
                 or type(proof.get("if_count")) is not int or proof["if_count"] < 0
-                or proof["for_count"] + proof["if_count"] == 0):
+                or proof["for_count"] + proof["if_count"] == 0 or type(report.get("operations")) is not dict
+                or any(not _matches_int(report["operations"], "scf." + op, proof[op + "_count"])
+                       for op in ("for", "if"))):
             raise BatchCompileError("CV_UNIFORM_CONTROL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     if report.get("cv_lowering") in full_tile_lowerings:
         if (metadata.get("enable_hivm_batch_matmul") is not True

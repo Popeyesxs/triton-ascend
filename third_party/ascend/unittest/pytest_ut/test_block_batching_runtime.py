@@ -1292,3 +1292,19 @@ def test_native_layout_covers_exactly_the_guarded_accesses(change):
         report['vv_lowering'] = "sequential_iterations_v1"
     with pytest.raises(worker_module.BatchCompileError, match="CANDIDATE_LAYOUT_MISMATCH"):
         reports.vv_layout_refusal(report, current=True)
+
+
+@pytest.mark.parametrize('field,value', [('version', True), ('dot_rank', 2.0), ('if_count', 2),
+                                         ('for_count', -1), ('scf.for', False), ('scf.if', None)])
+def test_cv_control_proof_matches_source_counts(field, value):
+    reports = importlib.import_module(PACKAGE + '.block_batching_report')
+    metadata = _candidate_grid('cv', 2)
+    report = metadata['block_batching']
+    report.update(cv_lowering='static_uniform_control_lanes_v1', operations={'scf.for': 0, 'scf.if': 1})
+    proof = dict(version=1, dot_rank=2, lane_semantics='original_program_clone', uniform_bounds=True,
+                 for_count=0, if_count=1)
+    report['guard']['cv_control_flow_contract'] = proof
+    assert reports.validate_compilation_result(metadata) is None
+    (report['operations'] if field.startswith('scf.') else proof)[field] = value
+    with pytest.raises(worker_module.BatchCompileError, match='CV_UNIFORM_CONTROL_CONTRACT_MISSING'):
+        reports.validate_compilation_result(metadata)
