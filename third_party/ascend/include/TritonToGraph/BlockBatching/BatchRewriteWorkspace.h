@@ -44,14 +44,16 @@ public:
   // the grid mask. Shared by semantic lanes and projected memory views.
   Value iterationLanes;
   ArrayRef<Operation *> sourceAccesses() const { return sources; }
-  const auto &sourceIDsByOp() const { return sourceIDs; }
-  const BatchFacts::Access *sourceFact(Operation *op) const {
+  std::optional<unsigned> sourceID(Operation *op) const {
     auto it = sourceIDs.find(op);
     if (!facts || it == sourceIDs.end() ||
-        sources.size() != facts->accesses().size() ||
-        it->second >= sources.size() || sources[it->second] != op)
-      return nullptr;
-    return &facts->access(it->second);
+        !validSourceMapping(facts->accesses().size()))
+      return std::nullopt;
+    return it->second;
+  }
+  const BatchFacts::Access *sourceFact(Operation *op) const {
+    auto id = sourceID(op);
+    return id ? &facts->access(*id) : nullptr;
   }
   void recordAccess(Operation *op) {
     // Preserve frozen facts for diagnostics until a new source is recorded.

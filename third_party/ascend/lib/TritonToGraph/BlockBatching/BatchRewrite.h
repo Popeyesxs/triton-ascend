@@ -19,8 +19,9 @@ struct MatrixLanes {
                           scf::ForOp loop, IRRewriter &r) const;
   Operation *division(Operation *op, int64_t period, Value folded, Value lane,
                       IRRewriter &r) const;
-  FailureOr<StringRef> transposeLoad(triton::LoadOp load, Value ptr,
-                                     RankedTensorType type, IRRewriter &r,
+  FailureOr<StringRef> transposeLoad(triton::LoadOp load, unsigned id,
+                                     Value ptr, RankedTensorType type,
+                                     IRRewriter &r,
                                      function_ref<Value(Value)> lift,
                                      Operation *&replacement) const;
 };

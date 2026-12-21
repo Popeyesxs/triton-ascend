@@ -190,7 +190,6 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
   if (dots.size() != 1)
     return std::nullopt;
   auto dot = dots.front();
-  const auto &ids = access.sourceIDsByOp();
   A inputs, outputs;
   for (unsigned operand = 0; operand < 2; ++operand) {
     Value value = dot->getOperand(operand);
@@ -202,10 +201,10 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
       if (!budget-- || !type || type.getRank() != 2 || !op)
         return std::nullopt;
       if (isa<triton::LoadOp>(op)) {
-        auto it = ids.find(op);
-        if (it == ids.end())
+        auto id = access.sourceID(op);
+        if (!id)
           return std::nullopt;
-        inputs.push_back(llvm::json::Object{{"access", it->second},
+        inputs.push_back(llvm::json::Object{{"access", *id},
                                             {"operand", operand},
                                             {"axes", A{axes[0], axes[1]}}});
         break;
@@ -220,14 +219,9 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
       }
     }
   }
-  for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
-    if (!fact.write)
-      continue;
-    auto store = dyn_cast<triton::StoreOp>(access.sourceAccesses()[id]);
-    if (!store)
-      return std::nullopt;
-    outputs.push_back(static_cast<int64_t>(id));
-  }
+  for (auto [id, fact] : llvm::enumerate(access.facts->accesses()))
+    if (fact.write)
+      outputs.push_back(static_cast<int64_t>(id));
   if (outputs.empty())
     return std::nullopt;
   return llvm::json::Object{{"version", 1},
@@ -351,18 +345,15 @@ Operation *MatrixLanes::division(Operation *op, int64_t divisor, Value folded,
 
 // Avoid per-lane insert_slice before batch MMA. Load the whole contiguous
 // batch, then transpose its final axes, preserving the original addresses.
-FailureOr<StringRef> MatrixLanes::transposeLoad(triton::LoadOp load, Value ptr,
+FailureOr<StringRef> MatrixLanes::transposeLoad(triton::LoadOp load,
+                                                unsigned id, Value ptr,
                                                 RankedTensorType type,
                                                 IRRewriter &rewriter,
                                                 function_ref<Value(Value)> lift,
                                                 Operation *&replacement) const {
   if (type.getRank() != 3)
     return StringRef{};
-  const auto &ids = workspace.sourceIDsByOp();
-  auto id = ids.find(load);
-  if (id == ids.end())
-    return StringRef("CV_BATCH_LOAD_ACCESS_MISSING");
-  const auto &fact = workspace.facts->access(id->second);
+  const auto &fact = workspace.facts->access(id);
   unsigned budget = 4096;
   auto projection = coordinateProjection(workspace.facts->projection(),
                                          fact.byteOffset, 1, budget);
@@ -393,7 +384,7 @@ FailureOr<StringRef> MatrixLanes::transposeLoad(triton::LoadOp load, Value ptr,
   replacement = rewriter.create<triton::TransOp>(
       loc, type, loaded, rewriter.getDenseI32ArrayAttr(order));
 
-  workspace.semanticAccesses[id->second] = loaded;
+  workspace.semanticAccesses[id] = loaded;
   return StringRef{};
 }
 
@@ -435,11 +426,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
   for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
     Operation *op = workspace.sourceAccesses()[id];
     auto load = dyn_cast<triton::LoadOp>(op);
-    Value mask;
-    if (load)
-      mask = load.getMask();
-    else if (auto store = dyn_cast<triton::StoreOp>(op))
-      mask = store.getMask();
+    Value mask = load ? load.getMask() : cast<triton::StoreOp>(op).getMask();
     if (!mask || constantTrueMask(mask))
       continue;
     diagnosticOp = op;

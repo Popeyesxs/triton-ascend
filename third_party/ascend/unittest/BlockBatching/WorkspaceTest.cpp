@@ -85,11 +85,15 @@ TEST(BatchRewriteWorkspaceTest, ReindexRequiresFreshFacts) {
   auto frozen = std::make_shared<const BatchFacts>(std::move(*facts));
   workspace.facts = frozen;
   ASSERT_TRUE(workspace.sourceFact(a->getOperation()));
+  EXPECT_EQ(workspace.sourceID(a->getOperation()), 0u);
+  EXPECT_FALSE(workspace.sourceID(b->getOperation()));
   workspace.invalidateSource();
   EXPECT_EQ(workspace.facts, frozen);
+  EXPECT_FALSE(workspace.sourceID(a->getOperation()));
   workspace.recordAccess(b->getOperation());
   ASSERT_TRUE(workspace.validSourceMapping(1));
   EXPECT_FALSE(workspace.sourceFact(b->getOperation()));
+  EXPECT_FALSE(workspace.sourceID(b->getOperation()));
   EXPECT_EQ(frozen->accesses().size(), 1u);
 }
 

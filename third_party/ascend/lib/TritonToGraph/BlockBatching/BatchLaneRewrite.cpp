@@ -380,6 +380,12 @@ private:
         generated.map(splat.getResult(), value);
         return success();
       }
+    std::optional<unsigned> accessID;
+    if (isa<triton::LoadOp, triton::StoreOp>(op)) {
+      accessID = workspace.sourceID(op);
+      if (!accessID)
+        return bindingError("INVALID_BATCH_SOURCE_MAPPING");
+    }
     Operation *replacement = nullptr;
     if (auto split = matrix ? workspace.programSplits.lookup(op)
                             : BatchRewriteWorkspace::ProgramSplit{};
@@ -397,7 +403,7 @@ private:
           });
       replacement = cloneWithLaneAxis(op, results, inputs, rewriter);
     } else if (auto load = dyn_cast<triton::LoadOp>(op)) {
-      if (failed(emitLoad(load, replacement)))
+      if (failed(emitLoad(load, *accessID, replacement)))
         return failure();
     } else if (auto store = dyn_cast<triton::StoreOp>(op)) {
       auto type = liftedType(store.getValue().getType());
@@ -415,13 +421,9 @@ private:
     else if (failed(emitComputation(op, *descriptor, replacement)))
       return failure();
 
-    const auto &ids = workspace.sourceIDsByOp();
-    if (auto found = ids.find(op); found != ids.end()) {
-      auto &effect = workspace.semanticAccesses[found->second];
-      // A transposed CV load already recorded the underlying memory effect.
-      if (!effect)
-        effect = replacement;
-    }
+    // A transposed CV load already recorded the underlying memory effect.
+    if (accessID && !workspace.semanticAccesses[*accessID])
+      workspace.semanticAccesses[*accessID] = replacement;
     auto expected = llvm::map_range(op->getResultTypes(), [&](Type t) {
       return var ? Type(liftedType(t)) : t;
     });
@@ -471,15 +473,16 @@ private:
     return success();
   }
 
-  LogicalResult emitLoad(triton::LoadOp load, Operation *&replacement) {
+  LogicalResult emitLoad(triton::LoadOp load, unsigned id,
+                         Operation *&replacement) {
     auto type = liftedType(load.getType());
     Value ptr = liftLike(load.getPtr(), type);
     if (!ptr)
       return bindingError();
     if (matrix) {
       auto reason = matrix->transposeLoad(
-          load, ptr, type, rewriter, [&](Value v) { return liftLike(v, type); },
-          replacement);
+          load, id, ptr, type, rewriter,
+          [&](Value v) { return liftLike(v, type); }, replacement);
       if (failed(reason))
         return bindingError();
       if (!reason->empty())
