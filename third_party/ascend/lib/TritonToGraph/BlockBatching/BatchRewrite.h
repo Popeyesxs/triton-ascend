@@ -79,7 +79,7 @@ private:
   void describeComputation();
   FailureOr<StringRef> analyzeAggregation();
   std::optional<BatchDiagnostic> analyzeVariation(int candidate);
-  llvm::json::Value computationJSON() const;
+  std::string computationJSON() const;
   void markAggregations();
   LogicalResult verifyEffects(ArrayRef<Operation *> effects);
   LogicalResult verifyEmission(bool maskedBatch = false);

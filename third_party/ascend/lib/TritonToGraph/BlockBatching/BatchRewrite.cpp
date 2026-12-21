@@ -213,7 +213,7 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
   if (failed(result))
     return failure();
   if (aggregations && result->computationJSON.empty())
-    result->computationJSON = llvm::formatv("{0}", computationJSON()).str();
+    result->computationJSON = computationJSON();
   if (result->status == "REJECTED") {
     if (plan || effectsPlanned) {
       const auto &effects = plan ? plan->effects() : pendingEffects;
