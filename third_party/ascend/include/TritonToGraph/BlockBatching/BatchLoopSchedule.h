@@ -64,7 +64,7 @@ void bindBatchLogicalAxis(const BatchLoopFact &loop, IRMapping &mapping);
 //
 // Return null if substitution cannot be proved, including a missing lower
 // bound. Callers must not fall back to the original expression. Expressions
-// independent of this induction variable retain their original pointer.
+// independent of this induction variable retain their original SSA value.
 Value normalizeBatchAccessOnLogicalAxis(Value e, const BatchLoopFact &loop);
 // Share the substitution table between the address and its predicate.
 std::pair<Value, Value>

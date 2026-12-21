@@ -8,7 +8,7 @@
 namespace mlir::triton::cfg {
 
 // Gate 0 belongs to the fact layer because it walks IR. The legality layer
-// (BatchLoopLegality.h) consumes its result without depending on MLIR.
+// (BatchLoopLegality.h) consumes frozen projections, never the source IR.
 //
 // Whether a value varies along the axis being merged. Injected rather than
 // passed a full analysis workspace: that one bit is all the form check needs
@@ -16,9 +16,9 @@ namespace mlir::triton::cfg {
 // header for nothing.
 using BatchVaryingPredicate = llvm::function_ref<bool(Value)>;
 
-// A loop is a program-axis loop when its lower bound varies along the batched
-// axis (for r in range(pid, N, num_programs)). Every other loop is an
-// in-program loop (for off in range(0, N, BLOCK)) and is left as is.
+// A varying lower bound, upper bound or step marks a program-axis loop.
+// Only one top-level loop may vary. The coordinate proof checks its actual
+// distribution before the rewrite can retile any bound.
 BatchResult<scf::ForOp> checkBatchLoopForm(Operation *function,
                                            BatchVaryingPredicate isVarying);
 

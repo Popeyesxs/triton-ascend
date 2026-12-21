@@ -6,7 +6,7 @@
 | --- | --- |
 | 候选与启动 | [block_auto.py](../../third_party/ascend/backend/block_auto.py) 统一候选选项和拒绝缓存。[block_batching_report.py](../../third_party/ascend/backend/block_batching_report.py) 消费原生证明。[ExecutionContract](../../third_party/ascend/backend/block_batching.py) 检查网格、核数、捕获状态与运行时 guard |
 | 通用分析 | [SCFValueFlow.h](../../third_party/ascend/include/TritonToGraph/Analysis/SCFValueFlow.h) 处理传值槽和单调布尔属性的循环不动点。[AffineCoefficient.h](../../third_party/ascend/include/TritonToGraph/Analysis/AffineCoefficient.h) 用 MLIR 提取常量与动态系数。两者均不依赖 BlockBatching |
-| 计划 | 每个候选在私有克隆中创建 [BatchRewrite](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.h)，保存分析、效果证明、计划和报告。变化性、步长准入、地址规则、调度和拒绝原因由优化侧决定。保留 `batchLoopCarriesValues` 及现有循环辅助接口 |
+| 计划 | 通过请求预检后，[BatchRewrite](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.h) 创建私有克隆，保存分析、效果证明、计划和报告。变化性、步长准入、地址规则、调度和拒绝原因由优化侧决定。保留 `batchLoopCarriesValues` 及现有循环辅助接口 |
 | 生成 | [rewriteVV](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp) 选择按迭代分组或按 program 扩展。[LaneEmitter](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLaneRewrite.cpp) 消费已接受的计划。[rewriteCV](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchMatrixRewrite.cpp) 单独选择矩阵策略。只有矩阵批处理与 VV 的向量路径共用 lane 生成器 |
 | 物理布局与发布 | [内存视图](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchMemoryView.cpp) 先证明子图闭合，再构造掩码、指针和访存。归约对应关系保留为对象，退出时序列化一次。只有已验证的重写能发布可执行 guard |
 
@@ -80,14 +80,14 @@ flowchart TD
 | [ControlFlowModels.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ControlFlowModels.cpp) | 用 `thenYield()/elseYield()` 与 `getYieldedValues()` 替代找末尾操作再强转 | 先校验 region 形状，仅对有结果的 if 读取 else 的 yield。原深度、预算、正步长校验、不动点和首拒顺序不变 |
 | [verifyBatchReduction](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ReductionModels.cpp) | 元组归约的返回值用 `value.getParentBlock() != &body` 判断是否来自外部 | 兼顾块参数与操作结果。只检查原有的多结果 reduce 返回值，保留 `UNSUPPORTED_REDUCTION_RETURN_CAPTURE` 的定位 |
 | [combinerCaptures](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ReductionModels.cpp) | `llvm::SetVector<Value>` 和 `getUsedValuesDefinedAbove(op->getRegions(), captures)`，按源算子保存有序结果 | 前置条件为已校验的单 region、单块、无嵌套 region 的 combiner。包括 terminator，去重并保持首次出现顺序。捕获值是否随轴变化、有没有生成绑定仍由调用者判断 |
-| [BatchLoopSchedule.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopSchedule.cpp) | 单值直接用 `guard::isLaneUniform`，上下界与步长的联合判断复用 `batchLoopBoundsAreLaneUniform` | [现有实现](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRangeAnalysis.cpp) 已处理空值。保留短路顺序、正步长、分段匹配和分组前的溢出判断 |
-| [BatchLoopForm.h](../../third_party/ascend/include/TritonToGraph/BlockBatching/BatchLoopForm.h) | 可选删除仅转发 `!loop.getInitArgs().empty()` 的 `batchLoopCarriesValues` | 首选保留接口。仅在核实仓外使用、链接兼容性和原有独立 SCF 测试意图后，才在唯一的仓内调用点展开 |
+| [BatchLoopSchedule.cpp](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLoopSchedule.cpp) | 单值直接用 `BatchProjection::isLaneUniform`，上下界与步长的联合判断复用 `batchLoopBoundsAreLaneUniform` | [现有实现](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRangeAnalysis.cpp) 已处理空值。保留短路顺序、正步长、分段匹配和分组前的溢出判断 |
+| [BatchLoopForm.h](../../third_party/ascend/include/TritonToGraph/BlockBatching/BatchLoopForm.h) | 保留 `batchLoopCarriesValues`，内部只读 `!loop.getInitArgs().empty()` | 不根据携带槽猜测归约类型或调度方式 |
 
 归约行域的传值查询只在 VV 调用。变化性、归约校验、捕获、仿射与循环事实存在共享调用点。比如 [生成时重绑捕获](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchLaneRewrite.cpp) 还存在 `op->getNumRegions()` 分支，要验证它可达的 region 都满足上述前提。对这些共用实现做 VV 和 CV 双向回归，禁止改变 CV 的准入、策略和专用生成。若某个替换不能维持原语义，撤回该项并重新测量整批净变化。
 
 ## 2. 哪些地方可以动
 
-VV 通过 [原生绑定](../../third_party/ascend/triton_ascend.cc) 进入 [rewriteInSandbox](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp)。`probeBlockBatching` 和 `rewriteBlockBatching` 都在克隆上调用 `BatchRewrite::run`。后者只有在成功且状态为 `REWRITTEN` 时才转移属性和模块体。`analyzeBlockBatching` 另有前置检查，按原模块统计操作，并强制 `semanticOnly=true` 后调用 probe。
+VV 通过 [原生绑定](../../third_party/ascend/triton_ascend.cc) 进入 [rewriteInSandbox](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp)。`probeBlockBatching` 和 `rewriteBlockBatching` 共用 `BatchRewrite::rewriteInSandbox`。禁用、因子超限和 CV 非二次幂等请求在克隆前处理。只有改写入口在状态为 `REWRITTEN` 时才转移属性和模块体。`analyzeBlockBatching` 另有前置检查，按原模块统计操作，并强制 `semanticOnly=true` 后调用 probe。
 
 ```mermaid
 flowchart TD
@@ -95,7 +95,7 @@ flowchart TD
     B -->|VV| C["① analyzeAggregation · 按槽传播行域"]
     B -->|CV| D["初选轴 · collectBatchFacts"]
     C --> D
-    D -->|VV 自动选轴且允许布局优化| Q["③ probeColumnRegion · 闭包检查"]
+    D -->|VV 可选多个轴且允许列探测| Q["③ probeColumnRegion · 闭包检查"]
     Q --> V["按候选轴分析变化性"]
     D -->|其余请求| V
     V --> D2["循环合法性 · 效果证明 · 选择策略"]
@@ -110,12 +110,12 @@ flowchart TD
     J --> K["发布 guard 和报告 · 仅成功的 rewrite 提交"]
 ```
 
-图中序号表示建议的实施顺序。列探测保留当前轴的变化性和布局结果。若最终选择该轴，直接使用已完成的分析。更换轴时重算变化性。矩阵策略中的 `MatrixBatch` 也经过 `LaneEmitter`，必须显式隔离。
+图中序号表示建议的实施顺序。先按静态网格和完整分组选出可用轴。只有存在替代轴、无设备地址及循环内访存时才需要列探测。列探测保留当前轴的变化性和布局结果。若最终选择该轴，直接使用已完成的分析。更换轴时重算变化性。矩阵策略中的 `MatrixBatch` 也经过 `LaneEmitter`，必须显式隔离。
 
 | 位置 | 所有者及不变量 | 方案 |
 | --- | --- | --- |
-| [源校验](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp) | `collect` 递归收集 `scf.if/for`。reduce/scan 的 combiner 单独验证、计数。操作数类型、属性、字节类型、shape 预算、首拒原因有既定顺序 | 不替换成一次无条件 `module.walk`。不得把 combiner 当成普通逐元素代码 |
-| [归约行域](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp) | 唯一调用点在 `!request.cv` 下，早于轴选择和调度选择 | 首批只读查询，同时覆盖两种 VV 调度的前置分析 |
+| [源校验](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp) | `collect` 用 `WalkStage` 同时收集前序的 `scf.if/for` 和后序的访问及循环编号。reduce/scan 的 combiner 单独验证、计数。操作数类型、属性、字节类型、shape 预算、首拒原因有既定顺序 | 不替换成一次无条件 `module.walk`。不得把 combiner 当成普通逐元素代码 |
+| [归约行域](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ReductionModels.cpp) | 唯一调用点在 `!request.cv` 下，早于轴选择和调度选择 | 首批只读查询，同时覆盖两种 VV 调度的前置分析 |
 | [变化性](../../third_party/ascend/lib/TritonToGraph/BlockBatching/ControlFlowModels.cpp) | 随轴变化的值、循环不动点、volatile 和需复制的 load，由现有 `BatchRewriteWorkspace` 保存 | 只替换取 yield 的方式。保留 `Unknown/Uniform/Varying`。行域和变化性分别维护，不互推 |
 | [访问事实](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchAccessAnalysis.cpp)、[效果证明](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp) | 原始坐标、整数位宽、地址根、mask、循环 ID、读写顺序和动态实参约束 | `isMemoryEffectFree` 仅辅助判定计算链。它无法证明跨 program 的无别名、访问范围或 lane 对应 |
 | [计划及生成](../../third_party/ascend/lib/TritonToGraph/BlockBatching/BatchRewrite.cpp) | `SequentialLoop` 单独返回。`VectorLanes` 与 `MatrixBatch` 共用部分代码 | 共享生成只处理已通过策略检查的操作。矩阵约束和 VV 布局要求在各自入口验证 |
@@ -413,7 +413,7 @@ git status --short
 ### 10.2 接口和报告
 
 - [循环改写](../../third_party/ascend/include/TritonToGraph/BlockBatching/BatchLoopTransform.h) 的两个 `retileBatchLoopBounds` 重载、`batchLoopCarriesValues`、SCF 重建和同槽转发接口保留。[逻辑轴代换](../../third_party/ascend/include/TritonToGraph/BlockBatching/BatchLoopSchedule.h) 仍有单值与地址掩码双值形式，参数及返回值由 R46 的 `ArrayAttr` 迁为 `Value`。`BatchLoopFact` 也持有原生值和投影所有权。仓外直接构造旧表达式的 C++ 调用者需要适配。
-- 删除 `BatchGuard.h` 及其自定义树读写器。`ArrayAttr` 仍用于读取网格提示，`DenseI32ArrayAttr` 仍用于转置顺序。运行时的 JSON 是兼容输出，编译器内部不再从协议反读表达式。
-- 单一使用者的视图、矩阵空间生成、结果校验和发布收回候选内部。访问收集使用 `collectBatchFacts`。注册表的模型、属性策略和失活输入策略名称从描述符读取。内部 C++ 头文件有变动，Python 的三个编译入口保持原有职责。
-- 布局报告版本升至 3。`symbolic_stride` 表示步长本身含参，`symbolic_layout` 覆盖布局内其他符号依赖。`symbolic_bridge` 单独表示桥接能力。`requires_layout_guard` 描述计划需求，`proof_scope` 只对实际落地的视图声明额外保护。
-- 按 `git diff --numstat --no-renames 7f442b41d 102a2886e`，生产代码新增 3,307 行、删除 3,560 行，净减 253 行。相对 `main-dev@92d724b32` 净减 1,024 行。测试与文档单列。原复审文件加本轮全部新增生产文件净增 222 行，主要来自独立投影、受检系数与运行时绑定。整体减量还包括删除的内部头文件、状态和重复遍历。
+- 删除 `BatchGuard.h` 及其自定义树读写器。`ArrayAttr` 仍用于读取网格提示，`DenseI32ArrayAttr` 仍用于转置顺序。运行时的 JSON 是兼容输出，编译器内部不再从协议反读表达式。原 `guard::constant`、`rangeOf`、`largestKnownDivisor` 由 `BatchProjection::integerFacts` 提供，轴一致性由 `BatchProjection::isLaneUniform` 判断。循环辅助查询在缺失所有者或混用投影时保守失败。
+- 单一使用者的视图、矩阵空间生成、结果校验和发布收回候选内部。`BatchRewriteWorkspace::collectBatchFacts` 负责源访问收集。首次遇到标量 index 时，使用 `llvm::DataLayout` 核实地址空间 0 的索引宽度为 64 位。源失效时同时清除位宽和反向索引。VV 与 CV 仅为访存操作查询访问 ID，转置加载沿用原 ID。注册表的模型、属性策略和失活输入策略名称从描述符读取。内部 C++ 头文件有变动，Python 的三个编译入口保持原有职责。
+- 布局分析不再依赖报告生成。`BatchFactsJSON.cpp` 按访问顺序一起构建布局行和 guard，每条访问的步长只编码一次。未发布的候选和已经验证但没有布局结果的调度分别处理。布局报告版本升至 3。`symbolic_stride` 表示步长本身含参，`symbolic_layout` 覆盖布局内其他符号依赖。`symbolic_bridge` 单独表示桥接能力。`requires_layout_guard` 描述计划需求，`proof_scope` 只对实际落地的视图声明额外保护。
+- 按 `git diff --numstat --no-renames 7f442b41d f3057bd16`，生产代码新增 3,543 行、删除 3,793 行，净减 250 行。相对 `main-dev@92d724b32` 净减 1,021 行。测试与文档单列。原复审文件加本轮全部新增生产文件净增 244 行，主要来自独立投影、受检系数与运行时绑定。整体减量还包括删除的内部头文件、状态和重复遍历。
