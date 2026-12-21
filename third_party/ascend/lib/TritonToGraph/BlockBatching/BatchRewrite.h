@@ -91,6 +91,8 @@ private:
   Result rewriteVV();
   Result rewriteSequential(scf::ForOp scheduledLoop);
   Result rewriteCV();
+  LogicalResult rewriteStructuredCV();
+  LogicalResult rewriteSpatialCV(std::string &reason);
   Result lowerLanes(const MatrixLanes *matrix = nullptr);
   LogicalResult setGridMapping();
   // A successful column proof leaves the selected axis's variation in scope.

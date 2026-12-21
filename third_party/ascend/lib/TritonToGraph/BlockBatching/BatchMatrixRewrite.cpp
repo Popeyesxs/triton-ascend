@@ -2,7 +2,6 @@
 #include "BatchRewrite.h"
 #include "TritonToGraph/BlockBatching/BatchAffine.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
-#include "TritonToGraph/BlockBatching/CVSpatial.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
@@ -236,15 +235,15 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
                             {"outputs", std::move(outputs)}};
 }
 
+} // namespace
+
 // Retain rank-two masked lowering. There is no new tensor lane axis and no
 // speculative memory access: clone the complete original body, including
 // uniform regions and their loop-carried values, independently for each lane
 // with p = group * F + lane. The dispatcher proves full groups, and the
 // original access guard proves bounds, no overflow and disjoint effects.
-LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
-                                  int axis, int64_t factor,
-                                  Operation *pidSource,
-                                  unsigned originalArgCount) {
+LogicalResult BatchRewrite::rewriteStructuredCV() {
+  int64_t factor = plan->factor();
   if (failed(addProgramGridHiddenExtentArguments(function, 3)))
     return failure();
   IRRewriter rewriter(module.getContext());
@@ -252,9 +251,7 @@ LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
   Block *source = rewriter.splitBlock(&entry, entry.begin());
   rewriter.setInsertionPointToEnd(&entry);
   auto loc = function.getLoc();
-  if (!pidSource)
-    return module.emitError("missing validated CV program axis"), failure();
-  Value group = rewriter.clone(*pidSource)->getResult(0);
+  Value group = rewriter.clone(*pidSources[axis])->getResult(0);
   // Bind all nested and top-level queries once in the isolated source block.
   // Cloning remaps the selected program in every region through IRMapping.
   source->walk([&](Operation *op) {
@@ -283,8 +280,6 @@ LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
   rewriter.eraseBlock(source);
   return success();
 }
-
-} // namespace
 
 // Recover a pointer recurrence's affine address without carrying a complete
 // tensor of offsets into the consumer. Only an exact, constant-splat addptr
@@ -491,8 +486,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
       extendGuard("original_program_clone", 2, key, std::move(value));
     report.cvLowering = lowering.str();
     if (!acceptPlan(BatchStrategy::MatrixStaticLanes, logicalAxis) ||
-        failed(rewriteStructuredCV(module, function, axis, request.factor,
-                                   pidSources[axis], originalArgCount)))
+        failed(rewriteStructuredCV()))
       return failure();
     return finishRankTwo();
   };
@@ -507,8 +501,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
       std::string reason;
       if (!acceptPlan(BatchStrategy::MatrixSpatial, logicalAxis))
         return failure();
-      if (failed(rewriteSpatialCV(module, function, axis, request.factor,
-                                  report.cvLowering, reason))) {
+      if (failed(rewriteSpatialCV(reason))) {
         if (reason.empty())
           return failure();
         diagnosticOp = function;

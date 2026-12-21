@@ -1,5 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-#include "TritonToGraph/BlockBatching/CVSpatial.h"
+#include "BatchRewrite.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
@@ -20,7 +20,7 @@ namespace {
 // The K dimension/order and every original mask/elementwise operation remain
 // unchanged. The guard checks the union of ORIGINAL program memory domains.
 // A full group makes that union exactly the enlarged tile's coordinates.
-class SpatialBuilder {
+struct SpatialBuilder {
   // No merge dimension is recorded. This alone does not prove that a
   // value is invariant within a tile; widenUniform checks that separately.
   static constexpr int NoMergeDim = -1;
@@ -28,16 +28,16 @@ class SpatialBuilder {
   triton::FuncOp function;
   int axis;
   int64_t factor;
-  IRRewriter rw;
-  IRMapping mapped;
-  SmallVector<Operation *> nested;
-  llvm::DenseMap<Value, int> expanded;
-  llvm::DenseMap<Block *, llvm::DenseMap<std::pair<Value, int>, Value>>
-      uniformCaches;
   std::string &reason;
   std::string &lowering;
-  triton::GetProgramIdOp pid;
-  arith::AddIOp coordinate;
+  IRRewriter rw{function.getContext()};
+  IRMapping mapped{};
+  SmallVector<Operation *> nested{};
+  llvm::DenseMap<Value, int> expanded{};
+  llvm::DenseMap<Block *, llvm::DenseMap<std::pair<Value, int>, Value>>
+      uniformCaches{};
+  triton::GetProgramIdOp pid{};
+  arith::AddIOp coordinate{};
   int64_t tile = 0;
 
   LogicalResult reject(llvm::StringRef why) {
@@ -129,15 +129,19 @@ class SpatialBuilder {
 
   LogicalResult findCoordinate() {
     unsigned dots = 0;
-    for (Operation *op : nested) {
+    auto result = function.getBody().walk([&](Operation *op) {
+      nested.push_back(op);
       dots += isa<triton::DotOp>(op);
       if (auto p = dyn_cast<triton::GetProgramIdOp>(op);
           p && p.getAxisAsInt() == axis) {
         if (pid)
-          return reject("CV_SPATIAL_MULTIPLE_PROGRAM_IDS");
+          return WalkResult::interrupt();
         pid = p;
       }
-    }
+      return WalkResult::advance();
+    });
+    if (result.wasInterrupted())
+      return reject("CV_SPATIAL_MULTIPLE_PROGRAM_IDS");
     if (dots != 1 || !pid)
       return reject("CV_SPATIAL_REQUIRES_SINGLE_DOT");
     llvm::DenseSet<Operation *> prefix{pid.getOperation()};
@@ -409,16 +413,7 @@ class SpatialBuilder {
     return success();
   }
 
-public:
-  SpatialBuilder(ModuleOp module, triton::FuncOp function, int axis,
-                 int64_t factor, std::string &lowering, std::string &reason)
-      : function(function), axis(axis), factor(factor), rw(module.getContext()),
-        reason(reason), lowering(lowering) {}
   LogicalResult run() {
-    function.walk([&](Operation *op) {
-      if (op != function.getOperation())
-        nested.push_back(op);
-    });
     if (failed(findCoordinate()) || failed(inferDimensions()))
       return failure();
     if (failed(addProgramGridHiddenExtentArguments(function, 3)))
@@ -437,9 +432,9 @@ public:
 };
 } // namespace
 
-LogicalResult rewriteSpatialCV(ModuleOp module, triton::FuncOp function,
-                               int axis, int64_t factor, std::string &lowering,
-                               std::string &reason) {
-  return SpatialBuilder(module, function, axis, factor, lowering, reason).run();
+LogicalResult BatchRewrite::rewriteSpatialCV(std::string &reason) {
+  return SpatialBuilder{function, plan->axis(), plan->factor(), reason,
+                        report.cvLowering}
+      .run();
 }
 } // namespace mlir::triton::cfg
