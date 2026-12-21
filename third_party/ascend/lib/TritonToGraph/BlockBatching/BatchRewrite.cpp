@@ -405,8 +405,8 @@ BatchRewrite::Result BatchRewrite::analyze(unsigned indexBits) {
     return reject("NO_PROGRAM_AXIS");
   if (!pidSources[axis])
     return reject("UNUSED_BATCH_AXIS");
-  auto collected = BatchAnalyzer(function, indexBits, workspace)
-                       .collect(cvControlFlow, diagnosticOp);
+  auto collected = collectBatchFacts(function, indexBits, workspace,
+                                     cvControlFlow, diagnosticOp);
   if (!collected.hasValue()) {
     workspace.invalidateSource();
     const auto &first = collected.diagnostic();

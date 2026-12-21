@@ -2,6 +2,7 @@
 #include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
 #include "TritonToGraph/BlockBatching/BatchLoopForm.h"
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
+#include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -70,426 +71,577 @@ void jointScalarStoreEffects(triton::FuncOp function, BatchProjection &ir,
       accesses[member.second].joint.mask = ir.constant(0, 1);
   }
 }
-} // namespace
 
-bool BatchAnalyzer::spend(Value value) {
-  if (!reason.empty())
-    return false;
-  if (charge(1))
+// All caches are private to one source generation and one set of index rules.
+struct AccessAnalysis {
+  struct Pointer {
+    int root = -1;
+    E offset;
+    SmallVector<E> checks;
+    void shift(BatchProjection &ir, E change, bool subtract = false) {
+      offset = subtract ? ir.combine<arith::SubIOp>(offset, change)
+                        : ir.combine<arith::AddIOp>(offset, change);
+      checks.push_back(offset);
+    }
+    explicit operator bool() const { return root >= 0; }
+  };
+  triton::FuncOp function;
+  unsigned indexBits;
+  BatchRewriteWorkspace &workspace;
+  bool pointerRecurrences;
+  std::shared_ptr<BatchProjection> storage =
+      std::make_shared<BatchProjection>(function.getContext());
+  BatchProjection &ir = *storage;
+  static constexpr unsigned kBudget = 1024;
+  unsigned budget = kBudget;
+  bool scalarBounds = false, allowDeviceAddress = false,
+       normalizedPointer = false;
+  // A short budget must replay in source order to name the failing op.
+  bool charge(unsigned cost) {
+    if (budget < cost)
+      return false;
+    budget -= cost;
     return true;
-  fail(value, "ANALYSIS_BUDGET_EXCEEDED");
-  return false;
-}
-Value BatchAnalyzer::fail(Value value, llvm::StringLiteral why) {
-  if (reason.empty()) {
-    reason = why;
-    operation =
-        value.getDefiningOp() ? value.getDefiningOp() : function.getOperation();
   }
-  return {};
-}
-std::optional<unsigned> BatchAnalyzer::sourceLoopID(Operation *loop) {
-  auto id = workspace.loopID(loop);
-  if (!id && !missingLoop)
-    missingLoop = loop;
-  return id;
-}
-unsigned BatchAnalyzer::bits(Value value) {
-  Type type = getElementTypeOrSelf(value);
-  if (auto integer = dyn_cast<IntegerType>(type))
-    return integer.getWidth();
-  return type.isIndex() ? indexBits : 0;
-}
-std::optional<Axes> BatchAnalyzer::sourceAxes(Operation *op, const Axes &axes) {
-  if (isa<triton::SplatOp>(op))
-    return Axes{};
-  if (!isa<triton::ExpandDimsOp, triton::BroadcastOp, triton::TransOp,
-           triton::ReshapeOp, triton::UnsplatOp>(op))
-    return std::nullopt;
-  auto source = cast<RankedTensorType>(op->getOperand(0).getType());
-  if (isa<triton::UnsplatOp>(op))
-    return Axes(source.getRank(), ir.constant(0));
-  auto result = cast<RankedTensorType>(op->getResult(0).getType());
-  if (static_cast<int64_t>(axes.size()) != result.getRank()) {
-    fail(op->getResult(0), "INVALID_INDEX_AXIS_MAP");
-    return Axes{};
+  Operation *missingLoop = nullptr;
+  struct Summary {
+    Axes axes;
+    std::optional<unsigned> maskDepth;
+    bool scalarBounds, deviceAddress;
+    unsigned cost;
+    E result;
+  };
+  llvm::DenseMap<Value, SmallVector<Summary, 0>> summaries{};
+  // Positive cost proves this source subtree cannot carry a pointer root.
+  // It charges occurrences, even when two operands are the same SSA value.
+  struct ByteSummary {
+    unsigned cost = 0, zeros = 0;
+  };
+  DenseMap<std::pair<Value, unsigned>, ByteSummary> byteSummaries{};
+  llvm::StringRef reason{};
+  Operation *operation = nullptr;
+
+  bool spend(Value value) {
+    if (!reason.empty())
+      return false;
+    if (charge(1))
+      return true;
+    fail(value, "ANALYSIS_BUDGET_EXCEEDED");
+    return false;
   }
-  Axes mapped = axes;
-  if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
-    mapped.erase(mapped.begin() + expand.getAxis());
-  } else if (isa<triton::BroadcastOp>(op)) {
-    for (auto [axis, extent] : llvm::enumerate(source.getShape()))
-      if (extent == 1)
-        mapped[axis] = ir.constant(0);
-  } else if (auto trans = dyn_cast<triton::TransOp>(op)) {
-    return triton::applyPermutation(
-        axes, triton::inversePermutation(trans.getOrder()));
-  } else if (source.getShape() != result.getShape()) {
-    if (source.getNumElements() == 1)
+  Value fail(Value value, llvm::StringLiteral why) {
+    if (reason.empty()) {
+      reason = why;
+      operation = value.getDefiningOp() ? value.getDefiningOp()
+                                        : function.getOperation();
+    }
+    return {};
+  }
+  std::optional<unsigned> sourceLoopID(Operation *loop) {
+    auto id = workspace.loopID(loop);
+    if (!id && !missingLoop)
+      missingLoop = loop;
+    return id;
+  }
+  unsigned bits(Value value) {
+    Type type = getElementTypeOrSelf(value);
+    if (auto integer = dyn_cast<IntegerType>(type))
+      return integer.getWidth();
+    return type.isIndex() ? indexBits : 0;
+  }
+  std::optional<Axes> sourceAxes(Operation *op, const Axes &axes) {
+    if (isa<triton::SplatOp>(op))
+      return Axes{};
+    if (!isa<triton::ExpandDimsOp, triton::BroadcastOp, triton::TransOp,
+             triton::ReshapeOp, triton::UnsplatOp>(op))
+      return std::nullopt;
+    auto source = cast<RankedTensorType>(op->getOperand(0).getType());
+    if (isa<triton::UnsplatOp>(op))
       return Axes(source.getRank(), ir.constant(0));
-    if (source.getRank() != 1 || op->hasAttr("allow_reorder")) {
-      fail(op->getResult(0), "UNSUPPORTED_INDEX_RESHAPE");
+    auto result = cast<RankedTensorType>(op->getResult(0).getType());
+    if (static_cast<int64_t>(axes.size()) != result.getRank()) {
+      fail(op->getResult(0), "INVALID_INDEX_AXIS_MAP");
       return Axes{};
     }
-    E linear = ir.constant(0);
-    for (auto [axis, extent] : llvm::enumerate(result.getShape()))
-      linear = ir.combine<arith::AddIOp>(scale(ir, linear, extent), axes[axis]);
-    return Axes{std::move(linear)};
-  }
-  return mapped;
-}
-// Value fixes the type and data layout in this source. Projections and the
-// evaluation mode can differ, even for two uses in the same access.
-E BatchAnalyzer::evaluate(Value value, const Axes &axes,
-                          std::optional<unsigned> maskDepth) {
-  if (!value || !reason.empty())
-    return {};
-  auto project = [&] {
-    return spend(value) ? read(value, axes, maskDepth) : Value{};
-  };
-  if (value.hasOneUse())
-    return project();
-  for (const Summary &s : summaries[value]) {
-    if (s.maskDepth == maskDepth && s.scalarBounds == scalarBounds &&
-        s.deviceAddress == allowDeviceAddress && axes == s.axes &&
-        charge(s.cost))
-      return s.result;
-  }
-  // Replay a short budget to preserve the first failing operand. Recursive
-  // evaluation may grow the table, so reacquire the bucket afterwards.
-  unsigned before = budget;
-  E result = project();
-  if (result && reason.empty() && !missingLoop)
-    summaries[value].push_back({axes, maskDepth, scalarBounds,
-                                allowDeviceAddress, before - budget, result});
-  return result;
-}
-
-E BatchAnalyzer::read(Value value, const Axes &axes,
-                      std::optional<unsigned> depth) {
-  if (depth && *depth >= 256)
-    return fail(value, "ANALYSIS_BUDGET_EXCEEDED");
-  unsigned bitWidth = depth ? 1 : bits(value);
-  if (!bitWidth)
-    return fail(value, "NON_INTEGER_ADDRESS");
-  if (auto arg = dyn_cast<BlockArgument>(value)) {
-    if (depth)
-      return ir.input(K::Unknown, 0, 1);
-    if (arg.getOwner() == &function.getBody().front())
-      return ir.input(K::Argument, arg.getArgNumber(), bitWidth);
-    if (auto loop = scf::getForInductionVarOwner(arg)) {
-      auto id = sourceLoopID(loop);
-      return id ? ir.input(K::Induction, *id, bitWidth) : Value{};
+    Axes mapped = axes;
+    if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
+      mapped.erase(mapped.begin() + expand.getAxis());
+    } else if (isa<triton::BroadcastOp>(op)) {
+      for (auto [axis, extent] : llvm::enumerate(source.getShape()))
+        if (extent == 1)
+          mapped[axis] = ir.constant(0);
+    } else if (auto trans = dyn_cast<triton::TransOp>(op)) {
+      return triton::applyPermutation(
+          axes, triton::inversePermutation(trans.getOrder()));
+    } else if (source.getShape() != result.getShape()) {
+      if (source.getNumElements() == 1)
+        return Axes(source.getRank(), ir.constant(0));
+      if (source.getRank() != 1 || op->hasAttr("allow_reorder")) {
+        fail(op->getResult(0), "UNSUPPORTED_INDEX_RESHAPE");
+        return Axes{};
+      }
+      E linear = ir.constant(0);
+      for (auto [axis, extent] : llvm::enumerate(result.getShape()))
+        linear =
+            ir.combine<arith::AddIOp>(scale(ir, linear, extent), axes[axis]);
+      return Axes{std::move(linear)};
     }
-    return fail(value, "UNSUPPORTED_INDEX_CAPTURE");
+    return mapped;
   }
-  Operation *op = value.getDefiningOp();
-  if (auto n = literal(value))
-    return ir.constant(*n, bitWidth);
-  if (op->getNumOperands() == 1)
-    if (auto mapped = sourceAxes(op, axes)) {
+  // Value fixes the type and data layout in this source. Projections and the
+  // evaluation mode can differ, even for two uses in the same access.
+  E evaluate(Value value, const Axes &axes,
+             std::optional<unsigned> maskDepth = {}) {
+    if (!value || !reason.empty())
+      return {};
+    auto project = [&] {
+      return spend(value) ? read(value, axes, maskDepth) : Value{};
+    };
+    if (value.hasOneUse())
+      return project();
+    for (const Summary &s : summaries[value]) {
+      if (s.maskDepth == maskDepth && s.scalarBounds == scalarBounds &&
+          s.deviceAddress == allowDeviceAddress && axes == s.axes &&
+          charge(s.cost))
+        return s.result;
+    }
+    // Replay a short budget to preserve the first failing operand. Recursive
+    // evaluation may grow the table, so reacquire the bucket afterwards.
+    unsigned before = budget;
+    E result = project();
+    if (result && reason.empty() && !missingLoop)
+      summaries[value].push_back({axes, maskDepth, scalarBounds,
+                                  allowDeviceAddress, before - budget, result});
+    return result;
+  }
+
+  E read(Value value, const Axes &axes, std::optional<unsigned> depth) {
+    if (depth && *depth >= 256)
+      return fail(value, "ANALYSIS_BUDGET_EXCEEDED");
+    unsigned bitWidth = depth ? 1 : bits(value);
+    if (!bitWidth)
+      return fail(value, "NON_INTEGER_ADDRESS");
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
       if (depth)
-        ++*depth;
-      return evaluate(op->getOperand(0), *mapped, depth);
+        return ir.input(K::Unknown, 0, 1);
+      if (arg.getOwner() == &function.getBody().front())
+        return ir.input(K::Argument, arg.getArgNumber(), bitWidth);
+      if (auto loop = scf::getForInductionVarOwner(arg)) {
+        auto id = sourceLoopID(loop);
+        return id ? ir.input(K::Induction, *id, bitWidth) : Value{};
+      }
+      return fail(value, "UNSUPPORTED_INDEX_CAPTURE");
     }
-  if (depth)
-    return readMask(op, axes, *depth);
-  if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
-    return ir.input(K::Program, static_cast<int64_t>(pid.getAxis()), 32);
-  } else if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op)) {
-    return ir.input(K::Grid, static_cast<int64_t>(grid.getAxis()), 32);
-  } else if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
-    if (axes.size() != 1)
-      return fail(value, "INVALID_INDEX_AXIS_MAP");
-    return ir.range(range.getStart(), axes[0]);
+    Operation *op = value.getDefiningOp();
+    if (auto n = literal(value))
+      return ir.constant(*n, bitWidth);
+    if (op->getNumOperands() == 1)
+      if (auto mapped = sourceAxes(op, axes)) {
+        if (depth)
+          ++*depth;
+        return evaluate(op->getOperand(0), *mapped, depth);
+      }
+    if (depth)
+      return readMask(op, axes, *depth);
+    if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
+      return ir.input(K::Program, static_cast<int64_t>(pid.getAxis()), 32);
+    } else if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op)) {
+      return ir.input(K::Grid, static_cast<int64_t>(grid.getAxis()), 32);
+    } else if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
+      if (axes.size() != 1)
+        return fail(value, "INVALID_INDEX_AXIS_MAP");
+      return ir.range(range.getStart(), axes[0]);
+    }
+    if (isa<arith::DivSIOp, arith::RemSIOp>(op)) {
+      auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
+      // Original program IDs are nonnegative. The runtime proof splits
+      // p = quotient * divisor + remainder only for complete rectangles.
+      // General signed division, nested quotients and tensor divisors stay
+      // outside the affine access model.
+      if (auto amount = literal(op->getOperand(1));
+          pid && bitWidth == 32 && amount && *amount > 0)
+        return ir.input(isa<arith::DivSIOp>(op) ? K::Quotient : K::Remainder,
+                        static_cast<int64_t>(pid.getAxis()), 32, *amount);
+    }
+    if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::IndexCastOp,
+            arith::IndexCastUIOp>(op)) {
+      Value input = op->getOperand(0);
+      if (!bits(input))
+        return fail(value, "INDEX_LAYOUT_NOT_PROVEN");
+      return ir.castWidth(evaluate(input, axes), bitWidth,
+                          !isa<arith::ExtUIOp, arith::IndexCastUIOp>(op));
+    }
+    auto unsupported = [&] {
+      return allowDeviceAddress ? ir.input(K::Unknown, 0, bitWidth)
+                                : fail(value, "UNSUPPORTED_ADDRESS_EXPRESSION");
+    };
+    // Rebuild only the typed arithmetic, dropping tensor metadata and flags.
+    // Preserve the source width, operand order and each no-wrap obligation.
+    return llvm::TypeSwitch<Operation *, Value>(op)
+        .Case<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp,
+              arith::MaxSIOp>([&](auto binary) {
+          if (isa<arith::MinSIOp, arith::MaxSIOp>(op) &&
+              (!scalarBounds || isa<RankedTensorType>(value.getType())))
+            return unsupported();
+          Value lhs = evaluate(binary.getLhs(), axes);
+          Value rhs = evaluate(binary.getRhs(), axes);
+          return ir.combine<decltype(binary)>(lhs, rhs, bitWidth);
+        })
+        .Default([&](Operation *) { return unsupported(); });
   }
-  if (isa<arith::DivSIOp, arith::RemSIOp>(op)) {
-    auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
-    // Original program IDs are nonnegative. The runtime proof splits
-    // p = quotient * divisor + remainder only for complete rectangles.
-    // General signed division, nested quotients and tensor divisors stay
-    // outside the affine access model.
-    if (auto amount = literal(op->getOperand(1));
-        pid && bitWidth == 32 && amount && *amount > 0)
-      return ir.input(isa<arith::DivSIOp>(op) ? K::Quotient : K::Remainder,
-                      static_cast<int64_t>(pid.getAxis()), 32, *amount);
-  }
-  if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::IndexCastOp,
-          arith::IndexCastUIOp>(op)) {
-    Value input = op->getOperand(0);
-    if (!bits(input))
-      return fail(value, "INDEX_LAYOUT_NOT_PROVEN");
-    return ir.castWidth(evaluate(input, axes), bitWidth,
-                        !isa<arith::ExtUIOp, arith::IndexCastUIOp>(op));
-  }
-  auto unsupported = [&] {
-    return allowDeviceAddress ? ir.input(K::Unknown, 0, bitWidth)
-                              : fail(value, "UNSUPPORTED_ADDRESS_EXPRESSION");
-  };
-  // Rebuild only the typed arithmetic, dropping tensor metadata and flags.
-  // Preserve the source width, operand order and each no-wrap obligation.
-  return llvm::TypeSwitch<Operation *, Value>(op)
-      .Case<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp,
-            arith::MaxSIOp>([&](auto binary) {
-        if (isa<arith::MinSIOp, arith::MaxSIOp>(op) &&
-            (!scalarBounds || isa<RankedTensorType>(value.getType())))
-          return unsupported();
-        Value lhs = evaluate(binary.getLhs(), axes);
-        Value rhs = evaluate(binary.getRhs(), axes);
-        return ir.combine<decltype(binary)>(lhs, rhs, bitWidth);
-      })
-      .Default([&](Operation *) { return unsupported(); });
-}
-// Root provenance does not depend on an integer/coordinate summary.
-// Keep pointer normalization on its separately proved path.
-std::optional<std::pair<Value, Value>>
-BatchAnalyzer::pointerRecurrence(BlockArgument arg) {
-  if (!pointerRecurrences)
-    return std::nullopt;
-  auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
-  if (!loop || arg == loop.getInductionVar())
-    return std::nullopt;
-  // A unit step makes the iteration count exactly iv - lower.
-  if (!matchPattern(loop.getStep(), m_One()))
-    return std::nullopt;
-  // Both tied-operand queries scan iter_args. Use the verified SCF slot
-  // directly, also when the same initial value appears in several slots.
-  unsigned slot = arg.getArgNumber() - loop.getNumInductionVars();
-  Value initial = loop.getInitArgs()[slot];
-  Value next = loop.getYieldedValues()[slot];
-  if (next == arg)
-    return std::make_pair(initial, Value{});
-  auto advance = next.getDefiningOp<triton::AddPtrOp>();
-  if (!advance || advance.getPtr() != arg ||
-      !loop.isDefinedOutsideOfLoop(advance.getOffset()))
-    return std::nullopt;
-  return std::make_pair(initial, advance.getOffset());
-}
-
-void BatchAnalyzer::Pointer::shift(BatchProjection &ir, E change,
-                                   bool subtract) {
-  offset = subtract ? ir.combine<arith::SubIOp>(offset, change)
-                    : ir.combine<arith::AddIOp>(offset, change);
-  checks.push_back(offset);
-}
-
-BatchAnalyzer::Pointer BatchAnalyzer::pointer(Value value, const Axes &axes,
-                                              bool normalizedBool,
-                                              unsigned depth) {
-  // A shape failure loses the offset, not the root. Continue on the same
-  // pointer chain for eligible reads. This suffix consumes only the root
-  // depth limit, never the remaining mask or loop arithmetic budget.
-  if (!reason.empty()) {
-    if (!allowDeviceAddress || depth >= kBudget)
+  // Root provenance does not depend on an integer/coordinate summary.
+  // Keep pointer normalization on its separately proved path.
+  Pointer pointerRecurrence(BlockArgument arg, const Axes &axes,
+                            bool normalizedBool, unsigned depth) {
+    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    // A unit step makes the iteration count exactly iv - lower.
+    if (!pointerRecurrences || !loop || arg == loop.getInductionVar() ||
+        !matchPattern(loop.getStep(), m_One()))
       return {};
-  } else if (!spend(value))
-    return {};
-  if (auto arg = dyn_cast<BlockArgument>(value)) {
-    if (arg.getOwner() == &function.getBody().front() &&
-        isa<triton::PointerType>(arg.getType()))
-      return {static_cast<int>(arg.getArgNumber()), ir.constant(0), {}};
-    if (auto recurrence = pointerRecurrence(arg)) {
-      Pointer base =
-          pointer(recurrence->first, axes, normalizedBool, depth + 1);
-      if (!base.offset || !reason.empty() || !recurrence->second)
-        return base;
-      auto loop = cast<scf::ForOp>(arg.getOwner()->getParentOp());
-      unsigned bytes = batchElementBytes(arg, normalizedBool);
-      if (!bytes)
-        return allowDeviceAddress ? Pointer{base.root, {}, {}} : Pointer{};
-      auto id = sourceLoopID(loop);
-      if (!id)
-        return {};
-      E iteration = ir.combine<arith::SubIOp>(
-          ir.input(K::Induction, *id, bits(loop.getInductionVar())),
-          evaluate(loop.getLowerBound(), {}));
-      // Pointer arithmetic is summarized, not rewritten. The byte-domain
-      // guard checks the complete original loop range and every pointer
-      // intermediate for overflow, allocation bounds and noninterference.
-      base.shift(ir, scale(ir,
-                           ir.combine<arith::MulIOp>(
-                               iteration, evaluate(recurrence->second, axes)),
-                           bytes));
-      return base;
-    }
-  }
-  Operation *op = value.getDefiningOp();
-  if (!op)
-    return {};
-  if (auto mapped = sourceAxes(op, axes))
-    return pointer(op->getOperand(0), *mapped, normalizedBool, depth + 1);
-  if (auto offset = dyn_cast<triton::AddPtrOp>(op)) {
-    Pointer base = pointer(offset.getPtr(), axes, normalizedBool, depth + 1);
-    if (!base.offset || !reason.empty())
-      return base;
-    unsigned bytes = batchElementBytes(offset.getPtr(), normalizedBool);
-    if (!bytes) {
-      fail(value, "UNSUPPORTED_POINTER_TYPE");
+    // Both tied-operand queries scan iter_args. Use the verified SCF slot
+    // directly, also when the same initial value appears in several slots.
+    unsigned slot = arg.getArgNumber() - loop.getNumInductionVars();
+    Value next = loop.getYieldedValues()[slot];
+    auto advance = next.getDefiningOp<triton::AddPtrOp>();
+    if (next != arg && (!advance || advance.getPtr() != arg ||
+                        !loop.isDefinedOutsideOfLoop(advance.getOffset())))
       return {};
-    }
-    base.shift(ir, scale(ir, evaluate(offset.getOffset(), axes), bytes));
+    Pointer base =
+        pointer(loop.getInitArgs()[slot], axes, normalizedBool, depth + 1);
+    if (!base.offset || !reason.empty() || !advance)
+      return base;
+    unsigned bytes = batchElementBytes(arg, normalizedBool);
+    if (!bytes)
+      return allowDeviceAddress ? Pointer{base.root, {}, {}} : Pointer{};
+    auto id = sourceLoopID(loop);
+    if (!id)
+      return {};
+    E iteration = ir.combine<arith::SubIOp>(
+        ir.input(K::Induction, *id, bits(loop.getInductionVar())),
+        evaluate(loop.getLowerBound(), {}));
+    // Pointer arithmetic is summarized, not rewritten. The byte-domain
+    // guard checks the complete original loop range and every pointer
+    // intermediate for overflow, allocation bounds and noninterference.
+    base.shift(ir, scale(ir,
+                         ir.combine<arith::MulIOp>(
+                             iteration, evaluate(advance.getOffset(), axes)),
+                         bytes));
     return base;
   }
-  if (isa<triton::BitcastOp>(op) &&
-      isa<triton::PointerType>(getElementTypeOrSelf(op->getOperand(0))))
-    return pointer(op->getOperand(0), axes,
-                   normalizedBool || isBatchBoolToByteCast(op), depth + 1);
-  if (isa<triton::IntToPtrOp>(op) && reason.empty()) {
-    normalizedPointer = true;
-    llvm::SaveAndRestore guard(allowDeviceAddress, false);
-    return addressInteger(op->getOperand(0), &axes);
-  }
-  return {};
-}
-// Root search descends through add/sub and splat only on these numeric
-// paths. Multiplication and extension affect divisibility but cost one search
-// visit. Unknown paths, shape transforms and truncated proofs stay on the
-// ordered visitor so their original projection and first failure are preserved.
-BatchAnalyzer::ByteSummary BatchAnalyzer::byteSummary(Value v, unsigned depth) {
-  if (depth > 32)
-    return {};
-  auto key = std::make_pair(v, depth);
-  if (auto it = byteSummaries.find(key); it != byteSummaries.end())
-    return it->second;
-  auto *op = v.getDefiningOp();
-  auto child = [&](unsigned i) {
-    return byteSummary(op->getOperand(i), depth + 1);
-  };
-  ByteSummary s;
-  APInt n;
-  if (!op || !op->getNumOperands()) {
-    s.cost = 1;
-    if (matchPattern(v, m_ConstantInt(&n)))
-      s.zeros = n.countTrailingZeros();
-  } else if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op)) {
-    auto x = child(0), y = child(1);
-    bool product = isa<arith::MulIOp>(op);
-    s.zeros =
-        product ? std::min(64u, x.zeros + y.zeros) : std::min(x.zeros, y.zeros);
-    if (x.cost && y.cost)
-      s.cost = product ? 1 : std::min(kBudget + 1, 1 + x.cost + y.cost);
-  } else if (isa<triton::SplatOp, arith::ExtSIOp, arith::ExtUIOp,
-                 arith::TruncIOp>(op)) {
-    s = child(0);
-    if (s.cost)
-      s.cost = isa<triton::SplatOp>(op) ? s.cost + 1 : 1;
-    s.zeros = std::min(bits(v), s.zeros);
-  }
-  return byteSummaries.try_emplace(key, s).first->second;
-}
 
-// A memory use needs both its projected proof and the unprojected SSA
-// path. Other uses of int_to_ptr only need the latter.
-BatchAnalyzer::Pointer BatchAnalyzer::addressInteger(Value address,
-                                                     const Axes *axes) {
-  struct Match : BatchPointerPlan {
-    Pointer proof;
-  };
-  llvm::DenseMap<std::pair<Value, unsigned>, Match> memo;
-  auto visit = [&](auto &&self, Value v, const Axes &projection,
-                   unsigned depth) -> Match {
-    if (axes ? (!spend(v) || bits(v) != 64) : depth > 32)
-      return {};
-    Operation *op = v.getDefiningOp();
-    if (!op)
-      return {};
-    if (auto ptr = dyn_cast<triton::PtrToIntOp>(op)) {
-      Pointer proof = axes ? pointer(ptr.getSrc(), projection) : Pointer{};
-      if (axes && !proof)
+  Pointer pointer(Value value, const Axes &axes, bool normalizedBool = false,
+                  unsigned depth = 0) {
+    // A shape failure loses the offset, not the root. Continue on the same
+    // pointer chain for eligible reads. This suffix consumes only the root
+    // depth limit, never the remaining mask or loop arithmetic budget.
+    if (!reason.empty()) {
+      if (!allowDeviceAddress || depth >= kBudget)
         return {};
-      unsigned bytes = depth <= 32 ? batchElementBytes(ptr.getSrc()) : 0;
-      return {{ptr.getSrc(), {}, bytes >= 2 ? bytes : 0}, std::move(proof)};
+    } else if (!spend(value))
+      return {};
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
+      if (arg.getOwner() == &function.getBody().front() &&
+          isa<triton::PointerType>(arg.getType()))
+        return {static_cast<int>(arg.getArgNumber()), ir.constant(0), {}};
+      return pointerRecurrence(arg, axes, normalizedBool, depth);
     }
-    if (axes || isa<triton::SplatOp>(op)) {
-      auto mapped = sourceAxes(op, projection);
-      if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op) &&
-          bits(op->getOperand(0)) == 64)
-        mapped = projection;
-      if (mapped) {
-        auto path = self(self, op->getOperand(0), *mapped, depth + 1);
-        if (!isa<triton::SplatOp>(op))
-          path.bytes = 0;
-        return path;
+    Operation *op = value.getDefiningOp();
+    if (auto mapped = sourceAxes(op, axes))
+      return pointer(op->getOperand(0), *mapped, normalizedBool, depth + 1);
+    if (auto offset = dyn_cast<triton::AddPtrOp>(op)) {
+      Pointer base = pointer(offset.getPtr(), axes, normalizedBool, depth + 1);
+      if (!base.offset || !reason.empty())
+        return base;
+      unsigned bytes = batchElementBytes(offset.getPtr(), normalizedBool);
+      if (!bytes) {
+        fail(value, "UNSUPPORTED_POINTER_TYPE");
+        return {};
       }
+      base.shift(ir, scale(ir, evaluate(offset.getOffset(), axes), bytes));
+      return base;
     }
-    if (!isa<arith::AddIOp, arith::SubIOp>(op))
-      return {};
-    auto child = [&](Value operand) {
-      auto summary = byteSummary(operand, depth + 1);
-      if (summary.cost && (!axes || charge(summary.cost)))
-        return Match{};
-      if (axes || operand.hasOneUse())
-        return self(self, operand, projection, depth + 1);
-      auto key = std::make_pair(operand, depth);
-      if (auto it = memo.find(key); it != memo.end())
-        return it->second;
-      return memo.try_emplace(key, self(self, operand, {}, depth + 1))
-          .first->second;
-    };
-    auto lhs = child(op->getOperand(0));
-    auto rhs = child(op->getOperand(1));
-    if (axes && lhs.base && rhs.base)
-      fail(v, "MERGED_POINTER_ROOTS");
-    bool subtract = isa<arith::SubIOp>(op);
-    if (bool(lhs.base) == bool(rhs.base) || (rhs.base && subtract))
-      return {};
-    Value delta = op->getOperand(lhs.base ? 1 : 0);
-    auto &path = lhs.base ? lhs : rhs;
-    if (axes)
-      path.proof.shift(ir, evaluate(delta, projection), subtract);
-    if (path.bytes) {
-      auto summary = byteSummary(delta, depth + 1);
-      // The alignment depth limit is relative to each byte step.
-      if (!summary.cost)
-        summary = byteSummary(delta, 0);
-      if (summary.zeros < llvm::Log2_32(path.bytes))
-        path.bytes = 0;
+    if (isa<triton::BitcastOp>(op) &&
+        isa<triton::PointerType>(getElementTypeOrSelf(op->getOperand(0))))
+      return pointer(op->getOperand(0), axes,
+                     normalizedBool || isBatchBoolToByteCast(op), depth + 1);
+    if (isa<triton::IntToPtrOp>(op) && reason.empty()) {
+      normalizedPointer = true;
+      llvm::SaveAndRestore guard(allowDeviceAddress, false);
+      return addressInteger(op->getOperand(0), &axes);
     }
-    path.byteOffsets.emplace_back(delta, subtract);
-    return std::move(path);
-  };
-  auto path = visit(visit, address, axes ? *axes : Axes{}, 0);
-  Pointer result = std::move(path.proof);
-  workspace.integerAddresses[address] = std::move(path);
-  return result;
-}
-E BatchAnalyzer::readMask(Operation *op, const Axes &axes, unsigned depth) {
-  if (auto both = dyn_cast<arith::AndIOp>(op)) {
-    E lhs = evaluate(both.getLhs(), axes, depth + 1);
-    E rhs = evaluate(both.getRhs(), axes, depth + 1);
-    return ir.combine<arith::AndIOp>(lhs, rhs, 1);
-  }
-  auto cmp = dyn_cast<arith::CmpIOp>(op);
-  if (!cmp)
-    return ir.input(K::Unknown, 0, 1);
-  using P = arith::CmpIPredicate;
-  auto pred = cmp.getPredicate();
-  if (pred != P::slt && pred != P::ult && pred != P::eq && pred != P::sge)
-    return ir.input(K::Unknown, 0, 1);
-  // A data-dependent mask may use a full-box proof. An exhausted analysis
-  // must decline at the original failing operation.
-  E lhs = evaluate(cmp.getLhs(), axes);
-  scalarBounds = true;
-  E rhs = evaluate(cmp.getRhs(), axes);
-  scalarBounds = false;
-  if (reason == "ANALYSIS_BUDGET_EXCEEDED")
     return {};
-  if (!reason.empty()) {
-    reason = {};
-    operation = nullptr;
-    return ir.input(K::Unknown, 0, 1);
   }
-  unsigned width = bits(cmp.getLhs());
-  if (pred == P::sge) {
-    // Canonical block-pointer lower bound x >= 0 is exactly -1 < x.
-    // Keep the original device predicate; this only exposes its meaning
-    // to the byte-domain proof. Never subtract one from an arbitrary bound.
-    if (literal(rhs) != 0)
+  // Root search descends through add/sub and splat only on these numeric
+  // paths. Multiplication and extension affect divisibility but cost one search
+  // visit. Unknown paths, shape transforms and truncated proofs stay on the
+  // ordered visitor so their original projection and first failure are
+  // preserved.
+  ByteSummary byteSummary(Value v, unsigned depth) {
+    if (depth > 32)
+      return {};
+    auto key = std::make_pair(v, depth);
+    if (auto it = byteSummaries.find(key); it != byteSummaries.end())
+      return it->second;
+    auto *op = v.getDefiningOp();
+    auto child = [&](unsigned i) {
+      return byteSummary(op->getOperand(i), depth + 1);
+    };
+    ByteSummary s;
+    APInt n;
+    if (!op || !op->getNumOperands()) {
+      s.cost = 1;
+      if (matchPattern(v, m_ConstantInt(&n)))
+        s.zeros = n.countTrailingZeros();
+    } else if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op)) {
+      auto x = child(0), y = child(1);
+      bool product = isa<arith::MulIOp>(op);
+      s.zeros = product ? std::min(64u, x.zeros + y.zeros)
+                        : std::min(x.zeros, y.zeros);
+      if (x.cost && y.cost)
+        s.cost = product ? 1 : std::min(kBudget + 1, 1 + x.cost + y.cost);
+    } else if (isa<triton::SplatOp, arith::ExtSIOp, arith::ExtUIOp,
+                   arith::TruncIOp>(op)) {
+      s = child(0);
+      if (s.cost)
+        s.cost = isa<triton::SplatOp>(op) ? s.cost + 1 : 1;
+      s.zeros = std::min(bits(v), s.zeros);
+    }
+    return byteSummaries.try_emplace(key, s).first->second;
+  }
+
+  // A memory use needs both its projected proof and the unprojected SSA
+  // path. Other uses of int_to_ptr only need the latter.
+  Pointer addressInteger(Value address, const Axes *axes) {
+    struct Match : BatchPointerPlan {
+      Pointer proof;
+    };
+    llvm::DenseMap<std::pair<Value, unsigned>, Match> memo;
+    auto visit = [&](auto &&self, Value v, const Axes &projection,
+                     unsigned depth) -> Match {
+      if (axes ? (!spend(v) || bits(v) != 64) : depth > 32)
+        return {};
+      Operation *op = v.getDefiningOp();
+      if (!op)
+        return {};
+      if (auto ptr = dyn_cast<triton::PtrToIntOp>(op)) {
+        Pointer proof = axes ? pointer(ptr.getSrc(), projection) : Pointer{};
+        if (axes && !proof)
+          return {};
+        unsigned bytes = depth <= 32 ? batchElementBytes(ptr.getSrc()) : 0;
+        return {{ptr.getSrc(), {}, bytes >= 2 ? bytes : 0}, std::move(proof)};
+      }
+      if (axes || isa<triton::SplatOp>(op)) {
+        auto mapped = sourceAxes(op, projection);
+        if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op) &&
+            bits(op->getOperand(0)) == 64)
+          mapped = projection;
+        if (mapped) {
+          auto path = self(self, op->getOperand(0), *mapped, depth + 1);
+          if (!isa<triton::SplatOp>(op))
+            path.bytes = 0;
+          return path;
+        }
+      }
+      if (!isa<arith::AddIOp, arith::SubIOp>(op))
+        return {};
+      auto child = [&](Value operand) {
+        auto summary = byteSummary(operand, depth + 1);
+        if (summary.cost && (!axes || charge(summary.cost)))
+          return Match{};
+        if (axes || operand.hasOneUse())
+          return self(self, operand, projection, depth + 1);
+        auto key = std::make_pair(operand, depth);
+        if (auto it = memo.find(key); it != memo.end())
+          return it->second;
+        return memo.try_emplace(key, self(self, operand, {}, depth + 1))
+            .first->second;
+      };
+      auto lhs = child(op->getOperand(0));
+      auto rhs = child(op->getOperand(1));
+      if (axes && lhs.base && rhs.base)
+        fail(v, "MERGED_POINTER_ROOTS");
+      bool subtract = isa<arith::SubIOp>(op);
+      if (bool(lhs.base) == bool(rhs.base) || (rhs.base && subtract))
+        return {};
+      Value delta = op->getOperand(lhs.base ? 1 : 0);
+      auto &path = lhs.base ? lhs : rhs;
+      if (axes)
+        path.proof.shift(ir, evaluate(delta, projection), subtract);
+      if (path.bytes) {
+        auto summary = byteSummary(delta, depth + 1);
+        // The alignment depth limit is relative to each byte step.
+        if (!summary.cost)
+          summary = byteSummary(delta, 0);
+        if (summary.zeros < llvm::Log2_32(path.bytes))
+          path.bytes = 0;
+      }
+      path.byteOffsets.emplace_back(delta, subtract);
+      return std::move(path);
+    };
+    auto path = visit(visit, address, axes ? *axes : Axes{}, 0);
+    Pointer result = std::move(path.proof);
+    workspace.integerAddresses[address] = std::move(path);
+    return result;
+  }
+  E readMask(Operation *op, const Axes &axes, unsigned depth) {
+    if (auto both = dyn_cast<arith::AndIOp>(op)) {
+      E lhs = evaluate(both.getLhs(), axes, depth + 1);
+      E rhs = evaluate(both.getRhs(), axes, depth + 1);
+      return ir.combine<arith::AndIOp>(lhs, rhs, 1);
+    }
+    auto cmp = dyn_cast<arith::CmpIOp>(op);
+    if (!cmp)
       return ir.input(K::Unknown, 0, 1);
-    return ir.make<arith::CmpIOp>(P::slt, ir.constant(-1, width), lhs);
+    using P = arith::CmpIPredicate;
+    auto pred = cmp.getPredicate();
+    if (pred != P::slt && pred != P::ult && pred != P::eq && pred != P::sge)
+      return ir.input(K::Unknown, 0, 1);
+    // A data-dependent mask may use a full-box proof. An exhausted analysis
+    // must decline at the original failing operation.
+    E lhs = evaluate(cmp.getLhs(), axes);
+    scalarBounds = true;
+    E rhs = evaluate(cmp.getRhs(), axes);
+    scalarBounds = false;
+    if (reason == "ANALYSIS_BUDGET_EXCEEDED")
+      return {};
+    if (!reason.empty()) {
+      reason = {};
+      operation = nullptr;
+      return ir.input(K::Unknown, 0, 1);
+    }
+    unsigned width = bits(cmp.getLhs());
+    if (pred == P::sge) {
+      // Canonical block-pointer lower bound x >= 0 is exactly -1 < x.
+      // Keep the original device predicate; this only exposes its meaning
+      // to the byte-domain proof. Never subtract one from an arbitrary bound.
+      if (literal(rhs) != 0)
+        return ir.input(K::Unknown, 0, 1);
+      return ir.make<arith::CmpIOp>(P::slt, ir.constant(-1, width), lhs);
+    }
+    return ir.make<arith::CmpIOp>(pred, lhs, rhs);
   }
-  return ir.make<arith::CmpIOp>(pred, lhs, rhs);
-}
+
+  BatchResult<std::shared_ptr<const BatchFacts>>
+  collect(Operation *fallbackLocation) {
+    using Result = BatchResult<std::shared_ptr<const BatchFacts>>;
+    SmallVector<BatchFacts::Access, 0> accesses;
+    SmallVector<BatchLoopFact, 0> table;
+    DenseMap<unsigned, unsigned> loopCosts;
+    for (Operation *op : workspace.sourceAccesses()) {
+      auto load = dyn_cast<triton::LoadOp>(op);
+      auto store = dyn_cast<triton::StoreOp>(op);
+      if (load ? !load.getBoundaryCheck().empty() || load.getPadding()
+               : !store.getBoundaryCheck().empty()) {
+        reason = "UNNORMALIZED_BOUNDARY_CHECK";
+        operation = op;
+        break;
+      }
+      if (load && load.getMask() && !load.getOther()) {
+        reason = "MASKED_LOAD_REQUIRES_OTHER";
+        operation = op;
+        break;
+      }
+      Value ptr = load ? load.getPtr() : store.getPtr();
+      Value predicate = load ? load.getMask() : store.getMask();
+      bool write = !!store, isVolatile = load && load.getIsVolatile();
+      budget = kBudget;
+      Axes axes;
+      SmallVector<int64_t> shape;
+      if (auto type = dyn_cast<RankedTensorType>(ptr.getType())) {
+        if (type.getRank() > 8) {
+          fail(ptr, "ANALYSIS_BUDGET_EXCEEDED");
+          break;
+        }
+        shape = llvm::to_vector(type.getShape());
+        for (auto [axis, extent] : llvm::enumerate(shape))
+          axes.push_back(ir.input(K::Coordinate, axis, 32, extent));
+      }
+      normalizedPointer = false;
+      allowDeviceAddress = !write && !isVolatile;
+      Pointer base = pointer(ptr, axes);
+      bool deviceAddress = ir.uses(base.offset).unknown;
+      if (base && allowDeviceAddress && !normalizedPointer &&
+          (!base.offset || !reason.empty()) &&
+          reason != "ANALYSIS_BUDGET_EXCEEDED" &&
+          reason != "UNSUPPORTED_POINTER_TYPE" &&
+          reason != "INDEX_LAYOUT_NOT_PROVEN") {
+        reason = {};
+        operation = nullptr;
+        deviceAddress = true;
+      }
+      allowDeviceAddress = false;
+      if (deviceAddress)
+        base = {base.root, {}, {}};
+      if (!base)
+        fail(ptr, "UNKNOWN_POINTER_ROOT");
+      unsigned bytes = batchElementBytes(ptr);
+      if (!bytes)
+        fail(ptr, "UNSUPPORTED_POINTER_TYPE");
+      if (!reason.empty())
+        break;
+      SmallVector<unsigned, 0> loops;
+      // Preserve innermost-first IDs and charge the same budget per access.
+      for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
+           loop = loop->getParentOfType<scf::ForOp>()) {
+        auto id = sourceLoopID(loop);
+        if (!id)
+          break;
+        loops.push_back(*id);
+        auto [entry, fresh] = loopCosts.try_emplace(*id);
+        if (!fresh && charge(entry->second))
+          continue;
+        unsigned before = budget;
+        BatchLoopFact fact{*id,
+                           bits(loop.getInductionVar()),
+                           evaluate(loop.getLowerBound(), {}),
+                           evaluate(loop.getUpperBound(), {}),
+                           evaluate(loop.getStep(), {}),
+                           batchLoopCarriesValues(loop),
+                           storage};
+        if (fresh) {
+          entry->second = before - budget;
+          table.push_back(std::move(fact));
+        }
+      }
+      if (missingLoop)
+        break;
+      E predicateMask = evaluate(predicate, axes, 0);
+      if (!reason.empty())
+        break;
+      accesses.push_back(
+          {base.root, bytes, write, std::move(shape), std::move(base.offset),
+           std::move(predicateMask), std::move(base.checks), std::move(loops),
+           isVolatile, deviceAddress, normalizedPointer,
+           static_cast<int64_t>(load ? load.getCache() : store.getCache()),
+           static_cast<int64_t>(load ? load.getEvict() : store.getEvict())});
+    }
+    if (missingLoop)
+      return Result::error(snapshotBatchDiagnostic(
+          missingLoop, "source", "MISSING_BATCH_SOURCE_LOOP"));
+    if (!reason.empty())
+      return Result::decline(snapshotBatchDiagnostic(
+          operation ? operation : fallbackLocation, "source", reason));
+    if (!workspace.validSourceMapping(accesses.size()))
+      return Result::error(snapshotBatchDiagnostic(
+          fallbackLocation, "source", "INVALID_BATCH_SOURCE_MAPPING"));
+    if (accesses.empty())
+      return Result::decline(snapshotBatchDiagnostic(fallbackLocation, "source",
+                                                     "NO_MEMORY_ACCESSES"));
+    // Complete casts that no memory operation consumed.
+    for (auto &entry : workspace.integerAddresses)
+      if (!entry.second.base)
+        addressInteger(entry.first, nullptr);
+    jointScalarStoreEffects(function, ir, accesses, workspace.sourceAccesses());
+    auto frozen = BatchFacts::createChecked(std::move(accesses),
+                                            std::move(table), storage);
+    if (!frozen)
+      return Result::error(
+          {"INVALID_BATCH_FACT_INDEX", "source", {}, {}, {}, {}});
+    return Result::success(
+        std::make_shared<const BatchFacts>(std::move(*frozen)));
+  }
+};
+} // namespace
 
 unsigned getBatchIndexBitWidth(ModuleOp module) {
   auto attr = module->getAttrOfType<StringAttr>("llvm.data_layout");
@@ -517,123 +669,10 @@ void BatchRewriteWorkspace::recordSource(Operation *op) {
 }
 
 BatchResult<std::shared_ptr<const BatchFacts>>
-BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
-  using Result = BatchResult<std::shared_ptr<const BatchFacts>>;
-  pointerRecurrences = recurrences;
-  SmallVector<BatchFacts::Access, 0> accesses;
-  SmallVector<BatchLoopFact, 0> table;
-  DenseMap<unsigned, unsigned> loopCosts;
-  for (Operation *op : workspace.sourceAccesses()) {
-    auto load = dyn_cast<triton::LoadOp>(op);
-    auto store = dyn_cast<triton::StoreOp>(op);
-    if (load ? !load.getBoundaryCheck().empty() || load.getPadding()
-             : !store.getBoundaryCheck().empty()) {
-      reason = "UNNORMALIZED_BOUNDARY_CHECK";
-      operation = op;
-      break;
-    }
-    if (load && load.getMask() && !load.getOther()) {
-      reason = "MASKED_LOAD_REQUIRES_OTHER";
-      operation = op;
-      break;
-    }
-    Value ptr = load ? load.getPtr() : store.getPtr();
-    Value predicate = load ? load.getMask() : store.getMask();
-    bool write = !!store, isVolatile = load && load.getIsVolatile();
-    budget = kBudget;
-    Axes axes;
-    SmallVector<int64_t> shape;
-    if (auto type = dyn_cast<RankedTensorType>(ptr.getType())) {
-      if (type.getRank() > 8) {
-        fail(ptr, "ANALYSIS_BUDGET_EXCEEDED");
-        break;
-      }
-      shape = llvm::to_vector(type.getShape());
-      for (auto [axis, extent] : llvm::enumerate(shape))
-        axes.push_back(ir.input(K::Coordinate, axis, 32, extent));
-    }
-    normalizedPointer = false;
-    allowDeviceAddress = !write && !isVolatile;
-    Pointer base = pointer(ptr, axes);
-    bool deviceAddress = ir.uses(base.offset).unknown;
-    if (base && allowDeviceAddress && !normalizedPointer &&
-        (!base.offset || !reason.empty()) &&
-        reason != "ANALYSIS_BUDGET_EXCEEDED" &&
-        reason != "UNSUPPORTED_POINTER_TYPE" &&
-        reason != "INDEX_LAYOUT_NOT_PROVEN") {
-      reason = {};
-      operation = nullptr;
-      deviceAddress = true;
-    }
-    allowDeviceAddress = false;
-    if (deviceAddress)
-      base = {base.root, {}, {}};
-    if (!base)
-      fail(ptr, "UNKNOWN_POINTER_ROOT");
-    unsigned bytes = batchElementBytes(ptr);
-    if (!bytes)
-      fail(ptr, "UNSUPPORTED_POINTER_TYPE");
-    if (!reason.empty())
-      break;
-    SmallVector<unsigned, 0> loops;
-    // Preserve innermost-first IDs and charge the same budget per access.
-    for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
-         loop = loop->getParentOfType<scf::ForOp>()) {
-      auto id = sourceLoopID(loop);
-      if (!id)
-        break;
-      loops.push_back(*id);
-      auto [entry, fresh] = loopCosts.try_emplace(*id);
-      if (!fresh && charge(entry->second))
-        continue;
-      unsigned before = budget;
-      BatchLoopFact fact{*id,
-                         bits(loop.getInductionVar()),
-                         evaluate(loop.getLowerBound(), {}),
-                         evaluate(loop.getUpperBound(), {}),
-                         evaluate(loop.getStep(), {}),
-                         batchLoopCarriesValues(loop),
-                         storage};
-      if (fresh) {
-        entry->second = before - budget;
-        table.push_back(std::move(fact));
-      }
-    }
-    if (missingLoop)
-      break;
-    E predicateMask = evaluate(predicate, axes, 0);
-    if (!reason.empty())
-      break;
-    accesses.push_back(
-        {base.root, bytes, write, std::move(shape), std::move(base.offset),
-         std::move(predicateMask), std::move(base.checks), std::move(loops),
-         isVolatile, deviceAddress, normalizedPointer,
-         static_cast<int64_t>(load ? load.getCache() : store.getCache()),
-         static_cast<int64_t>(load ? load.getEvict() : store.getEvict())});
-  }
-  if (missingLoop)
-    return Result::error(snapshotBatchDiagnostic(missingLoop, "source",
-                                                 "MISSING_BATCH_SOURCE_LOOP"));
-  if (!reason.empty())
-    return Result::decline(snapshotBatchDiagnostic(
-        operation ? operation : fallbackLocation, "source", reason));
-  if (!workspace.validSourceMapping(accesses.size()))
-    return Result::error(snapshotBatchDiagnostic(
-        fallbackLocation, "source", "INVALID_BATCH_SOURCE_MAPPING"));
-  if (accesses.empty())
-    return Result::decline(snapshotBatchDiagnostic(fallbackLocation, "source",
-                                                   "NO_MEMORY_ACCESSES"));
-  // Complete casts that no memory operation consumed.
-  for (auto &entry : workspace.integerAddresses)
-    if (!entry.second.base)
-      addressInteger(entry.first, nullptr);
-  jointScalarStoreEffects(function, ir, accesses, workspace.sourceAccesses());
-  auto frozen =
-      BatchFacts::createChecked(std::move(accesses), std::move(table), storage);
-  if (!frozen)
-    return Result::error(
-        {"INVALID_BATCH_FACT_INDEX", "source", {}, {}, {}, {}});
-  return Result::success(
-      std::make_shared<const BatchFacts>(std::move(*frozen)));
+collectBatchFacts(triton::FuncOp function, unsigned indexBits,
+                  BatchRewriteWorkspace &workspace, bool pointerRecurrences,
+                  Operation *fallbackLocation) {
+  return AccessAnalysis{function, indexBits, workspace, pointerRecurrences}
+      .collect(fallbackLocation);
 }
 } // namespace mlir::triton::cfg
