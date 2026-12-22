@@ -478,6 +478,14 @@ def test_compiled_grid_matches_request_and_guard(kind, requested):
         invalid.kernel = b'changed'
         with pytest.raises(worker_module.BatchCompileError, match="CANDIDATE_BINARY_CHANGED"):
             reports.validated_candidate_report(invalid, request, batching.IMPLEMENTATION_VERSION)
+    if kind == "cv":
+        for lowering, reason in (("static_integer_lanes_v1", "CV_INTEGER_LANE_CONTRACT_MISSING"),
+                                 ("static_uniform_control_lanes_v1", "CV_UNIFORM_CONTROL_CONTRACT_MISSING"),
+                                 ("rank3_masked_batch_v1", "CV_MASKED_BATCH_CONTRACT_MISSING")):
+            stale = dict(metadata["block_batching"], cv_lowering=lowering)
+            invalid = SimpleNamespace(metadata=candidate.metadata._replace(block_batching=stale), kernel=b'code')
+            with pytest.raises(worker_module.BatchCompileError, match=reason):
+                reports.validated_candidate_report(invalid, request, batching.IMPLEMENTATION_VERSION)
     # Metadata can diverge after compilation without changing the binary or guard digest.
     if kind == 'iterations':
         metadata['program_grid_mapping_applied'] = True

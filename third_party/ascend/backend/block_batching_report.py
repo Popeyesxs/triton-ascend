@@ -324,19 +324,18 @@ def _validate_batch_grid(metadata, cv):
                                 stage="validate")
 
 
-def _validate_lowering(report, cv):
-    if cv:
-        if (report.get("cv_lowering") not in _CV_LOWERINGS[report["cv_mode"]]
-                or report.get("vv_lowering", "") not in ("", "disabled")):
-            raise BatchCompileError("CV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
-    elif (report.get("cv_mode") != "disabled" or report.get("cv_lowering", "") not in ("", "disabled")
-          or report.get("vv_lowering") not in ("vector_lanes_v1", "sequential_iterations_v1")):
-        raise BatchCompileError("VV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
-
-
-def _validate_cv_contract(metadata):
+def _validate_execution(metadata, cv):
+    """A known lowering name is insufficient without the corresponding signed proofs."""
     report = metadata["block_batching"]
-    lowering, guard = report["cv_lowering"], report["guard"]
+    lowering = report.get("cv_lowering", "")
+    if not cv:
+        if (report.get("cv_mode") != "disabled" or lowering not in ("", "disabled")
+                or report.get("vv_lowering") not in ("vector_lanes_v1", "sequential_iterations_v1")):
+            raise BatchCompileError("VV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
+        return _validate_batch_grid(metadata, cv=False)
+    if lowering not in _CV_LOWERINGS[report["cv_mode"]] or report.get("vv_lowering", "") not in ("", "disabled"):
+        raise BatchCompileError("CV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
+    guard = report["guard"]
     if lowering == "static_integer_lanes_v1":
         expected = dict(version=1, input_bits=8, accumulator_bits=32, lane_semantics="original_program_clone",
                         dot_rank=2)
@@ -365,9 +364,17 @@ def _validate_cv_contract(metadata):
         from .block_batching_guard import cv_reduction_axes
         if cv_reduction_axes(guard) is None:
             raise BatchCompileError("CV_MASKED_BATCH_DOT_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
+    if (("cv_integer_contract" in guard and lowering != "static_integer_lanes_v1")
+            or ("cv_control_flow_contract" in guard and lowering not in _UNIFORM)
+            or ("cv_mask_contract" in guard and lowering not in CV_MASKED_BATCH_LOWERINGS)):
+        raise BatchCompileError("CV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
     if report.get("tail_policy") != "full_groups_only":
         raise BatchCompileError("CV_TAIL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     _validate_batch_grid(metadata, cv=True)
+
+
+def _validate_cv_backend(metadata):
+    lowering = metadata["block_batching"]["cv_lowering"]
     if metadata["auto_blockify_enabled"] and (lowering not in CV_AUTO_BLOCKIFY_LOWERINGS
                                               or metadata.get("mix_mode") != "mix"
                                               or metadata.get("has_auto_blockify_blacklist_op") is not False):
@@ -391,13 +398,9 @@ def validate_compilation_result(metadata):
     cv = _is_cv_report(metadata["block_batching"])
     if metadata.get("is_pure_simt") or metadata.get("mix_mode") not in (("mix", "aic") if cv else ("aiv", )):
         return BatchDecline("UNSUPPORTED_FINAL_EXECUTION_MODE", 'npubin')
-    _validate_lowering(metadata["block_batching"], cv)
-    if cv:
-        decline = _validate_cv_contract(metadata)
-        if decline is not None:
-            return decline
-    else:
-        _validate_batch_grid(metadata, cv=False)
+    _validate_execution(metadata, cv)
+    if cv and (decline := _validate_cv_backend(metadata)) is not None:
+        return decline
     metadata["block_batching"].update(
         compile_status="COMPILED_GUARDED",
         owner="block_batching",
@@ -437,6 +440,5 @@ def validated_candidate_report(candidate, request, implementation_version):
     if (not validate_plan_binding(guard)
             or getattr(candidate.metadata, "block_batching_plan_sha256", None) != guard.get("plan_fingerprint")):
         raise BatchCompileError("CANDIDATE_PLAN_CHANGED", kind='InvalidArtifact', stage='validate')
-    _validate_lowering(native_report, cv)
-    _validate_batch_grid(candidate.metadata._asdict(), cv)
+    _validate_execution(candidate.metadata._asdict(), cv)
     return dict(native_report)
