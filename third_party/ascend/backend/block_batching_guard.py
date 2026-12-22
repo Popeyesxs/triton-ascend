@@ -325,14 +325,13 @@ class ByteDomain(_Expressions):
         self.arguments, self.grid, self.access = arguments, grid, access
         schema = arguments.schema if isinstance(arguments, _BoundArguments) and "root" in access else None
         key = id(access), projected
-        cached = schema.get(key) if schema is not None else None
+        splits = schema.get(key) if schema is not None else None
+        self.shape = access.get("shape", ())
         loops = access.get("loops", ())
-        if cached is None:
-            self.shape = tuple(map(integer, access.get("shape", ())))
+        if splits is None:
+            self.shape = tuple(map(integer, self.shape))
             _require(len(self.shape) <= 8 and all(n > 0 for n in self.shape), "UNSUPPORTED_ACCESS_RANK")
             _require(isinstance(loops, (tuple, list)) and len(loops) <= 8, "INVALID_LOOP_DOMAIN")
-        else:
-            self.shape, splits = cached
         self.checks, self.memo, self.budget = [], {}, _MAX_NODES
         self.loop_axes, self.absorbed, self.program_splits = {}, {}, {}
         full = [*grid, *self.shape]
@@ -364,10 +363,10 @@ class ByteDomain(_Expressions):
             full.append(count)
         self.loop_counts = tuple(full[-len(loops):]) if loops else ()
         # The split scan follows the loop proof. Only its static inputs survive a launch.
-        if cached is None:
+        if splits is None:
             splits = self._scan_splits(access, loops, projected)
-            if schema is not None:
-                schema[key] = self.shape, splits
+            if schema is not None and type(access.get("shape")) is list:
+                schema[key] = splits
         for axis, divisor in splits:
             _require(grid[axis] % divisor == 0, "NON_RECTANGULAR_PROGRAM_SPLIT")
             self.program_splits[axis] = (divisor, len(full))
@@ -379,10 +378,10 @@ class ByteDomain(_Expressions):
             _require(axis not in self.program_splits, "INVALID_LAYOUT_PROGRAM_SPLIT")
             full[axis] = (grid[axis] + factor - 1) // factor
         self.full = tuple(full)
-        # Scalar arguments and the original grid are fixed for this proof.
-        # Equal extents alone do not establish equal IVs or PID coordinates.
+        # The rank identifies the shape slice of full after the three PIDs.
+        # The original grid and scalar arguments are fixed for this proof.
         if schema is not None and arguments.proofs is not None:
-            domain = (projected, self.shape, self.full, tuple(self.loop_axes.items()), tuple(self.absorbed.items()),
+            domain = (projected, len(self.shape), self.full, tuple(self.loop_axes.items()), tuple(self.absorbed.items()),
                       splits)
             # Accesses run serially. Failure aborts this proof, including its memo.
             self.memo = arguments.proofs.setdefault(domain, self.memo)
@@ -905,11 +904,12 @@ def check_guard(guard, arguments, grid, factor):
             grid, schema = _grid(grid), _ProofSchema()
         # Only the private copy survives a call. Publish the complete request
         # before doing any launch-dependent arithmetic.
-        if schema.request is None:
-            axis, unified = guard["axis"], guard["version"] == 3
+        axis = guard["axis"]
+        if schema.loop is ...:
+            unified = guard["version"] == 3
             _require(_valid_request(axis, factor, unified), "INVALID_BATCH_REQUEST")
-            schema.request = axis, iteration_schedule(guard, factor) if unified else None
-        axis, loop = schema.request
+            schema.loop = iteration_schedule(guard, factor) if unified else None
+        loop = schema.loop
         bounds, tasks = {}, math.prod(grid)
         if loop is None:
             tasks = tasks // grid[axis] * ((grid[axis] + factor - 1) // factor)
@@ -955,8 +955,12 @@ def validate_plan_binding(guard):
 
 class _ProofSchema(dict):
     """Private structural facts. Never retain launch arguments or ranges."""
-    free_roots = 0
-    request = layouts = policy = None
+    __slots__ = ("loop", "layouts", "policy", "free_roots")
+
+    def __init__(self):
+        self.free_roots = 0
+        self.loop = ...  # None is a verified program-lane schedule.
+        self.layouts = self.policy = None
 
 
 def copy_report(root, dependencies=None, *, splits=None):
