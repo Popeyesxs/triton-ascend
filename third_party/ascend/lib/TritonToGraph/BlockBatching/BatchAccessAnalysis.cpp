@@ -105,12 +105,7 @@ struct AccessAnalysis {
     E result;
   };
   DenseMap<Value, SmallVector<Summary, 0>> summaries{};
-  // Positive cost proves this source subtree cannot carry a pointer root.
-  // It charges occurrences, even when two operands are the same SSA value.
-  struct ByteSummary {
-    unsigned cost = 0, zeros = 0;
-  };
-  DenseMap<std::pair<Value, unsigned>, ByteSummary> byteSummaries{};
+  DenseMap<std::pair<Value, unsigned>, unsigned> alignment{};
   llvm::StringRef reason{};
   Operation *operation = nullptr;
 
@@ -347,39 +342,30 @@ struct AccessAnalysis {
     }
     return {};
   }
-  // Add/sub and splat recurse in root search. Multiplication and casts
-  // affect divisibility but cost one visit. Incomplete summaries must replay.
-  ByteSummary byteSummary(Value v, unsigned depth) {
+  // Alignment starts at each selected byte step, never at the pointer root.
+  // Narrowing and multiplication affect alignment but hide pointer provenance.
+  unsigned byteZeros(Value v, unsigned depth = 0) {
     if (depth > 32)
-      return {};
+      return 0;
     auto key = std::make_pair(v, depth);
-    if (auto it = byteSummaries.find(key); it != byteSummaries.end())
+    if (auto it = alignment.find(key); it != alignment.end())
       return it->second;
     auto *op = v.getDefiningOp();
     auto child = [&](unsigned i) {
-      return byteSummary(op->getOperand(i), depth + 1);
+      return byteZeros(op->getOperand(i), depth + 1);
     };
-    ByteSummary s;
-    if (!op || !op->getNumOperands()) {
-      s.cost = 1;
-      APInt n;
-      if (matchPattern(v, m_ConstantInt(&n)))
-        s.zeros = n.countTrailingZeros();
-    } else if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op)) {
-      auto x = child(0), y = child(1);
-      bool product = isa<arith::MulIOp>(op);
-      s.zeros = product ? std::min(64u, x.zeros + y.zeros)
-                        : std::min(x.zeros, y.zeros);
-      if (x.cost && y.cost)
-        s.cost = product ? 1 : std::min(kBudget + 1, 1 + x.cost + y.cost);
-    } else if (isa<triton::SplatOp, arith::ExtSIOp, arith::ExtUIOp,
-                   arith::TruncIOp>(op)) {
-      s = child(0);
-      if (s.cost)
-        s.cost = isa<triton::SplatOp>(op) ? s.cost + 1 : 1;
-      s.zeros = std::min(bits(v), s.zeros);
-    }
-    return byteSummaries.try_emplace(key, s).first->second;
+    APInt n;
+    unsigned zeros = 0;
+    if (matchPattern(v, m_ConstantInt(&n)))
+      zeros = n.countTrailingZeros();
+    else if (isa_and_nonnull<arith::MulIOp>(op))
+      zeros = std::min(64u, child(0) + child(1));
+    else if (isa_and_nonnull<arith::AddIOp, arith::SubIOp>(op))
+      zeros = std::min(child(0), child(1));
+    else if (isa_and_nonnull<triton::SplatOp, arith::ExtSIOp, arith::ExtUIOp,
+                             arith::TruncIOp>(op))
+      zeros = std::min(bits(v), child(0));
+    return alignment.try_emplace(key, zeros).first->second;
   }
 
   // A memory use needs both its projected proof and the unprojected SSA
@@ -388,7 +374,12 @@ struct AccessAnalysis {
     struct Match : BatchPointerPlan {
       Pointer proof;
     };
-    llvm::DenseMap<std::pair<Value, unsigned>, Match> memo;
+    struct Entry {
+      Match path;
+      Axes axes;
+      unsigned cost;
+    };
+    DenseMap<std::pair<Value, unsigned>, Entry> memo;
     auto visit = [&](auto &&self, Value v, const Axes &projection,
                      unsigned depth) -> Match {
       if (axes ? (!spend(v) || bits(v) != 64) : depth > 32)
@@ -417,22 +408,21 @@ struct AccessAnalysis {
       }
       if (!isa<arith::AddIOp, arith::SubIOp>(op))
         return {};
-      // Keep the original SSA summary for the selected byte step. A short
-      // provenance walk may still need a full, step-relative alignment proof.
-      ByteSummary steps[2];
-      auto child = [&](unsigned i) {
+      // A short budget must visit the failing operand in source order.
+      auto child = [&](unsigned i) -> Match {
         Value operand = op->getOperand(i);
-        auto &summary = steps[i];
-        summary = byteSummary(operand, depth + 1);
-        if (summary.cost && (!axes || charge(summary.cost)))
-          return Match{};
-        if (axes || operand.hasOneUse())
+        if (operand.hasOneUse())
           return self(self, operand, projection, depth + 1);
         auto key = std::make_pair(operand, depth);
-        if (auto it = memo.find(key); it != memo.end())
-          return it->second;
-        return memo.try_emplace(key, self(self, operand, {}, depth + 1))
-            .first->second;
+        if (auto it = memo.find(key); it != memo.end() &&
+                                      it->second.axes == projection &&
+                                      charge(it->second.cost))
+          return it->second.path;
+        unsigned before = budget;
+        auto path = self(self, operand, projection, depth + 1);
+        if (reason.empty())
+          memo.try_emplace(key, Entry{path, projection, before - budget});
+        return path;
       };
       auto lhs = child(0);
       auto rhs = child(1);
@@ -446,11 +436,8 @@ struct AccessAnalysis {
       auto &path = lhs.base ? lhs : rhs;
       if (axes)
         path.proof.shift(ir, evaluate(delta, projection), subtract);
-      if (path.bytes) {
-        auto step = steps[index].cost ? steps[index] : byteSummary(delta, 0);
-        if (step.zeros < llvm::Log2_32(path.bytes))
-          path.bytes = 0;
-      }
+      if (path.bytes && byteZeros(delta) < llvm::Log2_32(path.bytes))
+        path.bytes = 0;
       path.byteOffsets.emplace_back(delta, subtract);
       return std::move(path);
     };
