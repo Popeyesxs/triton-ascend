@@ -94,7 +94,6 @@ private:
   bool acceptPlan(BatchStrategy strategy,
                   std::optional<BatchLogicalAxis> loopAxis);
   Result rewriteVV();
-  Result rewriteSequential(scf::ForOp scheduledLoop);
   Result rewriteCV();
   LogicalResult rewriteStructuredCV();
   LogicalResult rewriteSpatialCV(std::string &reason);

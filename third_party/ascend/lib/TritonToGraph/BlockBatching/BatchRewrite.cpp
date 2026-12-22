@@ -190,8 +190,6 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
   }
   if (request.factor > 64)
     return reject("FACTOR_EXCEEDS_LANE_CAPACITY");
-  if (!request.cv)
-    report.vvLowering = "vector_lanes_v1";
   if (request.cv && !llvm::isPowerOf2_64(request.factor))
     return reject("CV_FACTOR_REQUIRES_POWER_OF_TWO");
 
@@ -212,6 +210,10 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
   // actual generated domains before this single serialization.
   if (failed(result))
     return failure();
+  if (!request.cv)
+    result->vvLowering = plan && plan->preservesGrid()
+                             ? "sequential_iterations_v1"
+                             : "vector_lanes_v1";
   const bool rewritten = result->status == "REWRITTEN";
   if (aggregations)
     result->computationJSON = computationJSON(rewritten && !request.cv);
@@ -638,18 +640,27 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
     scheduledAxis =
         scheduled.hasValue() ? std::move(scheduled).takeValue() : std::nullopt;
   }
-  auto loopLowering = selectBatchLoopLowering(
-      scheduledFact, scheduledAxis ? &*scheduledAxis : nullptr, request.factor);
-  if (!request.semanticOnly &&
-      loopLowering == BatchSchedule::SequentialIterations) {
-    if (validated.size() > 8192 / request.factor)
-      return reject("LOOP_GROUP_CODE_SIZE_EXCEEDED");
-    if (!acceptPlan(BatchStrategy::SequentialLoop, scheduledAxis))
-      return failure();
-    return rewriteSequential(scheduledLoop);
-  }
-  if (!acceptPlan(BatchStrategy::VectorLanes, scheduledAxis))
+  bool sequential =
+      !request.semanticOnly &&
+      selectBatchLoopLowering(
+          scheduledFact, scheduledAxis ? &*scheduledAxis : nullptr,
+          request.factor) == BatchSchedule::SequentialIterations;
+  if (sequential && validated.size() > 8192 / request.factor)
+    return reject("LOOP_GROUP_CODE_SIZE_EXCEEDED");
+  if (!acceptPlan(sequential ? BatchStrategy::SequentialLoop
+                             : BatchStrategy::VectorLanes,
+                  scheduledAxis))
     return failure();
+  if (plan->preservesGrid()) {
+    describeMapping();
+    if (failed(verifyEffects(workspace.sourceAccesses())))
+      return module.emitError("missing source VV effect"), failure();
+    workspace.invalidateSource();
+    if (failed(groupBatchLoopIterations(scheduledLoop, plan->factor())) ||
+        failed(verifyEmission()) || failed(setGridMapping()))
+      return failure();
+    return publish(BatchSchedule::SequentialIterations);
+  }
   ArrayRef<BatchAccessLayout> layouts = plan->layouts();
 
   // Uniform pointwise loops need a row view when all accesses stay inside
@@ -682,19 +693,6 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
       }
 
   return lowerLanes();
-}
-
-BatchRewrite::Result BatchRewrite::rewriteSequential(scf::ForOp scheduledLoop) {
-  report.vvLowering = "sequential_iterations_v1";
-  describeMapping();
-  if (failed(verifyEffects(workspace.sourceAccesses())))
-    return module.emitError("missing source VV effect"), failure();
-  workspace.invalidateSource();
-  if (failed(groupBatchLoopIterations(scheduledLoop, plan->factor())))
-    return failure();
-  if (failed(verifyEmission()) || failed(setGridMapping()))
-    return failure();
-  return publish(BatchSchedule::SequentialIterations);
 }
 
 LogicalResult BatchRewrite::setGridMapping() {
