@@ -1280,6 +1280,31 @@ def test_bound_proof_separates_induction_origins():
     assert not expected[0] and guard_module.RuntimeGuard(spec, 2)(args, grid) == expected
 
 
+def test_bound_schedule_does_not_cache_launch_arithmetic(monkeypatch):
+    zero = ['const', 0, 32]
+    loop = dict(id=0, lower=zero, upper=['arg', 1, 32], step=['const', 1, 32], bits=32)
+    spec = _guard_spec(3, [dict(root=0, write=False, offset=zero, mask=None, shape=[], bytes=4,
+                                 pointer_checks=[], loops=[loop.copy()], volatile=False, device_address=False)])
+    spec['loop_schedule'] = dict(version=1, grid_policy='preserve', kind='sequential_iterations_v1', factor=2, loop=loop)
+    bound = guard_module.RuntimeGuard(spec, 2)
+    original = guard_module.iteration_schedule
+    calls = []
+
+    def count(guard, factor):
+        calls.append(factor)
+        return original(guard, factor)
+
+    monkeypatch.setattr(guard_module, 'iteration_schedule', count)
+    grid = (2, 1, 1)
+    assert bound([4096, 1], grid)[1] == 'LOOP_GROUP_NOT_FORMED'
+    assert bound([0, 8], grid)[1] == 'INVALID_MEMORY_ARGUMENT'
+    assert bound([4096, 8], grid)[0]
+    assert calls == [2]
+    loop['bits'] = True
+    assert guard_module.check_guard(spec, [4096, 8], grid, 2)[1] == 'INVALID_LOOP_SCHEDULE'
+    assert bound([8192, 8], grid)[0]
+
+
 def test_bound_schema_reuses_only_validated_slots(monkeypatch):
     zero = ["const", 0, 32]
     read = dict(root=0, bytes=4, write=False, offset=zero, mask=None, shape=[], pointer_checks=[], loops=[],

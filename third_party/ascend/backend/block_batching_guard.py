@@ -703,15 +703,15 @@ def _layout_proofs(guard, factor):
 def check_layout_guards(guard, arguments, grid, factor, bounds=None):
     """Physical PID counts change. Grid leaves retain the original extents."""
     schema = arguments.schema if isinstance(arguments, _BoundArguments) else None
-    layouts = schema.layouts if schema is not None and schema.layouts is not None else _layout_proofs(guard, factor)
-    for layout in layouts:
+    layouts = schema.layouts if schema is not None else None
+    for layout in _layout_proofs(guard, factor) if layouts is None else layouts:
         domain = ByteDomain(arguments, grid, layout, bounds, projected=True)
         stride = domain.expression(layout["positive"][0])
         _require(stride.uniform and stride.offset > 0, "NON_POSITIVE_LAYOUT_STRIDE")
         for expr in layout["checks"]:
             domain.expression(expr)
         domain.check_pointers(arguments[layout["root"]], layout["pointer_checks"], layout["bytes"] - 1)
-    if schema is not None:
+    if schema is not None and layouts is None:
         schema.layouts = guard.get("layout_checks", ())
 
 
@@ -825,11 +825,10 @@ def _effect_needs_interval(access, proof, identity, has_writes):
     return True
 
 
-def _check_byte_accesses(guard, arguments, grid, bounds):
+def _check_byte_accesses(guard, arguments, grid, bounds, schema):
     accesses = guard["accesses"]
     unified = guard["version"] == 3
     bound = unified and isinstance(arguments, _BoundArguments)
-    schema = arguments.schema if bound else _ProofSchema()
     # Publish only complete structural checks. First-use slot checks must
     # remain interleaved with dynamic reads to preserve refusal order.
     policy = schema.policy
@@ -904,14 +903,20 @@ def _failure_reason(error):
 def check_guard(guard, arguments, grid, factor):
     """Prove a schema 1/2/3 plan without changing arguments or device state."""
     try:
-        if not isinstance(arguments, _BoundArguments):
+        if isinstance(arguments, _BoundArguments):
+            schema = arguments.schema
+        else:
             _require(_valid_header(guard, factor), "INVALID_GUARD_SCHEMA")
             grid = _grid(grid)
+            schema = _ProofSchema()
+        # Only the private copy survives a call. Publish the complete request
+        # before doing any launch-dependent arithmetic.
+        if schema.request is None:
+            axis, unified = guard["axis"], guard["version"] == 3
+            _require(_valid_request(axis, factor, unified), "INVALID_BATCH_REQUEST")
+            schema.request = axis, iteration_schedule(guard, factor) if unified else None
+        axis, loop = schema.request
         bounds = {}
-        axis = guard["axis"]
-        unified = guard["version"] == 3
-        _require(_valid_request(axis, factor, unified), "INVALID_BATCH_REQUEST")
-        loop = iteration_schedule(guard, factor) if unified else None
         if loop is not None:
             check_iteration_arithmetic(loop, arguments, grid, factor, bounds)
         tasks = math.prod(grid)
@@ -921,7 +926,7 @@ def check_guard(guard, arguments, grid, factor):
         if guard["version"] == 1:
             ranges = [Domain(arguments, grid).interval(access) for access in guard["accesses"]]
         else:
-            ranges = _check_byte_accesses(guard, arguments, grid, bounds)
+            ranges = _check_byte_accesses(guard, arguments, grid, bounds, schema)
             check_layout_guards(guard, arguments, grid, factor, bounds)
         check_write_alias(ranges)
         return True, "PROVEN_AT_RUNTIME"
@@ -958,7 +963,7 @@ def validate_plan_binding(guard):
 class _ProofSchema(dict):
     """Private structural facts. Never retain launch arguments or ranges."""
     free_roots = 0
-    layouts = policy = None
+    request = layouts = policy = None
 
 
 def copy_report(root, dependencies=None, *, splits=None):
