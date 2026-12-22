@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_LAYOUT_FACTS_H
-#include "TritonToGraph/BlockBatching/BatchAffine.h"
+#include "TritonToGraph/BlockBatching/BatchProjection.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
@@ -19,11 +19,8 @@ struct BatchLayoutPlan {
   BatchProjection *projection = nullptr;
   SmallVector<int64_t> localAxes, shape;
   int64_t tileExtent = 0, origin = 0;
-  // Only a selected view needs SSA for the origin and residual weights.
-  BatchAffineForm elements;
-  // The affine weight is needed only while proving the layout. The emitted
-  // SSA stride is shared by lowering, diagnostics and the physical guard.
-  Value elementStride;
+  // The two addptr operands are the same values used by the byte proof.
+  Value elementStride, scalarOffset, tensorOffset;
   enum class Bridge { NotRequired, Proven, Unsupported, Unknown };
   Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;
@@ -57,7 +54,9 @@ struct BatchLayoutPlan {
     return result;
   }
   bool ownsProjection() const {
-    return elementStride && projection->owns({elementStride, upper}) &&
+    return elementStride &&
+           projection->owns(
+               {elementStride, upper, scalarOffset, tensorOffset}) &&
            projection->owns(residualMasks) &&
            llvm::all_of(maskInductions,
                         [&](auto iv) { return projection->owns({iv.first}); });

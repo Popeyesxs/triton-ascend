@@ -5,6 +5,10 @@
 #include "TritonToGraph/BlockBatching/BatchFacts.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutFacts.h"
 namespace mlir::triton::cfg {
+struct BatchLogicalAxis;
+Value batchViewInduction(const BatchLoopFact &loop,
+                         const BatchLogicalAxis *axis);
+
 // Prepare once per source. Axis selection only consumes immutable facts.
 class BatchLayoutPlanner {
   struct LayoutProof;
@@ -15,6 +19,7 @@ class BatchLayoutPlanner {
     Value offset, mask;
     unsigned first;
   };
+  const BatchFacts &source;
   BatchProjection &ir;
   SmallVector<Input, 0> inputs;
   DenseMap<Value, SmallVector<Value>> clauses;
@@ -23,7 +28,9 @@ class BatchLayoutPlanner {
 
 public:
   explicit BatchLayoutPlanner(const BatchFacts &facts);
-  SmallVector<BatchAccessLayout, 0> plan(int axis, int64_t factor);
+  SmallVector<BatchAccessLayout, 0>
+  plan(int axis, int64_t factor, bool emit = true,
+       const BatchLogicalAxis *logical = nullptr);
 };
 } // namespace mlir::triton::cfg
 #endif

@@ -503,7 +503,8 @@ BatchRewrite::Result BatchRewrite::analyze() {
   if (probe) {
     BatchLayoutPlanner planner(*workspace.facts);
     for (int candidate : candidates) {
-      auto layouts = planner.plan(candidate, request.factor);
+      auto layouts = planner.plan(candidate, request.factor,
+                                  !request.semanticOnly && !request.cv);
       if (probeColumnRegion(layouts, [&] { return analyze(candidate); })) {
         axis = candidate;
         sourceLayouts = std::move(layouts);
@@ -600,7 +601,9 @@ bool BatchRewrite::acceptPlan(BatchStrategy strategy,
                strategy == BatchStrategy::MatrixBatch;
   if (lanes && sourceLayouts.empty())
     sourceLayouts =
-        BatchLayoutPlanner(*workspace.facts).plan(axis, request.factor);
+        BatchLayoutPlanner(*workspace.facts)
+            .plan(axis, request.factor, !request.semanticOnly && !request.cv,
+                  loopAxis ? &*loopAxis : nullptr);
   if (!lanes)
     sourceLayouts.clear();
   // The source location and control context only matter for the chosen axis.

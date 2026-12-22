@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
+#include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "TritonToGraph/BlockBatching/ElementwiseModels.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
@@ -331,23 +332,19 @@ struct ViewEmitter {
       return plan.origin ? add(v, ir.constant(plan.origin)) : v;
     };
     auto iv = [&](Value v) {
-      unsigned id = ir.binding(v).id;
+      const auto &loop = *batch.facts().findLoop(ir.binding(v).id);
+      return batchViewInduction(
+          loop, batch.logicalAxis() ? &*batch.logicalAxis() : nullptr);
+    };
+    for (unsigned id : fact.loopIDs) {
       const auto &loop = *batch.facts().findLoop(id);
-      // Cyclic domains absorb pid*R. Other IVs use the widened loop difference.
-      const auto &logical = batch.logicalAxis();
-      if (literal(loop.lower) != 0 &&
-          !(logical && logical->loopID == id &&
-            logical->distribution == BatchLogicalAxis::Cyclic))
-        v = ir.combine<arith::SubIOp>(v, loop.lower);
-      lowered.scalars.map(v, inductionVars.lookup(id));
-      return v;
-    };
-    auto coordinate = [&](unsigned d) {
-      return ir.input(K::Coordinate, d, 32, targetShape[d]);
-    };
+      lowered.scalars.map(iv(ir.input(K::Induction, id, loop.bits)),
+                          inductionVars.lookup(id));
+    }
     Value pid = ir.input(K::Program, axis);
     lowered.scalars.map(pid, group);
-    Value base = mul(pid, ir.constant(count)), local = coordinate(fusedTarget);
+    Value base = mul(pid, ir.constant(count)),
+          local = ir.input(K::Coordinate, fusedTarget, 32, count);
     Value logical = origin(base), shifted = logical;
     for (auto [input, weight] : plan.maskInductions)
       shifted = add(shifted, weight == 1 ? iv(input)
@@ -393,29 +390,8 @@ struct ViewEmitter {
                     fusedTarget));
     }
 
-    // Keep the scalar and tensor addptr steps separate. Lower the same values
-    // used by the two byte endpoints and all intermediate no-wrap checks.
-    Value offset = local;
-    if (literal(plan.elementStride) != 1) {
-      base = mul(base, plan.elementStride);
-      offset = mul(offset, plan.elementStride);
-    }
-    const auto &elements = plan.elements;
-    if (!elements.offset.is(0))
-      base = add(base, elements.emit(ir, elements.offset));
-    for (const auto &[key, input, weight] : elements.terms) {
-      Value v = input;
-      auto [kind, id, divisor] = key;
-      if (kind == K::Coordinate) {
-        auto axis = plan.mappedAxis(id);
-        if (!axis)
-          return function.emitError("invalid projected axis");
-        v = coordinate(*axis);
-      } else if (kind == K::Induction)
-        v = iv(v);
-      Value &part = kind == K::Coordinate ? offset : base;
-      part = add(part, weight.is(1) ? v : mul(v, elements.emit(ir, weight)));
-    }
+    base = plan.scalarOffset;
+    Value offset = plan.tensorOffset;
     view.scalar = lower(base);
     view.tensor = lower(offset);
     view.mask = mask;

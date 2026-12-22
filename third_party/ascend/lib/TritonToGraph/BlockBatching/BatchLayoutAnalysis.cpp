@@ -51,11 +51,26 @@ void BatchLayoutPlanner::conjuncts(Value mask, SmallVectorImpl<Value> &out) {
   out.push_back(mask);
 }
 
+// The cyclic schedule already absorbed pid*R. Other physical views use
+// the widened difference from the original loop lower bound.
+Value batchViewInduction(const BatchLoopFact &loop,
+                         const BatchLogicalAxis *axis) {
+  auto &ir = *loop.projection;
+  Value iv = ir.input(K::Induction, loop.id, loop.bits);
+  if (literal(loop.lower) == 0 ||
+      (axis && axis->loopID == loop.id &&
+       axis->distribution == BatchLogicalAxis::Cyclic))
+    return iv;
+  return ir.combine<arith::SubIOp>(iv, loop.lower);
+}
+
 struct BatchLayoutPlanner::LayoutProof {
   BatchLayoutPlanner &planner;
   BatchLayoutPlan &plan;
   const BatchFacts::Access &fact;
   int64_t factor;
+  bool emit;
+  const BatchLogicalAxis *logical;
   BatchProjection &ir = planner.ir;
   unsigned fused = 0;
   bool multiAxisProven = false, canLowerMasks = true;
@@ -123,10 +138,7 @@ struct BatchLayoutPlanner::LayoutProof {
     auto stride = byteStride.divide(fact.bytes);
     if (!origin || !stride)
       return "NON_ELEMENT_ALIGNED_LAYOUT";
-    auto &elements = plan.elements;
-    elements.columns = address.columns;
-    elements.offset = std::move(*origin);
-    plan.elementStride = elements.emit(ir, *stride);
+    plan.elementStride = address.emit(ir, *stride);
     plan.symbolic = !address.columns.empty();
     // Parameter forms omit zero rows. Only a second grid axis adds a
     // uniform row origin to a rank-one tile.
@@ -148,9 +160,29 @@ struct BatchLayoutPlanner::LayoutProof {
       return n < 0 ? -__int128(n) : __int128(n);
     };
     __int128 maxCoordinate = (__int128(INT32_MAX) + factor) * plan.tileExtent;
-    __int128 magnitude = maxCoordinate * stride->constant +
-                         magnitudeOf(elements.offset.constant);
+    __int128 magnitude =
+        maxCoordinate * stride->constant + magnitudeOf(origin->constant);
     bool simple = (plan.leading() || plan.column()) && fact.shape.size() <= 3;
+    if (simple && canLowerMasks)
+      plan.targetShape = plan.viewShape(total);
+    auto &base = plan.scalarOffset;
+    auto &offset = plan.tensorOffset;
+    auto scale = [&](Value v, const BatchCoefficient &weight) {
+      return weight.is(1)
+                 ? v
+                 : ir.combine<arith::MulIOp>(v, address.emit(ir, weight));
+    };
+    if (emit && plan.canMaterialize()) {
+      base = ir.combine<arith::MulIOp>(ir.input(K::Program, plan.gridAxis),
+                                       ir.constant(total));
+      offset = ir.input(K::Coordinate, plan.localAxes.front(), 32, total);
+      if (!stride->is(1)) {
+        base = ir.combine<arith::MulIOp>(base, plan.elementStride);
+        offset = ir.combine<arith::MulIOp>(offset, plan.elementStride);
+      }
+      if (!origin->is(0))
+        base = ir.combine<arith::AddIOp>(base, address.emit(ir, *origin));
+    }
     // BatchInput order fixes the ABI order, then axis and divisor.
     for (const auto &[key, input, coefficient] : address.terms) {
       auto [kind, id, divisor] = key;
@@ -172,8 +204,19 @@ struct BatchLayoutPlanner::LayoutProof {
       magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
       if (kind == K::Induction)
         plan.loopUnitsMatch &=
-            elements.offset.is(0) && (stride->is(1) || *scaled == *stride);
-      elements.terms.push_back({key, input, std::move(*scaled)});
+            origin->is(0) && (stride->is(1) || *scaled == *stride);
+      if (!base || !simple)
+        continue;
+      Value v = input;
+      if (kind == K::Coordinate) {
+        auto dim = plan.mappedAxis(id);
+        if (!dim)
+          return "STRIDE_CHAIN_UNPROVEN";
+        v = ir.input(kind, *dim, 32, plan.targetShape[*dim]);
+      } else if (kind == K::Induction)
+        v = batchViewInduction(*planner.source.findLoop(id), logical);
+      Value &part = kind == K::Coordinate ? offset : base;
+      part = ir.combine<arith::AddIOp>(part, scale(v, *scaled));
     }
     __int128 maxIndex = maxCoordinate + plan.origin;
     if ((!plan.symbolic && magnitude * fact.bytes > INT64_MAX) ||
@@ -185,8 +228,6 @@ struct BatchLayoutPlanner::LayoutProof {
       plan.symbolicBridge = Bridge::Proven;
     }
     plan.linearMemoryView = simple;
-    if (simple && canLowerMasks)
-      plan.targetShape = plan.viewShape(total);
     plan.action = plan.localAxes.front() == 0 && !(rowVector && contiguous)
                       ? BatchLayoutPlan::MemoryView
                       : BatchLayoutPlan::PointwiseRegion;
@@ -263,7 +304,7 @@ struct BatchLayoutPlanner::LayoutProof {
 };
 
 BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts)
-    : ir(facts.projection()) {
+    : source(facts), ir(facts.projection()) {
   // Axis and factor are common to one plan() call. Effect identity, source
   // location and control context stay per access, outside the geometry key.
   using Geometry =
@@ -286,8 +327,9 @@ BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts)
   }
 }
 
-SmallVector<BatchAccessLayout, 0> BatchLayoutPlanner::plan(int axis,
-                                                           int64_t factor) {
+SmallVector<BatchAccessLayout, 0>
+BatchLayoutPlanner::plan(int axis, int64_t factor, bool emit,
+                         const BatchLogicalAxis *logical) {
   SmallVector<BatchAccessLayout, 0> plans(inputs.size());
   for (auto [id, input] : llvm::enumerate(inputs)) {
     auto &slot = plans[id];
@@ -301,7 +343,10 @@ SmallVector<BatchAccessLayout, 0> BatchLayoutPlanner::plan(int axis,
     plan->gridAxis = axis;
     plan->shape = input.fact.shape;
     plan->reason =
-        LayoutProof{*this, *plan, input.fact, factor}.planAccess(input);
+        LayoutProof{*this, *plan, input.fact, factor, emit, logical}.planAccess(
+            input);
+    if (!plan->linearMemoryView)
+      plan->targetShape.clear();
     slot.geometry = std::move(plan);
   }
   return plans;
