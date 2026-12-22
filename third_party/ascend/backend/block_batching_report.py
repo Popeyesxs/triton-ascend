@@ -6,7 +6,7 @@ follow successful compilation and verification of the output binary.
 UB numbers are optional diagnostics, not another resource admission gate.
 """
 from .block_batching import _is_cv_report
-from .block_batching_guard import _matches_int
+from .block_batching_guard import _index, _matches_int, _same_expression, _valid_shape
 from .block_batching_worker import BatchCompileError, BatchDecline
 
 VALIDATION_POLICY = "ta_only_v1"
@@ -137,7 +137,7 @@ def _layout_policy(report, current=False):
         unsupported |= (a.get("symbolic_bridge") not in ("not_required", "proven") if modern
                         else a.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED")
         shape = a.get("original_shape")
-        if not isinstance(shape, list) or any(type(d) is not int or d <= 0 for d in shape):
+        if not _valid_shape(shape):
             invalid = True
             continue
         # A scalar can be shared, but cannot establish an independent row.
@@ -197,8 +197,8 @@ def vv_computation_refusal(report):
         axis = aggregation.get("original_axis")
         shape = aggregation.get("original_shape")
         targets = aggregation.get("mapped_operations")
-        if (type(axis) is not int or not isinstance(shape, list) or not 0 <= axis < len(shape)
-                or any(type(d) is not int or d <= 0 for d in shape) or not isinstance(targets, list) or not targets
+        if (not _index(axis) or not _valid_shape(shape) or axis >= len(shape) or not isinstance(targets, list)
+                or not targets
                 or (schedule == "program_lanes" and len(targets) != 1)):
             return "VV_COMPUTATION_DOMAIN_NOT_PROVEN"
         for target in targets:
@@ -207,11 +207,11 @@ def vv_computation_refusal(report):
             prefix = target.get("batch_prefix")
             target_id = target.get("id")
             if (type(prefix) is not bool or (schedule == "sequential_iterations" and prefix)
-                    or type(target_id) is not int or target_id < 0 or target_id in target_ids
+                    or not _index(target_id) or target_id in target_ids
                     or not _matches_int(target, "axis", axis + prefix)
                     or not _matches_int(aggregation, "lifted_axis", target["axis"])
-                    or target.get("shape") != ([report["lane_width"]] + shape if prefix else shape)
-                    or any(type(d) is not int for d in target["shape"])):
+                    or not _valid_shape(target.get("shape"))
+                    or target["shape"] != ([report["lane_width"]] + shape if prefix else shape)):
                 return "VV_COMPUTATION_DOMAIN_NOT_PROVEN"
             target_ids.add(target_id)
         counts[kind] += 1
@@ -239,7 +239,7 @@ def vv_memory_lowering_refusal(report):
 def _memory_refusal(observation):
     if (not isinstance(observation, dict) or observation.get("stage") != "ttadapter"
             or observation.get("scope") != "module" or any(
-                type(observation.get(key)) is not int or observation[key] < 0
+                not _index(observation.get(key))
                 for key in ("indirect_load_ops", "indirect_store_ops"))):
         return "VV_MEMORY_LOWERING_NOT_PROVEN"
     if observation.get("indirect_load_ops", 0) or observation.get("indirect_store_ops", 0):
@@ -341,16 +341,14 @@ def _validate_cv_contract(metadata):
         expected = dict(version=1, input_bits=8, accumulator_bits=32, lane_semantics="original_program_clone",
                         dot_rank=2)
         proof = guard.get("cv_integer_contract")
-        if type(proof) is not dict or proof != expected or any(
-                type(proof.get(k)) is not int for k in ('version', 'input_bits', 'accumulator_bits', 'dot_rank')):
+        if not _same_expression(proof, expected):
             raise BatchCompileError("CV_INTEGER_LANE_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     if lowering in _UNIFORM:
         semantics, rank = _UNIFORM[lowering]
         proof = guard.get("cv_control_flow_contract", {})
         if (type(proof) is not dict or not _matches_int(proof, "version", 1) or proof.get("lane_semantics") != semantics
                 or proof.get("uniform_bounds") is not True or not _matches_int(proof, "dot_rank", rank)
-                or type(proof.get("for_count")) is not int or proof["for_count"] < 0
-                or type(proof.get("if_count")) is not int or proof["if_count"] < 0
+                or not _index(proof.get("for_count")) or not _index(proof.get("if_count"))
                 or proof["for_count"] + proof["if_count"] == 0 or type(report.get("operations")) is not dict
                 or any(not _matches_int(report["operations"], "scf." + op, proof[op + "_count"])
                        for op in ("for", "if"))):
@@ -388,7 +386,7 @@ def validate_compilation_result(metadata):
     # Reuse the normal launcher's callback/default-zero workspace contract.
     # Explicit invalid values must not silently become the default.
     workspace = metadata.get("workspace_size", 0)
-    if type(workspace) is not int or workspace < 0:
+    if not _index(workspace):
         raise BatchCompileError("INVALID_WORKSPACE_SIZE", kind='InvalidArtifact', stage='validate')
     cv = _is_cv_report(metadata["block_batching"])
     if metadata.get("is_pure_simt") or metadata.get("mix_mode") not in (("mix", "aic") if cv else ("aiv", )):
