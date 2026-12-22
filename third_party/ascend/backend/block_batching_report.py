@@ -150,6 +150,8 @@ def _layout_policy(report, current=False):
     modern = layout.get("planner_version", 2) >= 3
     independent = unsupported = invalid = False
     for i, a in enumerate(accesses):
+        unsupported |= (a.get("symbolic_bridge") not in ("not_required", "proven") if modern
+                        else a.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED")
         if current:
             if (type(a) is not dict or not _matches_int(a, "access_id", i) or type(a.get("rewritten")) is not bool
                     or not _matches_int(a, "selected_grid_axis", guard["axis"])):
@@ -182,11 +184,11 @@ def _layout_policy(report, current=False):
                         or a.get("requires_layout_guard") is not True or check.get("access_id") != i
                         or not _same_expression(check["shape"], target)):
                     return False, mismatch
-            elif (a.get("bridge") != "not_applied" or a.get("proof_scope") != "existing_guard_no_wrap"
-                  or a.get("expected_memory_form") != "semantic"):
+                structured = pointwise = False
+                continue
+            if (a.get("bridge") != "not_applied" or a.get("proof_scope") != "existing_guard_no_wrap"
+                    or a.get("expected_memory_form") != "semantic"):
                 return False, mismatch
-        unsupported |= (a.get("symbolic_bridge") not in ("not_required", "proven") if modern
-                        else a.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED")
         shape = a.get("original_shape")
         if not _valid_shape(shape):
             invalid = True
@@ -310,10 +312,12 @@ def memory_compile_options(metadata, compiler_path, supports_inlining):
     report = metadata.get("block_batching", {})
     lowering = report.get("memory_lowering", {})
     observation = report.get("layout", {}).get("lowering_observation", {})
-    row_copy = (_layout_policy(report)[0] and _memory_refusal(observation) is None
-                and type(observation.get("memref_copy_ops")) is int and observation["memref_copy_ops"] > 0)
     if (metadata.get("block_batching_factor", 1) <= 1 or report.get("owner") != "block_batching"
-            or report.get("cv_mode") != "disabled" or not (lowering.get("dynamic_contiguous_copy") is True or row_copy)
+            or report.get("cv_mode") != "disabled"):
+        return []
+    row_copy = (_memory_refusal(observation) is None and type(observation.get("memref_copy_ops")) is int
+                and observation["memref_copy_ops"] > 0 and _layout_policy(report)[0])
+    if (not (lowering.get("dynamic_contiguous_copy") is True or row_copy)
             or not metadata["target"].arch.startswith("Ascend950") or metadata.get("mix_mode") != "aiv"
             or metadata.get("parallel_mode") != "simd"):
         return []
