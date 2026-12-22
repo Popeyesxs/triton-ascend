@@ -11,6 +11,7 @@ namespace mlir::triton::cfg {
 Value broadcastBatchValue(graph::BlockValueBuilder &builder, Location loc,
                           Value value, RankedTensorType target,
                           unsigned firstAxis);
+inline bool nonUnitExtent(int64_t extent) { return extent != 1; }
 inline constexpr int64_t kMaxBatchTileElements = 1 << 20;
 // Zero denotes an unsupported encoding, extent or element count.
 int64_t batchTileElements(RankedTensorType tile);

@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include <type_traits>
 
 namespace mlir::triton::cfg {
@@ -111,8 +112,7 @@ void layoutRow(BatchFields &proof, Stream &s, const BatchAccessLayout &slot,
                                               "PointwiseRegion"};
   static constexpr StringLiteral bridges[] = {"not_required", "proven",
                                               "unsupported", "unknown"};
-  auto effectiveShape = llvm::make_filter_range(
-      plan.shape, [](int64_t extent) { return extent != 1; });
+  auto effectiveShape = llvm::make_filter_range(plan.shape, nonUnitExtent);
   const auto bridge = !rewritten ? "not_applied"
                       : action == BatchLayoutPlan::PointwiseRegion
                           ? "direct_pointwise"

@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/IR/Verifier.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -30,13 +31,13 @@ std::string BatchRewrite::computationJSON(bool mapped) const {
                               : hasBatchIndependentScanDomain(a.type, a.axis)
                                   ? "independent_row_scan"
                                   : "unsupported_multidimensional_scan");
-        auto nonUnit = [](int64_t n) { return n != 1; };
         auto shape = a.type.getShape();
         std::optional<unsigned> axis;
-        if (nonUnit(shape[a.axis]))
-          axis = llvm::count_if(shape.take_front(a.axis), nonUnit);
+        if (nonUnitExtent(shape[a.axis]))
+          axis = llvm::count_if(shape.take_front(a.axis), nonUnitExtent);
         s.attribute("effective_axis", axis);
-        numbers("effective_shape", llvm::make_filter_range(shape, nonUnit));
+        numbers("effective_shape",
+                llvm::make_filter_range(shape, nonUnitExtent));
       } else
         s.attribute("domain", "unproven");
       s.attribute("id", id);

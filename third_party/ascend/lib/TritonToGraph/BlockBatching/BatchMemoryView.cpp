@@ -6,6 +6,7 @@
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -29,14 +30,12 @@ struct ColumnRegion {
 
   static OpFoldResult uniformInput(Value value) {
     for (unsigned depth = 0; depth < 64; ++depth) {
-      if (auto c = value.getDefiningOp<arith::ConstantOp>()) {
-        if (auto dense = dyn_cast<DenseElementsAttr>(c.getValue()))
-          return dense.isSplat() ? dense.getSplatValue<Attribute>()
-                                 : Attribute{};
-        return c.getValue();
-      }
       if (!isa<RankedTensorType>(value.getType()))
-        return value;
+        return getAsOpFoldResult(value);
+      if (auto c = value.getDefiningOp<arith::ConstantOp>()) {
+        auto splat = dyn_cast<SplatElementsAttr>(c.getValue());
+        return splat ? splat.getSplatValue<Attribute>() : Attribute{};
+      }
       Operation *op = value.getDefiningOp();
       if (!isa_and_nonnull<triton::SplatOp, triton::ExpandDimsOp,
                            triton::BroadcastOp, triton::ReshapeOp>(op))
@@ -49,17 +48,15 @@ struct ColumnRegion {
   // Prove producer closure once per tensor. Keep the exact uniform source for
   // both the source-axis check and rematerialization.
   bool supports(Value value) {
-    if (!value)
-      return false;
-    auto type = dyn_cast<RankedTensorType>(value.getType());
-    if (!type || checked.contains(value))
-      return true;
-    if (!budget || type.getShape() != ArrayRef<int64_t>(semanticShape))
+    if (!value || !isa<RankedTensorType>(value.getType()) ||
+        checked.contains(value))
+      return bool(value);
+    auto *op = value.getDefiningOp();
+    if (!op || op->getBlock() != block || !budget ||
+        cast<RankedTensorType>(value.getType()).getShape() !=
+            ArrayRef<int64_t>(semanticShape))
       return false;
     --budget;
-    Operation *op = value.getDefiningOp();
-    if (!op || op->getBlock() != block)
-      return false;
     auto uniform = uniformInput(value);
     if (!loads.contains(op) && !uniform) {
       const auto *descriptor = lookupBatchOp(op->getName().getStringRef());
@@ -106,10 +103,9 @@ struct ColumnRegion {
     // Visit each edge, including non-data uses of shared store operands.
     llvm::SetVector<Value> pending;
     for (Operation *op : loads) {
-      auto load = cast<triton::LoadOp>(op);
-      if (!supports(load.getOther()))
+      if (!supports(cast<triton::LoadOp>(op).getOther()))
         return false;
-      pending.insert(load.getResult());
+      pending.insert(op->getResult(0));
     }
     for (size_t i = 0; i < pending.size(); ++i)
       for (OpOperand &use : pending[i].getUses()) {
@@ -179,21 +175,18 @@ struct ViewEmitter {
       using K = BatchInput;
       auto [kind, id, extent] = ir.binding(v);
       if (kind == K::Coordinate) {
-        if (flat)
-          return flatRange(extent);
-        if (id < 0 || size_t(id) >= targetShape.size() ||
-            targetShape[id] != extent)
+        if (!flat && (id < 0 || size_t(id) >= targetShape.size() ||
+                      targetShape[id] != extent))
           return {};
-        return expandAxis(flatRange(extent), id);
+        Value range = flatRange(extent);
+        return flat ? range : broadcast(range, id);
       }
       if (id < 0 || id >= (kind == K::Argument ? originalArgs : 3))
         return {};
-      if (kind == K::Argument || kind == K::Grid) {
-        unsigned index = kind == K::Grid ? originalArgs + id : id;
-        return index < function.getNumArguments()
-                   ? wide(function.getArgument(index))
-                   : Value{};
-      }
+      // The checked grid ABI appends three extents after the original args.
+      if (kind == K::Argument || kind == K::Grid)
+        return wide(
+            function.getArgument(kind == K::Grid ? originalArgs + id : id));
       if (kind == K::Unknown || kind == K::Induction)
         return {};
       Value pid = wide(r.make<triton::GetProgramIdOp>(
@@ -215,8 +208,8 @@ struct ViewEmitter {
     if (!b)
       return {};
     if (a.getType() != b.getType()) {
-      a = splat(a, b.getType());
-      b = splat(b, a.getType());
+      a = broadcast(a, 0, b.getType());
+      b = broadcast(b, 0, a.getType());
     }
     auto type =
         isa<arith::CmpIOp>(op) ? getI1SameShape(a.getType()) : a.getType();
@@ -225,19 +218,14 @@ struct ViewEmitter {
     copy->removeAttr("batch.range");
     return r.reuse(copy);
   }
-  Value splat(Value v, Type peer = {}) {
-    if (!v || isa<RankedTensorType>(v.getType()))
+  Value broadcast(Value v, unsigned axis = 0, Type peer = {}) {
+    if (!v || (peer && isa<RankedTensorType>(v.getType())))
       return v;
     auto tensor = dyn_cast_or_null<RankedTensorType>(peer);
-    auto type = tensor ? tensor.clone(v.getType())
-                       : RankedTensorType::get(targetShape, v.getType());
-    return broadcastBatchValue(r, loc, v, type, 0);
-  }
-  Value expandAxis(Value value, unsigned axis) {
-    if (!value)
-      return {};
-    auto target = cast<RankedTensorType>(value.getType()).clone(targetShape);
-    return broadcastBatchValue(r, loc, value, target, axis);
+    auto target =
+        tensor ? tensor.clone(getElementTypeOrSelf(v))
+               : RankedTensorType::get(targetShape, getElementTypeOrSelf(v));
+    return broadcastBatchValue(r, loc, v, target, axis);
   }
   Value flatRange(int64_t extent) {
     auto type = RankedTensorType::get({extent}, r.getI32Type());
@@ -261,28 +249,29 @@ struct ViewEmitter {
     auto type = cast<RankedTensorType>(value.getType()).clone(targetShape);
     auto input = known->second;
     auto loc = op->getLoc();
+    Value result;
     if (auto attr = dyn_cast_if_present<Attribute>(input))
-      bindings.map(
-          value,
-          r.create<arith::ConstantOp>(
-              loc, type, DenseElementsAttr::get(type, cast<TypedAttr>(attr))));
+      result = r.create<arith::ConstantOp>(
+          loc, type, DenseElementsAttr::get(type, cast<TypedAttr>(attr)));
     else if (auto scalar = dyn_cast_if_present<Value>(input))
-      bindings.map(value, r.create<triton::SplatOp>(loc, type, scalar));
+      result = r.create<triton::SplatOp>(loc, type, scalar);
     else {
-      for (Value operand : op->getOperands())
-        if (!materializeRegion(operand))
-          return {};
-      r.cloneWithoutRegions(*op, bindings)->getResult(0).setType(type);
+      auto operands = llvm::map_to_vector(
+          op->getOperands(), [&](Value v) { return materializeRegion(v); });
+      if (llvm::is_contained(operands, Value{}))
+        return {};
+      result = cloneBatchLeaf(r, op, operands, type)->getResult(0);
     }
-    return bindings.lookup(value);
+    bindings.map(value, result);
+    return result;
   }
 
   LogicalResult rewriteMemoryView(Operation *op, const BatchAccessLayout &slot,
                                   BatchLayoutResult &result) {
     const auto &fact = batch.facts().access(slot.accessID);
     const auto &plan = *slot.geometry;
-    if (originalArgs + batch.axis() >= function.getNumArguments() ||
-        fact.root < 0 || static_cast<unsigned>(fact.root) >= originalArgs)
+    if (originalArgs + 3 != function.getNumArguments() || fact.root < 0 ||
+        static_cast<unsigned>(fact.root) >= originalArgs)
       return function.emitError("invalid planned memory shape or ABI");
     r.setInsertionPoint(op);
     loc = op->getLoc();
@@ -370,7 +359,7 @@ struct ViewEmitter {
     auto bound = [&](Value position, Value end) -> Value {
       auto cmp = ir.make<arith::CmpIOp>(arith::CmpIPredicate::slt, position,
                                         ir.castWidth(end, 64, true, true));
-      return expandAxis(lower(cmp, true), fusedTarget);
+      return broadcast(lower(cmp, true), fusedTarget);
     };
     Value mask = bound(shiftedIndex, moves ? plan.upper : limit);
     auto intersect = [&](Value other) {
@@ -384,9 +373,9 @@ struct ViewEmitter {
       // residual axis. Its flat range retains the original extent.
       if (llvm::isPowerOf2_32(coords)) {
         auto dim = plan.mappedAxis(llvm::countr_zero(coords));
-        intersect(dim ? expandAxis(lower(residual, true), *dim) : Value{});
+        intersect(dim ? broadcast(lower(residual, true), *dim) : Value{});
       } else if (!coords || targetShape.size() == plan.shape.size())
-        intersect(splat(lower(residual)));
+        intersect(broadcast(lower(residual)));
       else
         return function.emitError("invalid collapsed residual axes");
     }
@@ -395,9 +384,9 @@ struct ViewEmitter {
       Value extent = r.make<arith::MulIOp>(loc, wide(iterationLanes),
                                            constant(plan.tileExtent));
       Value lanes = lower(local, true);
-      intersect(expandAxis(
+      intersect(broadcast(
           r.make<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lanes,
-                                splat(extent, lanes.getType())),
+                                broadcast(extent, 0, lanes.getType())),
           fusedTarget));
     }
 
@@ -405,9 +394,8 @@ struct ViewEmitter {
     // used by the two byte endpoints and all intermediate no-wrap checks.
     Value offset = local;
     if (!plan.stride->is(1)) {
-      Value stride = plan.elementStride;
-      base = mul(base, stride);
-      offset = mul(offset, stride);
+      base = mul(base, plan.elementStride);
+      offset = mul(offset, plan.elementStride);
     }
     const auto &elements = plan.elements;
     if (!elements.offset.is(0))
@@ -460,8 +448,8 @@ struct ViewEmitter {
     // strided tensor offset to the existing structured pointer analysis.
     root = r.create<triton::AddPtrOp>(loc, root.getType(), root, view.scalar);
     auto pointerType = tensorPointer.clone(targetShape, root.getType());
-    Value pointer =
-        r.create<triton::AddPtrOp>(loc, pointerType, splat(root), view.tensor);
+    Value pointer = r.create<triton::AddPtrOp>(loc, pointerType,
+                                               broadcast(root), view.tensor);
     if (!fact.bytes || batchElementBytes(pointer, bool(source)) != fact.bytes)
       return function.emitError("inconsistent memory view stride");
     if (source)
@@ -511,13 +499,13 @@ struct ViewEmitter {
     for (Operation &op :
          llvm::make_early_inc_range(llvm::reverse(*column.block))) {
       bool load = column.loads.contains(&op);
-      if (op.use_empty()) {
-        if (load || (op.getNumResults() == 1 &&
-                     column.checked.contains(op.getResult(0))))
-          r.eraseOp(&op);
-      } else if (load)
+      if (load && !op.use_empty())
         return function.emitError(
             "pointwise layout left an unbridged semantic load");
+      if (op.use_empty() &&
+          (load || (op.getNumResults() == 1 &&
+                    column.checked.contains(op.getResult(0)))))
+        r.eraseOp(&op);
     }
     return success();
   }

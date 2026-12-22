@@ -335,24 +335,25 @@ private:
     // against the live map. Lifted clones need a local override per operand.
     IRMapping inputs;
     if (!var || liftedClone || isa<triton::IntToPtrOp>(op)) {
-      for (Value operand : op->getOperands()) {
-        Value value = liftedClone ? lift(operand, liftedType(operand.getType()))
-                                  : generated.lookupOrNull(operand);
+      auto bind = [&](Value operand, bool capture) -> LogicalResult {
+        Value value = liftedClone && !capture
+                          ? lift(operand, liftedType(operand.getType()))
+                          : generated.lookupOrNull(operand);
         if (!value)
           return bindingError();
+        if (capture && operand.getType() != value.getType())
+          return reject("UNSUPPORTED_REGION_CAPTURE");
         if (liftedClone)
           inputs.map(operand, value);
-      }
+        return success();
+      };
+      for (Value operand : op->getOperands())
+        if (failed(bind(operand, false)))
+          return failure();
       if (op->getNumRegions())
-        for (Value capture : workspace.combinerCaptures(op)) {
-          Value value = generated.lookupOrNull(capture);
-          if (!value)
-            return bindingError();
-          if (capture.getType() != value.getType())
-            return reject("UNSUPPORTED_REGION_CAPTURE");
-          if (liftedClone)
-            inputs.map(capture, value);
-        }
+        for (Value capture : workspace.combinerCaptures(op))
+          if (failed(bind(capture, true)))
+            return failure();
     }
     auto index = [](Type type) { return getElementTypeOrSelf(type).isIndex(); };
     if (var && (llvm::any_of(op->getOperandTypes(), index) ||
@@ -377,6 +378,9 @@ private:
       if (!accessID)
         return bindingError("INVALID_BATCH_SOURCE_MAPPING");
     }
+    auto expected = llvm::map_to_vector(op->getResultTypes(), [&](Type t) {
+      return var ? Type(liftedType(t)) : t;
+    });
     Operation *replacement = nullptr;
     if (auto split = matrix ? workspace.programSplits.lookup(op)
                             : BatchRewriteWorkspace::ProgramSplit{};
@@ -388,11 +392,7 @@ private:
     } else if (!var) {
       replacement = rewriter.clone(*op, generated);
     } else if (liftedClone) {
-      auto results =
-          llvm::map_to_vector(op->getResultTypes(), [&](Type type) -> Type {
-            return liftedType(type);
-          });
-      replacement = cloneWithLaneAxis(op, results, inputs, rewriter);
+      replacement = cloneWithLaneAxis(op, expected, inputs, rewriter);
     } else if (auto load = dyn_cast<triton::LoadOp>(op)) {
       if (failed(emitLoad(load, *accessID, replacement)))
         return failure();
@@ -415,9 +415,6 @@ private:
     // A transposed CV load already recorded the underlying memory effect.
     if (accessID && !workspace.semanticAccesses[*accessID])
       workspace.semanticAccesses[*accessID] = replacement;
-    auto expected = llvm::map_range(op->getResultTypes(), [&](Type t) {
-      return var ? Type(liftedType(t)) : t;
-    });
     if (!llvm::equal(expected, replacement->getResultTypes()))
       return bindingError("VALUE_MAPPING_TYPE_MISMATCH");
     generated.map(op->getResults(), replacement->getResults());

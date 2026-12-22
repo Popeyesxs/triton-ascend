@@ -677,8 +677,7 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
         const auto &fact = plan->facts().access(layout.accessID);
         return layout.geometry->maskClass == BatchLayoutPlan::Independent &&
                !fact.deviceAddress && !fact.isVolatile && !fact.shape.empty() &&
-               llvm::count_if(fact.shape,
-                              [](int64_t size) { return size != 1; }) <= 1 &&
+               llvm::count_if(fact.shape, nonUnitExtent) <= 1 &&
                fact.loopIDs.size() == 1 &&
                fact.loopIDs.front() == scheduledFact->id;
       })) {

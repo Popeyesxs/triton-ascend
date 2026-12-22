@@ -3,6 +3,7 @@
 #include "BatchRewrite.h"
 #include "TritonToGraph/Analysis/SCFValueFlow.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
+#include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -22,7 +23,7 @@ namespace {
 llvm::SmallBitVector nonUnitDims(ArrayRef<int64_t> shape) {
   llvm::SmallBitVector dims(shape.size());
   for (auto [i, extent] : llvm::enumerate(shape))
-    if (extent != 1)
+    if (nonUnitExtent(extent))
       dims.set(i);
   return dims;
 }
