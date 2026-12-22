@@ -448,11 +448,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
                          StringRef fallback = {}) -> Result {
     if (validated.size() > 8192 / request.factor)
       return reject("CV_STATIC_LANE_CODE_SIZE_EXCEEDED");
-    matrix.integer = integerCV && fallback.empty();
-    if (!fallback.empty()) {
-      matrix.control = "original_program_clone";
-      matrix.rejection = fallback.str();
-    }
+    matrix.rejection = fallback.str();
     report.cvLowering = lowering.str();
     if (!acceptPlan(BatchStrategy::MatrixStaticLanes, logicalAxis) ||
         failed(rewriteStructuredCV()))
@@ -476,12 +472,8 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
         return reject(reason);
       }
       report.cvMode = "spatial_concat_v1";
-      if (cvControlFlow) {
-        report.cvLowering = report.cvLowering == "m_concat_matmul"
-                                ? "m_concat_matmul_uniform_control"
-                                : "n_concat_matmul_uniform_control";
-        matrix.control = "spatial_concatenation";
-      }
+      if (cvControlFlow)
+        report.cvLowering += "_uniform_control";
       return finishRankTwo();
     }
     // The stock consumer has no linked int8->int32 batch-MMA implementation.
@@ -536,8 +528,6 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
       if (!batchContract)
         return reject("CV_MASKED_DOT_COORDINATES_NOT_PROVEN");
       matrix.mask = std::move(batchContract);
-      if (cvControlFlow)
-        matrix.control = "independent_batch";
       // Keep the original masked-load values and masked-store effects. There
       // is no all-true launch proof and no mask erasure in this path.
       report.cvLowering = cvControlFlow ? "rank3_uniform_control_batch_v1"
@@ -554,12 +544,15 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
 
   // Both emitters stage their IR until success. Retry only a modeled decline,
   // reusing normalized operations, variation and the same frozen effects.
-  auto before = report;
   auto *source = diagnosticOp;
   auto attempt = tryFusion();
   if (failed(attempt) || attempt->status != "REJECTED")
     return attempt;
-  report = std::move(before);
+  report = {};
+  report.operations = std::move(attempt->operations);
+  report.structuredMasks = attempt->structuredMasks;
+  report.cvMode = "independent_batch_v1";
+  report.cvLowering = "batched_matmul";
   diagnosticOp = source;
   matrix = {};
   workspace.invalidateGenerated();

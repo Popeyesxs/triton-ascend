@@ -45,11 +45,7 @@ struct BatchMatrixContract {
   };
   std::optional<Mask> mask;
   std::string rejection;
-  StringRef control;
-  bool integer = false;
-  bool empty() const {
-    return !mask && rejection.empty() && control.empty() && !integer;
-  }
+  bool empty() const { return !mask && rejection.empty(); }
 };
 
 // All consumers share exactly the decision validated by createChecked. Layout

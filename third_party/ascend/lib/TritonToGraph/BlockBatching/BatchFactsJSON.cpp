@@ -146,15 +146,19 @@ void layoutRow(Proof &proof, Stream &s, const BatchAccessLayout &slot,
 }
 
 void writeMatrix(Proof &proof, Stream &s, const BatchMatrixContract &matrix,
-                 BatchRewriteReport &report) {
-  if (!matrix.control.empty())
+                 const BatchRewriteReport &report) {
+  StringRef lowering = report.cvLowering;
+  if (lowering.contains("uniform_control"))
     s.attributeObject("cv_control_flow_contract", [&] {
       proof.fields(s, "dot_rank", matrix.mask ? 3 : 2, "for_count",
-                   report.operations["scf.for"], "if_count",
-                   report.operations["scf.if"], "lane_semantics",
-                   matrix.control, "uniform_bounds", true, "version", 1);
+                   report.operations.at("scf.for"), "if_count",
+                   report.operations.at("scf.if"), "lane_semantics",
+                   matrix.mask                ? "independent_batch"
+                   : matrix.rejection.empty() ? "spatial_concatenation"
+                                              : "original_program_clone",
+                   "uniform_bounds", true, "version", 1);
     });
-  if (matrix.integer)
+  if (lowering == "static_integer_lanes_v1")
     s.attributeObject("cv_integer_contract", [&] {
       proof.fields(s, "accumulator_bits", 32, "dot_rank", 2, "input_bits", 8,
                    "lane_semantics", "original_program_clone", "version", 1);

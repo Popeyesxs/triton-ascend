@@ -174,6 +174,11 @@ BatchRewrite::publish(BatchSchedule emitted,
   }
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");
+  // These explicit zero keys are part of the published control contract.
+  if (cvControlFlow) {
+    report.operations.try_emplace("scf.for");
+    report.operations.try_emplace("scf.if");
+  }
   BatchGuardWriter::encodeGuard(report, plan->facts(), &plan->effects(),
                                 plan->axis(), plan->factor(), matrix,
                                 plan.get(), layouts);
