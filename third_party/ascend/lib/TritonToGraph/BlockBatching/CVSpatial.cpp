@@ -80,49 +80,45 @@ struct SpatialBuilder {
     Value result;
     if (auto c = dyn_cast<arith::ConstantOp>(op)) {
       auto dense = dyn_cast<DenseElementsAttr>(c.getValue());
-      if (dense && dense.isSplat())
-        result = rw.create<arith::ConstantOp>(
-            op->getLoc(), type,
-            DenseElementsAttr::get(type, dense.getSplatValue<Attribute>()));
-    } else if (isa<triton::SplatOp>(op)) {
-      result = cloneBatchLeaf(rw, op, {mapped.lookup(op->getOperand(0))}, type)
-                   ->getResult(0);
-    } else if (auto b = dyn_cast<triton::BroadcastOp>(op)) {
-      auto src = cast<RankedTensorType>(b.getSrc().getType());
-      Value operand = src.getShape()[d] == 1
-                          ? mapped.lookup(b.getSrc())
-                          : widenUniform(b.getSrc(), d, depth + 1);
-      if (operand)
-        result = cloneBatchLeaf(rw, op, {operand}, type)->getResult(0);
-    } else if (auto e = dyn_cast<triton::ExpandDimsOp>(op)) {
-      if (d == e.getAxis()) {
-        result = rw.create<triton::BroadcastOp>(op->getLoc(), type,
-                                                mapped.lookup(v));
-      } else if (Value src = widenUniform(e.getSrc(), d - (d > e.getAxis()),
-                                          depth + 1)) {
-        result = cloneBatchLeaf(rw, op, {src}, type)->getResult(0);
-      }
-    } else if (auto t = dyn_cast<triton::TransOp>(op)) {
-      if (Value src = widenUniform(t.getSrc(), t.getOrder()[d], depth + 1))
-        result = cloneBatchLeaf(rw, op, {src}, type)->getResult(0);
-    } else if (elementwise(op) && op->getNumResults() == 1) {
-      SmallVector<Value> operands;
-      for (Value a : op->getOperands()) {
-        auto at = dyn_cast<RankedTensorType>(a.getType());
-        if (at &&
-            at.getShape() != cast<RankedTensorType>(v.getType()).getShape())
+      if (!dense || !dense.isSplat())
+        return {};
+      result = rw.create<arith::ConstantOp>(
+          op->getLoc(), type,
+          DenseElementsAttr::get(type, dense.getSplatValue<Attribute>()));
+    } else if (auto expand = dyn_cast<triton::ExpandDimsOp>(op);
+               expand && d == expand.getAxis()) {
+      result =
+          rw.create<triton::BroadcastOp>(op->getLoc(), type, mapped.lookup(v));
+    } else {
+      int sourceAxis = d;
+      if (expand)
+        sourceAxis -= d > expand.getAxis();
+      else if (auto trans = dyn_cast<triton::TransOp>(op))
+        sourceAxis = trans.getOrder()[d];
+      else if (auto broadcast = dyn_cast<triton::BroadcastOp>(op)) {
+        if (cast<RankedTensorType>(broadcast.getSrc().getType())
+                .getDimSize(d) == 1)
+          sourceAxis = NoMergeDim;
+      } else if (!isa<triton::SplatOp>(op)) {
+        if (!elementwise(op) || op->getNumResults() != 1)
           return {};
-        Value next =
-            at ? widenUniform(a, d, depth + 1) : mapped.lookupOrNull(a);
-        if (!next)
-          return {};
-        operands.push_back(next);
+        for (Type operand : op->getOperandTypes())
+          if (auto tensor = dyn_cast<RankedTensorType>(operand);
+              tensor && tensor.getShape() !=
+                            cast<RankedTensorType>(v.getType()).getShape())
+            return {};
       }
-      result = cloneBatchLeaf(rw, op, operands, type)->getResult(0);
+      auto inputs = llvm::to_vector(op->getOperands());
+      for (Value &input : inputs) {
+        input = sourceAxis >= 0 && isa<RankedTensorType>(input.getType())
+                    ? widenUniform(input, sourceAxis, depth + 1)
+                    : mapped.lookupOrNull(input);
+        if (!input)
+          return {};
+      }
+      result = cloneBatchLeaf(rw, op, inputs, type)->getResult(0);
     }
-    if (result)
-      uniformCache[key] = result;
-    return result;
+    return uniformCache[key] = result;
   }
 
   LogicalResult findCoordinate() {
@@ -150,14 +146,13 @@ struct SpatialBuilder {
       for (unsigned side = 0; side != 2; ++side) {
         auto s = add->getOperand(side).getDefiningOp<triton::SplatOp>();
         auto r = add->getOperand(1 - side).getDefiningOp<triton::MakeRangeOp>();
-        auto mul =
-            s ? s.getSrc().getDefiningOp<arith::MulIOp>() : arith::MulIOp{};
-        if (!mul || !r || r.getStart() != 0)
+        if (!s || !r || r.getStart() != 0)
           continue;
-        Value c = mul.getLhs() == pid.getResult()   ? mul.getRhs()
-                  : mul.getRhs() == pid.getResult() ? mul.getLhs()
-                                                    : Value{};
-        if (literal(c) != r.getEnd())
+        auto mul = s.getSrc().getDefiningOp<arith::MulIOp>();
+        if (!mul || !((mul.getLhs() == pid.getResult() &&
+                       literal(mul.getRhs()) == r.getEnd()) ||
+                      (mul.getRhs() == pid.getResult() &&
+                       literal(mul.getLhs()) == r.getEnd())))
           continue;
         if (coordinate)
           return reject("CV_SPATIAL_MULTIPLE_COORDINATES");
@@ -386,14 +381,13 @@ struct SpatialBuilder {
     if (auto load = dyn_cast<triton::LoadOp>(op);
         load && dim(load.getPtr()) != d)
       return reject("CV_SPATIAL_LOAD_AXIS_NOT_PROVEN");
-    SmallVector<Value> operands;
-    for (Value v : op->getOperands()) {
-      Value next = isa<RankedTensorType>(v.getType()) && dim(v) == NoMergeDim
-                       ? widenUniform(v, d)
-                       : mapped.lookupOrNull(v);
-      if (!next)
+    auto operands = llvm::to_vector(op->getOperands());
+    for (Value &v : operands) {
+      v = isa<RankedTensorType>(v.getType()) && dim(v) == NoMergeDim
+              ? widenUniform(v, d)
+              : mapped.lookupOrNull(v);
+      if (!v)
         return reject("CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN");
-      operands.push_back(next);
     }
     if (op->getNumResults() > 1)
       return reject("CV_SPATIAL_OPERATION_NOT_SUPPORTED");

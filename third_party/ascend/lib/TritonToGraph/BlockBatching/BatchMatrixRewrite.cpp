@@ -7,6 +7,7 @@
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
@@ -56,16 +57,12 @@ Value permuteAddress(Value value, ArrayRef<int32_t> order, IRRewriter &rewriter,
   SmallVector<Value> operands;
   std::optional<unsigned> newAxis;
   if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
-    int oldAxis = expand.getAxis();
-    SmallVector<int32_t> sourceOrder;
-    for (auto [index, axis] : llvm::enumerate(order)) {
-      if (axis == oldAxis)
-        newAxis = index;
-      else
-        sourceOrder.push_back(axis - (axis > oldAxis));
-    }
-    operands.push_back(
-        permuteAddress(expand.getSrc(), sourceOrder, rewriter, budget));
+    int64_t oldAxis = expand.getAxis();
+    newAxis = llvm::find(order, oldAxis) - order.begin();
+    auto reduced = dropDims(llvm::to_vector_of<int64_t>(order), oldAxis);
+    operands.push_back(permuteAddress(expand.getSrc(),
+                                      llvm::to_vector_of<int32_t>(reduced),
+                                      rewriter, budget));
   } else {
     if (!isa<triton::SplatOp, triton::BroadcastOp, triton::AddPtrOp,
              arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
@@ -158,12 +155,6 @@ bool rectangularBatchMask(const BatchProjection &ir, Value expr,
   return left->terms.size() == 1 && left->terms.front().coefficient.is(1);
 }
 
-bool constantTrueMask(Value mask) {
-  auto c = mask.getDefiningOp<arith::ConstantOp>();
-  return c && isa<DenseIntElementsAttr>(c.getValue()) &&
-         matchPattern(c.getValue(), m_One());
-}
-
 bool constantZero(Value value) {
   // Stock block-pointer normalization materializes scalar zero + tt.splat,
   // whereas the frontend usually emits a dense zero. Recognize both exact
@@ -172,9 +163,7 @@ bool constantZero(Value value) {
     return false;
   if (auto splat = value.getDefiningOp<triton::SplatOp>())
     value = splat.getSrc();
-  auto c = value.getDefiningOp<arith::ConstantOp>();
-  return c && (matchPattern(c.getValue(), m_Zero()) ||
-               matchPattern(c.getValue(), m_AnyZeroFloat()));
+  return matchPattern(value, m_Zero()) || matchPattern(value, m_AnyZeroFloat());
 }
 
 // Describe which original load coordinates feed dot M/K and K/N. The launch
@@ -187,7 +176,7 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
     return std::nullopt;
   auto dot = dots.front();
   BatchMatrixContract::Mask mask;
-  for (unsigned operand = 0; operand < 2; ++operand) {
+  for (auto [operand, input] : llvm::enumerate(mask.inputs)) {
     Value value = dot->getOperand(operand);
     SmallVector<int32_t> axes{0, 1};
     unsigned budget = 4096;
@@ -200,7 +189,7 @@ cvMaskContract(ArrayRef<triton::DotOp> dots,
         auto id = access.sourceID(op);
         if (!id)
           return std::nullopt;
-        mask.inputs[operand] = {*id, {axes[0], axes[1]}};
+        input = {*id, {axes[0], axes[1]}};
         break;
       }
       if (auto trans = dyn_cast<triton::TransOp>(op)) {
@@ -413,7 +402,9 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
     Operation *op = workspace.sourceAccesses()[id];
     const auto memory = batchMemoryAccess(op);
     Value mask = memory.mask;
-    if (!mask || constantTrueMask(mask))
+    if (!mask || (isa<RankedTensorType>(mask.getType()) &&
+                  mask.getDefiningOp<arith::ConstantOp>() &&
+                  matchPattern(mask, m_One())))
       continue;
     diagnosticOp = op;
     if (!structuredMaskExpr(workspace.facts->projection(), fact.mask,
@@ -478,7 +469,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
       return staticLanes("static_integer_lanes_v1");
     }
     MatrixLanes lanes{workspace};
-    std::optional<BatchMatrixContract::Mask> batchContract;
+    auto &batchContract = matrix.mask;
     bool batchMatmul = request.cvBatchMatmul.value_or(false);
     auto splits = llvm::make_filter_range(
         workspace.programSplits,
@@ -520,7 +511,6 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
         batchContract = cvMaskContract(dots, workspace);
       if (!batchContract)
         return reject("CV_MASKED_DOT_COORDINATES_NOT_PROVEN");
-      matrix.mask = std::move(batchContract);
       // Keep the original masked-load values and masked-store effects. There
       // is no all-true launch proof and no mask erasure in this path.
       report.cvLowering = cvControlFlow ? "rank3_uniform_control_batch_v1"
