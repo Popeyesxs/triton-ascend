@@ -161,12 +161,12 @@ struct ViewEmitter {
     auto &mapping = !ir.uses(v).coordinates ? lowered.scalars
                     : flat                  ? lowered.flat
                                             : lowered.tensors;
-    if (Value known = mapping.lookupOrNull(v))
+    if (auto known = mapping.lookupOrNull(v))
       return known;
-    Value result = materialize(v, flat);
-    if (result)
-      mapping.map(v, result);
-    return result;
+    auto value = materialize(v, flat);
+    if (value)
+      mapping.map(v, value);
+    return value;
   }
   Value materialize(Value v, bool flat) {
     if (auto n = literal(v))
@@ -201,16 +201,16 @@ struct ViewEmitter {
       return r.make<arith::RemSIOp>(loc, pid, constant(extent));
     }
     Value a = lower(op->getOperand(0), flat);
-    if (isa<arith::ExtSIOp>(op))
+    if (!a || isa<arith::ExtSIOp>(op))
       return a;
-    if (!a || op->getNumOperands() != 2)
+    if (op->getNumOperands() != 2)
       return {};
     Value b = lower(op->getOperand(1), flat);
     if (!b)
       return {};
     if (a.getType() != b.getType()) {
-      a = broadcast(a, 0, b.getType());
-      b = broadcast(b, 0, a.getType());
+      a = splatLike(a, b);
+      b = splatLike(b, a);
     }
     auto type =
         isa<arith::CmpIOp>(op) ? getI1SameShape(a.getType()) : a.getType();
@@ -219,13 +219,16 @@ struct ViewEmitter {
     copy->removeAttr("batch.range");
     return r.reuse(copy);
   }
-  Value broadcast(Value v, unsigned axis = 0, Type peer = {}) {
-    if (!v || (peer && isa<RankedTensorType>(v.getType())))
-      return v;
-    auto tensor = dyn_cast_or_null<RankedTensorType>(peer);
-    auto target =
-        tensor ? tensor.clone(getElementTypeOrSelf(v))
-               : RankedTensorType::get(targetShape, getElementTypeOrSelf(v));
+  Value splatLike(Value v, Value peer) {
+    auto type = dyn_cast<RankedTensorType>(peer.getType());
+    return !type || isa<RankedTensorType>(v.getType())
+               ? v
+               : r.make<triton::SplatOp>(loc, type.clone(v.getType()), v);
+  }
+  Value broadcast(Value v, unsigned axis = 0) {
+    if (!v)
+      return {};
+    auto target = RankedTensorType::get(targetShape, getElementTypeOrSelf(v));
     return broadcastBatchValue(r, loc, v, target, axis);
   }
   Value flatRange(int64_t extent) {
@@ -298,8 +301,7 @@ struct ViewEmitter {
       // Both endpoints can fit i32 even when their difference does not.
       for (auto [id, loop] : llvm::zip_equal(fact.loopIDs, enclosing)) {
         if (inductionVars.contains(id))
-          continue; // Its defining subtraction dominates every use in this
-                    // loop.
+          continue;
         OpBuilder::InsertionGuard guard(r);
         r.setInsertionPointToStart(loop.getBody());
         Value iv = wide(loop.getInductionVar());
@@ -385,10 +387,10 @@ struct ViewEmitter {
       Value extent = r.make<arith::MulIOp>(loc, wide(iterationLanes),
                                            constant(plan.tileExtent));
       Value lanes = lower(local, true);
-      intersect(broadcast(
-          r.make<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lanes,
-                                broadcast(extent, 0, lanes.getType())),
-          fusedTarget));
+      intersect(
+          broadcast(r.make<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lanes,
+                                          splatLike(extent, lanes)),
+                    fusedTarget));
     }
 
     // Keep the scalar and tensor addptr steps separate. Lower the same values
@@ -421,11 +423,11 @@ struct ViewEmitter {
       return function.emitError("invalid projected memory access");
     Value bytes = ir.constant(fact.bytes);
     auto &proof = projections.emplace_back();
-    proof.checks = {logical, index, endpoint, limit, base, offset};
+    proof = {{logical, index, endpoint, limit, base, offset},
+             mul(base, bytes),
+             mul(add(base, offset), bytes)};
     if (moves)
       proof.checks.push_back(shiftedIndex);
-    proof.byteBase = mul(base, bytes);
-    proof.byteOffset = mul(add(base, offset), bytes);
     view.proof = &proof;
     return success();
   }
@@ -464,9 +466,7 @@ struct ViewEmitter {
     auto type = dyn_cast<RankedTensorType>(data.getType());
     if (!type || !type.getRank() || type.getDimSize(0) != batch.factor() ||
         type.getShape().drop_front() != ArrayRef<int64_t>(plan.shape))
-      return function.emitError(
-          load ? "invalid semantic load shape for memory view"
-               : "invalid semantic store shape for memory view");
+      return function.emitError("invalid semantic memory shape for view");
     auto target = type.clone(targetShape);
     Value input = load ? memory.other : data;
     if (!input || (!inColumnRegion && !isa<RankedTensorType>(input.getType())))
@@ -526,30 +526,25 @@ bool BatchRewrite::probeColumnRegion(
   });
 }
 
-LogicalResult
-BatchRewrite::rewriteViews(MutableArrayRef<BatchLayoutResult> results,
-                           Value group) {
-  const auto &batch = *plan;
-  auto plans = batch.layouts();
+LogicalResult BatchRewrite::rewriteViews(Value group) {
+  const auto plans = plan->layouts();
   auto accesses = ArrayRef<Operation *>(workspace.semanticAccesses);
-  // verifyEmission already matched every typed effect to its source slot.
-  if (plans.size() != accesses.size() || results.size() != plans.size() ||
-      !group || !group.getType().isInteger(64))
+  if (!group || !group.getType().isInteger(64))
     return function.emitError("incomplete memory view access mapping");
-  bool columnRegion = llvm::any_of(plans, [](const BatchAccessLayout &slot) {
+  bool columnRegion = llvm::any_of(plans, [](const auto &slot) {
     return slot.geometry->linearMemoryView &&
            slot.geometry->action == BatchLayoutPlan::PointwiseRegion;
   });
   // At most one new proof per slot. Keep every recorded address stable.
   projections.reserve(projections.size() + plans.size());
   ViewEmitter edit{
-      function,   batch, originalArgCount, group, workspace.iterationLanes,
+      function,   *plan, originalArgCount, group, workspace.iterationLanes,
       projections};
   bool closed = columnRegion &&
-                edit.column.proveClosedRegion(plans, accesses, batch.factor());
+                edit.column.proveClosedRegion(plans, accesses, plan->factor());
   // Each access may decline only before its first insertion. A hard failure
   // aborts the enclosing candidate, including mutations to earlier accesses.
-  for (auto [slot, result, op] : llvm::zip_equal(plans, results, accesses)) {
+  for (auto [slot, result, op] : llvm::zip_equal(plans, outcomes, accesses)) {
     const auto &plan = *slot.geometry;
     if (plan.action == BatchLayoutPlan::PointwiseRegion && !closed) {
       if (columnRegion)

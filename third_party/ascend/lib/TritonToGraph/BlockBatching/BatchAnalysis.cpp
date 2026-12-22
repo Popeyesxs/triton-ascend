@@ -43,11 +43,10 @@ LogicalResult BatchRewrite::verifyEffects(ArrayRef<Operation *> effects) {
 // verifies lane op closure. Sequential groups instead use the SCF unroller.
 LogicalResult BatchRewrite::verifyEmission(bool maskedBatch, Value group) {
   const bool sequential = plan->preservesGrid();
-  const bool views =
-      !sequential && !request.semanticOnly &&
-      (request.cv || llvm::any_of(plan->layouts(), [](const auto &slot) {
-         return slot.geometry->action != BatchLayoutPlan::Keep;
-       }));
+  const bool views = !sequential && !request.cv && !request.semanticOnly &&
+                     llvm::any_of(plan->layouts(), [](const auto &slot) {
+                       return slot.geometry->action != BatchLayoutPlan::Keep;
+                     });
   const auto &facts = plan->facts();
   SmallVector<unsigned> counts(request.cv ? 0 : facts.accesses().size());
   auto checkEffect = [&](Operation *op) -> WalkResult {
@@ -112,10 +111,11 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch, Value group) {
     return failure();
   outcomes.resize(plan->layouts().size());
   if (views) {
-    if (failed(verifyEffects(workspace.semanticAccesses)))
+    if (workspace.semanticAccesses.size() != outcomes.size() ||
+        failed(verifyEffects(workspace.semanticAccesses)))
       return function.emitError("missing or invalid planned memory effect");
-    if (failed(rewriteViews(outcomes, group)) ||
-        (!request.cv && function.walk(checkEffect).wasInterrupted()))
+    if (failed(rewriteViews(group)) ||
+        function.walk(checkEffect).wasInterrupted())
       return failure();
   }
   if (request.cv)

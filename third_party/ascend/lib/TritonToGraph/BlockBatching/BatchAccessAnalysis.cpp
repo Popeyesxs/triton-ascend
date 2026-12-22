@@ -351,19 +351,19 @@ struct AccessAnalysis {
     if (auto it = alignment.find(key); it != alignment.end())
       return it->second;
     auto *op = v.getDefiningOp();
+    APInt n;
+    if (!op || !op->getNumOperands())
+      return matchPattern(v, m_ConstantInt(&n)) ? n.countTrailingZeros() : 0;
     auto child = [&](unsigned i) {
       return byteZeros(op->getOperand(i), depth + 1);
     };
-    APInt n;
     unsigned zeros = 0;
-    if (matchPattern(v, m_ConstantInt(&n)))
-      zeros = n.countTrailingZeros();
-    else if (isa_and_nonnull<arith::MulIOp>(op))
+    if (isa<arith::MulIOp>(op))
       zeros = std::min(64u, child(0) + child(1));
-    else if (isa_and_nonnull<arith::AddIOp, arith::SubIOp>(op))
+    else if (isa<arith::AddIOp, arith::SubIOp>(op))
       zeros = std::min(child(0), child(1));
-    else if (isa_and_nonnull<triton::SplatOp, arith::ExtSIOp, arith::ExtUIOp,
-                             arith::TruncIOp>(op))
+    else if (isa<triton::SplatOp, arith::ExtSIOp, arith::ExtUIOp,
+                 arith::TruncIOp>(op))
       zeros = std::min(bits(v), child(0));
     return alignment.try_emplace(key, zeros).first->second;
   }
@@ -431,8 +431,7 @@ struct AccessAnalysis {
       bool subtract = isa<arith::SubIOp>(op);
       if (bool(lhs.base) == bool(rhs.base) || (rhs.base && subtract))
         return {};
-      unsigned index = lhs.base ? 1 : 0;
-      Value delta = op->getOperand(index);
+      Value delta = op->getOperand(lhs.base ? 1 : 0);
       auto &path = lhs.base ? lhs : rhs;
       if (axes)
         path.proof.shift(ir, evaluate(delta, projection), subtract);
@@ -470,14 +469,14 @@ struct AccessAnalysis {
       operation = nullptr;
       return ir.input(K::Unknown, 0, 1);
     }
-    unsigned width = bits(cmp.getLhs());
     if (cmp.getPredicate() == P::sge) {
       // Canonical block-pointer lower bound x >= 0 is exactly -1 < x.
       // Keep the original device predicate; this only exposes its meaning
       // to the byte-domain proof. Never subtract one from an arbitrary bound.
       if (literal(rhs) != 0)
         return ir.input(K::Unknown, 0, 1);
-      return ir.make<arith::CmpIOp>(P::slt, ir.constant(-1, width), lhs);
+      return ir.make<arith::CmpIOp>(P::slt, ir.constant(-1, bits(cmp.getLhs())),
+                                    lhs);
     }
     return ir.make<arith::CmpIOp>(cmp.getPredicate(), lhs, rhs);
   }
