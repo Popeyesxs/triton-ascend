@@ -232,9 +232,11 @@ def vv_memory_lowering_refusal(report):
     reject residual indirect GM helpers regardless of the compute body.
     Internal tensor gathers and SIMT arithmetic are not memory refusals.
     """
-    if _skip_vv_checks(report):
-        return None
-    observation = report.get("layout", {}).get("lowering_observation")
+    if not _skip_vv_checks(report):
+        return _memory_refusal(report.get("layout", {}).get("lowering_observation"))
+
+
+def _memory_refusal(observation):
     if (not isinstance(observation, dict) or observation.get("stage") != "ttadapter"
             or observation.get("scope") != "module" or any(
                 type(observation.get(key)) is not int or observation[key] < 0
@@ -254,7 +256,7 @@ def memory_compile_options(metadata, compiler_path, supports_inlining):
     report = metadata.get("block_batching", {})
     lowering = report.get("memory_lowering", {})
     observation = report.get("layout", {}).get("lowering_observation", {})
-    row_copy = (_layout_policy(report)[0] and vv_memory_lowering_refusal(report) is None
+    row_copy = (_layout_policy(report)[0] and _memory_refusal(observation) is None
                 and type(observation.get("memref_copy_ops")) is int and observation["memref_copy_ops"] > 0)
     if (metadata.get("block_batching_factor", 1) <= 1 or report.get("owner") != "block_batching"
             or report.get("cv_mode") != "disabled" or not (lowering.get("dynamic_contiguous_copy") is True or row_copy)
