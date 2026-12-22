@@ -182,6 +182,58 @@ int main() {
     }
     return std::move(result).takeValue();
   };
+  {
+    auto access = facts->access(0);
+    access.shape = {2, 4};
+    access.byteOffset = owner->constant(0);
+    access.loopIDs.clear();
+    access.mask = {};
+    access.joint = {};
+    access.pointerChecks = {access.byteOffset};
+    auto source = BatchFacts::createChecked({access}, {}, owner);
+    check(bool(source), "control source");
+    auto fixture = std::make_shared<const BatchFacts>(*source);
+    auto accepts = [&](BatchLayoutPlan trial) {
+      llvm::SmallVector<BatchAccessLayout, 0> slots(1);
+      slots.front().geometry = std::make_shared<const BatchLayoutPlan>(trial);
+      auto result =
+          BatchPlan::createChecked(fixture, 0, 2, Strategy::VectorLanes, {},
+                                   std::move(slots), {{false}, {}});
+      return result.hasValue();
+    };
+    BatchLayoutPlan base;
+    base.gridAxis = 0;
+    base.projection = &fixture->projection();
+    base.shape = access.shape;
+    base.localAxes = {0};
+    base.tileExtent = 2;
+    base.targetShape = {4, 4};
+    base.action = BatchLayoutPlan::MemoryView;
+    base.elementStride = owner->constant(4);
+    base.linearMemoryView = true;
+    check(accepts(base), "valid leading view");
+    auto invalid = base;
+    invalid.targetShape[1] = 7;
+    check(!accepts(invalid), "cannot change the trailing dimension");
+    invalid = base;
+    invalid.elementStride = facts->projection().constant(4);
+    check(!accepts(invalid), "stride must belong to the plan");
+    invalid = base;
+    invalid.tileExtent = 3;
+    invalid.targetShape[0] = 6;
+    check(!accepts(invalid), "tile must be the fused source extent");
+    invalid = base;
+    invalid.targetShape = {4};
+    invalid.localAxes = {0, 0};
+    check(!accepts(invalid), "axes must not repeat");
+    invalid.localAxes = {0, 9};
+    check(!accepts(invalid), "axes must be in range");
+    base.action = BatchLayoutPlan::PointwiseRegion;
+    base.localAxes = {1};
+    base.tileExtent = 4;
+    base.targetShape = {2, 8};
+    check(accepts(base), "valid column view");
+  }
   auto foreign = layouts;
   BatchProjection otherGeneration(&context);
   check(!planFor(Strategy::VectorLanes, 1, 4, loopAxis, {{}, {}}, effects),

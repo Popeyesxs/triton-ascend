@@ -78,7 +78,8 @@ public:
              layout.localAxes.empty() ||
              uint64_t(layout.localAxes.front()) >= layout.targetShape.size() ||
              layout.targetShape[layout.localAxes.front()] !=
-                 __int128(layout.tileExtent) * factor))
+                 __int128(layout.tileExtent) * factor ||
+             (strategy == BatchStrategy::VectorLanes && !layout.validView())))
           return invalid("INVALID_BATCH_LAYOUT_GEOMETRY", id);
       }
       break;

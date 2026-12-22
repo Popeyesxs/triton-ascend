@@ -32,6 +32,32 @@ struct BatchLayoutPlan {
   // just the last dimension. An empty shape leaves the access semantic.
   SmallVector<int64_t, 3> targetShape;
   bool canMaterialize() const { return !targetShape.empty(); }
+  // The lane axis may fold into a leading group, or into the last
+  // dimension of a rank-two pointwise region. Unit extents retain their IDs.
+  bool validView() const {
+    if (localAxes.empty() || !elementStride ||
+        !projection->owns({elementStride, upper}) ||
+        !projection->owns(residualMasks) || localAxes.size() > shape.size() ||
+        !llvm::all_of(maskInductions,
+                      [&](auto iv) { return projection->owns({iv.first}); }))
+      return false;
+    int64_t extent = 1;
+    for (auto [i, axis] : llvm::enumerate(localAxes)) {
+      if (axis != int64_t(i) &&
+          !(shape.size() == 2 && localAxes.size() == 1 && axis == 1))
+        return false;
+      if (shape[axis] <= 0 || extent > tileExtent / shape[axis])
+        return false;
+      extent *= shape[axis];
+    }
+    auto trailing = ArrayRef<int64_t>(shape).drop_front(localAxes.size() - 1);
+    if (targetShape.size() != trailing.size())
+      return false;
+    for (auto [i, n] : llvm::enumerate(trailing))
+      if (n <= 0 || (i != size_t(localAxes.front()) && targetShape[i] != n))
+        return false;
+    return extent == tileExtent;
+  }
   std::optional<unsigned> mappedAxis(unsigned id) const {
     if (!canMaterialize() || id >= shape.size() ||
         llvm::is_contained(localAxes, id))
