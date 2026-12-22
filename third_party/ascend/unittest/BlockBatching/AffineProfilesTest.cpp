@@ -163,7 +163,9 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
          plans[0].geometry->tileExtent == 8);
   assert(plans[0].accessID == 0 && plans[1].accessID == 1 &&
          plans[0].geometry == plans[1].geometry &&
-         plans[0].geometry != plans[8].geometry);
+         plans[1].geometry->firstAccess == 0 &&
+         plans[8].geometry->firstAccess == 8 && !plans[0].elementStride &&
+         !plans[1].elementStride && plans[0].geometry != plans[8].geometry);
   assert(plans[0].geometry->targetShape == SmallVector<int64_t>({16}) &&
          plans[0].geometry->targetShape == plans[1].geometry->targetShape &&
          !plans[0].geometry->mappedAxis(0) &&

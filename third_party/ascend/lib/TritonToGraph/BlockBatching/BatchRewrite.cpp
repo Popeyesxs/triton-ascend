@@ -596,16 +596,13 @@ bool BatchRewrite::acceptPlan(BatchStrategy strategy,
   if (!lanes)
     sourceLayouts.clear();
   // The source location and control context only matter for the chosen axis.
-  DenseMap<const BatchLayoutPlan *, Value> strides;
   for (auto &layout : sourceLayouts) {
     const auto &geometry = *layout.geometry;
-    if (geometry.stride) {
-      auto [it, fresh] = strides.try_emplace(&geometry);
-      if (fresh)
-        it->second =
-            geometry.elements.emit(*geometry.projection, *geometry.stride);
-      layout.elementStride = it->second;
-    }
+    if (geometry.stride)
+      layout.elementStride =
+          geometry.firstAccess == layout.accessID
+              ? geometry.elements.emit(*geometry.projection, *geometry.stride)
+              : sourceLayouts[geometry.firstAccess].elementStride;
     auto *source = workspace.sourceAccesses()[layout.accessID];
     const auto &fact = workspace.facts->access(layout.accessID);
     layout.controlFlowIndependent =

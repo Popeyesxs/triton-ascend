@@ -160,7 +160,7 @@ struct BatchLayoutPlanner::LayoutProof {
     for (const auto &[key, input, coefficient] : address.terms) {
       auto [kind, id, divisor] = key;
       if (key == Key{K::Program, plan.gridAxis, 0} ||
-          (kind == K::Coordinate && llvm::is_contained(plan.localAxes, id)))
+          (kind == K::Coordinate && uint64_t(id) < 32 && (fused & (1u << id))))
         continue;
       auto scaled = coefficient.divide(fact.bytes);
       if (!scaled) {
@@ -316,6 +316,7 @@ SmallVector<BatchAccessLayout, 0> BatchLayoutPlanner::plan(int axis,
     }
     auto plan = std::make_shared<BatchLayoutPlan>();
     plan->projection = &ir;
+    plan->firstAccess = input.first;
     plan->gridAxis = axis;
     plan->shape = input.fact.shape;
     plan->reason =

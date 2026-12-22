@@ -16,6 +16,7 @@ struct BatchLayoutPlan {
   Action action = Keep;
   BatchProjection *projection = nullptr;
   int gridAxis = -1;
+  unsigned firstAccess = 0; // First source slot with this geometry.
   SmallVector<int64_t> localAxes, shape;
   int64_t tileExtent = 0, origin = 0;
   // Only a selected view needs SSA for the origin and residual weights.
