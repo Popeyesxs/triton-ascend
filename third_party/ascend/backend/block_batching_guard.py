@@ -362,7 +362,7 @@ class ByteDomain(_Expressions):
                 checked(lower.offset, lower.offset + (count - 1) * stride + step, bits)
             self.loop_axes[identity] = (len(full), lower.offset, stride, bits)
             full.append(count)
-        self.loop_counts = full[3 + len(self.shape):]
+        self.loop_counts = tuple(full[-len(loops):]) if loops else ()
         # The split scan follows the loop proof. Only its static inputs survive a launch.
         if cached is None:
             splits = self._scan_splits(access, loops, projected)
