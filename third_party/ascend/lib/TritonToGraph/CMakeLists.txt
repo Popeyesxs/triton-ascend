@@ -1,5 +1,6 @@
 add_triton_library(TritonToGraph
   AliasAnalysis.cpp
+  BlockValueBuilder.cpp
   ControlFlowGraph.cpp
   ControlFlowGraphBuilder.cpp
   DataflowGraph.cpp
