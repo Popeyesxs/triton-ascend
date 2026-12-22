@@ -5,7 +5,6 @@
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/IR/Verifier.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "llvm/Support/JSON.h"
 namespace mlir::triton::cfg {
 static constexpr llvm::StringLiteral effectID = "__vv_effect_id";
 static bool matchesBatchMemoryPolicy(Operation *op,
@@ -35,12 +34,7 @@ std::string BatchRewrite::computationJSON(bool mapped) const {
   std::string result;
   llvm::raw_string_ostream out(result);
   llvm::json::OStream s(out);
-  auto numbers = [&](StringRef key, const auto &values) {
-    s.attributeArray(key, [&] {
-      for (auto n : values)
-        s.value(n);
-    });
-  };
+  detail::BatchFields writer;
   s.objectBegin();
   s.attributeArray("aggregations", [&] {
     for (auto [id, a] : llvm::enumerate(*aggregations)) {
@@ -48,8 +42,8 @@ std::string BatchRewrite::computationJSON(bool mapped) const {
       s.attribute("arity", a.inputs.size());
       if (a.valid())
         s.attribute("axis_extent", a.type.getDimSize(a.axis));
-      s.attribute("conditional_depth", a.branches);
-      numbers("direct_input_aggregations", a.inputs);
+      writer.fields(s, "conditional_depth", a.branches,
+                    "direct_input_aggregations", a.inputs);
       if (a.valid()) {
         s.attribute("domain", !a.scan ? "original_program_reduction"
                               : hasBatchIndependentScanDomain(a.type, a.axis)
@@ -60,34 +54,24 @@ std::string BatchRewrite::computationJSON(bool mapped) const {
         std::optional<unsigned> axis;
         if (nonUnit(shape[a.axis]))
           axis = llvm::count_if(shape.take_front(a.axis), nonUnit);
-        s.attribute("effective_axis", axis);
-        numbers("effective_shape", llvm::make_filter_range(shape, nonUnit));
+        writer.fields(s, "effective_axis", axis, "effective_shape",
+                      llvm::make_filter_range(shape, nonUnit));
       } else
         s.attribute("domain", "unproven");
-      s.attribute("id", id);
-      s.attribute("kind", a.scan ? "scan" : "reduce");
+      writer.fields(s, "id", id, "kind", a.scan ? "scan" : "reduce");
       if (a.valid())
         s.attribute("lifted_axis",
                     a.axis + (a.targets.empty() || a.targets.front().prefix));
       s.attribute("loop_depth", a.loops);
-      if (!a.targets.empty()) {
-        s.attributeBegin("mapped_operations");
-        s.arrayBegin();
-        for (auto [target, type, prefix] : a.targets) {
-          s.objectBegin();
-          s.attribute("axis", a.axis + prefix);
-          s.attribute("batch_prefix", prefix);
-          s.attribute("id", target);
-          numbers("shape", type.getShape());
-          s.objectEnd();
-        }
-        s.arrayEnd();
-        s.attributeEnd();
-      }
-      if (a.valid()) {
-        s.attribute("original_axis", a.axis);
-        numbers("original_shape", a.type.getShape());
-      }
+      if (!a.targets.empty())
+        s.attributeArray("mapped_operations", [&, &source = a] {
+          for (auto [target, type, prefix] : source.targets)
+            writer.row(s, "axis", source.axis + prefix, "batch_prefix", prefix,
+                       "id", target, "shape", type.getShape());
+        });
+      if (a.valid())
+        writer.fields(s, "original_axis", a.axis, "original_shape",
+                      a.type.getShape());
       s.objectEnd();
     }
   });
