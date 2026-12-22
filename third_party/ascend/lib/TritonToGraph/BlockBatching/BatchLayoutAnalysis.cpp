@@ -14,9 +14,6 @@ using Form = BatchAffineForm;
 using K = BatchInput;
 using Key = BatchAffineForm::Key;
 using Bridge = BatchLayoutPlan::Bridge;
-bool leadingAxes(ArrayRef<int64_t> axes) {
-  return llvm::equal(axes, llvm::seq<int64_t>(0, axes.size()));
-}
 } // namespace
 
 const Form *BatchLayoutPlanner::form(Value v, bool address) {
@@ -131,8 +128,6 @@ struct BatchLayoutPlanner::LayoutProof {
     elements.offset = std::move(*origin);
     plan.elementStride = elements.emit(ir, *stride);
     plan.symbolic = !address.columns.empty();
-    bool leading = leadingAxes(plan.localAxes);
-    bool column = fact.shape.size() == 2 && plan.localAxes.front() == 1;
     // Parameter forms omit zero rows. Only a second grid axis adds a
     // uniform row origin to a rank-one tile.
     bool rowVector = fact.shape.size() == 1 && fact.loopIDs.empty() &&
@@ -140,12 +135,12 @@ struct BatchLayoutPlanner::LayoutProof {
                        auto [kind, id, divisor] = term.key;
                        return kind == K::Program && id != plan.gridAxis;
                      });
-    bool contiguous = (column || rowVector) && stride->is(1);
+    bool contiguous = (plan.column() || rowVector) && stride->is(1);
     auto unsupported = [&]() {
       plan.symbolicBridge = Bridge::Unsupported;
       return "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
     };
-    if (plan.symbolic && !leading && !contiguous)
+    if (plan.symbolic && !plan.leading() && !contiguous)
       return unsupported();
 
     // Keep the full magnitude bound even if some terms preclude a simple view.
@@ -155,7 +150,7 @@ struct BatchLayoutPlanner::LayoutProof {
     __int128 maxCoordinate = (__int128(INT32_MAX) + factor) * plan.tileExtent;
     __int128 magnitude = maxCoordinate * stride->constant +
                          magnitudeOf(elements.offset.constant);
-    bool simple = (leading || column) && fact.shape.size() <= 3;
+    bool simple = (plan.leading() || plan.column()) && fact.shape.size() <= 3;
     // BatchInput order fixes the ABI order, then axis and divisor.
     for (const auto &[key, input, coefficient] : address.terms) {
       auto [kind, id, divisor] = key;
@@ -190,11 +185,8 @@ struct BatchLayoutPlanner::LayoutProof {
       plan.symbolicBridge = Bridge::Proven;
     }
     plan.linearMemoryView = simple;
-    if (simple && canLowerMasks) {
-      plan.targetShape.assign(fact.shape.begin() + (plan.localAxes.size() - 1),
-                              fact.shape.end());
-      plan.targetShape[plan.localAxes.front()] = total;
-    }
+    if (simple && canLowerMasks)
+      plan.targetShape = plan.viewShape(total);
     plan.action = plan.localAxes.front() == 0 && !(rowVector && contiguous)
                       ? BatchLayoutPlan::MemoryView
                       : BatchLayoutPlan::PointwiseRegion;
@@ -247,7 +239,7 @@ struct BatchLayoutPlanner::LayoutProof {
     auto *address = planner.form(input.offset, true);
     // A coupled column tail with an unproved parameterized pitch cannot
     // safely fall back to a full-tile read/select/write.
-    if (!address && !leadingAxes(plan.localAxes) && offsetUses.parameter)
+    if (!address && !plan.leading() && offsetUses.parameter)
       plan.symbolicBridge = Bridge::Unknown;
     if (!address || (offsetUses.splits & bit))
       return "STRIDE_CHAIN_UNPROVEN";

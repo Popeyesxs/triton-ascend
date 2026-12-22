@@ -79,7 +79,10 @@ public:
              uint64_t(layout.localAxes.front()) >= layout.targetShape.size() ||
              layout.targetShape[layout.localAxes.front()] !=
                  __int128(layout.tileExtent) * factor ||
-             (strategy == BatchStrategy::VectorLanes && !layout.validView())))
+             (strategy == BatchStrategy::VectorLanes &&
+              (!layout.ownsProjection() ||
+               layout.targetShape !=
+                   layout.viewShape(layout.tileExtent * factor)))))
           return invalid("INVALID_BATCH_LAYOUT_GEOMETRY", id);
       }
       break;
