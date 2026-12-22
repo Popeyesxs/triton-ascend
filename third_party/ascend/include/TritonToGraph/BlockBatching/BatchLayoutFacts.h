@@ -20,9 +20,9 @@ struct BatchLayoutPlan {
   int64_t tileExtent = 0, origin = 0;
   // Only a selected view needs SSA for the origin and residual weights.
   BatchAffineForm elements;
-  std::optional<BatchCoefficient> stride;
-  // Populated in the single-owner sandbox before publishing the selected plan.
-  mutable Value elementStride;
+  // The affine weight is needed only while proving the layout. The emitted
+  // SSA stride is shared by lowering, diagnostics and the physical guard.
+  Value elementStride;
   enum class Bridge { NotRequired, Proven, Unsupported, Unknown };
   Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;

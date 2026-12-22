@@ -84,7 +84,7 @@ struct ColumnRegion {
       Operation *op = accesses[slot.accessID];
       if (plan.action != BatchLayoutPlan::PointwiseRegion ||
           !plan.canMaterialize() ||
-          (!laneWidth && (!plan.stride || !plan.stride->is(1))) ||
+          (!laneWidth && literal(plan.elementStride) != 1) ||
           !isa_and_nonnull<triton::LoadOp, triton::StoreOp>(op) ||
           op->getBlock() != block)
         return false;
@@ -396,7 +396,7 @@ struct ViewEmitter {
     // Keep the scalar and tensor addptr steps separate. Lower the same values
     // used by the two byte endpoints and all intermediate no-wrap checks.
     Value offset = local;
-    if (!plan.stride->is(1)) {
+    if (literal(plan.elementStride) != 1) {
       base = mul(base, plan.elementStride);
       offset = mul(offset, plan.elementStride);
     }

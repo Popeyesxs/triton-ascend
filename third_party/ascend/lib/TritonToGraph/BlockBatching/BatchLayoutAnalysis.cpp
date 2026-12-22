@@ -123,13 +123,13 @@ struct BatchLayoutPlanner::LayoutProof {
                                 int64_t total) {
     plan.maskClass = BatchLayoutPlan::LinearPrefix;
     auto origin = address.offset.divide(fact.bytes);
-    if (origin)
-      plan.stride = byteStride.divide(fact.bytes);
-    if (!plan.stride)
+    auto stride = byteStride.divide(fact.bytes);
+    if (!origin || !stride)
       return "NON_ELEMENT_ALIGNED_LAYOUT";
     auto &elements = plan.elements;
     elements.columns = address.columns;
     elements.offset = std::move(*origin);
+    plan.elementStride = elements.emit(ir, *stride);
     plan.symbolic = !address.columns.empty();
     bool leading = leadingAxes(plan.localAxes);
     bool column = fact.shape.size() == 2 && plan.localAxes.front() == 1;
@@ -140,7 +140,7 @@ struct BatchLayoutPlanner::LayoutProof {
                        auto [kind, id, divisor] = term.key;
                        return kind == K::Program && id != plan.gridAxis;
                      });
-    bool contiguous = (column || rowVector) && plan.stride->is(1);
+    bool contiguous = (column || rowVector) && stride->is(1);
     auto unsupported = [&]() {
       plan.symbolicBridge = Bridge::Unsupported;
       return "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED";
@@ -153,7 +153,7 @@ struct BatchLayoutPlanner::LayoutProof {
       return n < 0 ? -__int128(n) : __int128(n);
     };
     __int128 maxCoordinate = (__int128(INT32_MAX) + factor) * plan.tileExtent;
-    __int128 magnitude = maxCoordinate * plan.stride->constant +
+    __int128 magnitude = maxCoordinate * stride->constant +
                          magnitudeOf(elements.offset.constant);
     bool simple = (leading || column) && fact.shape.size() <= 3;
     // BatchInput order fixes the ABI order, then axis and divisor.
@@ -176,8 +176,8 @@ struct BatchLayoutPlanner::LayoutProof {
       plan.symbolic |= division;
       magnitude += (__int128(INT32_MAX) + 1) * magnitudeOf(scaled->constant);
       if (kind == K::Induction)
-        plan.loopUnitsMatch &= elements.offset.is(0) &&
-                               (plan.stride->is(1) || *scaled == *plan.stride);
+        plan.loopUnitsMatch &=
+            elements.offset.is(0) && (stride->is(1) || *scaled == *stride);
       elements.terms.push_back({key, input, std::move(*scaled)});
     }
     __int128 maxIndex = maxCoordinate + plan.origin;

@@ -133,7 +133,7 @@ void layoutRow(BatchFields &proof, Stream &s, const BatchAccessLayout &slot,
             "source_location", slot.location, "symbolic_bridge",
             bridges[static_cast<unsigned>(plan.symbolicBridge)],
             "symbolic_layout", plan.symbolic, "symbolic_stride",
-            plan.stride && !plan.stride->parameters.empty(), "tile_extent",
+            plan.elementStride && !literal(plan.elementStride), "tile_extent",
             plan.tileExtent);
 }
 

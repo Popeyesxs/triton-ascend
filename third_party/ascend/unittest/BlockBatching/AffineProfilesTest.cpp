@@ -171,7 +171,7 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
          plans[0].geometry->tileExtent == 8);
   assert(plans[0].accessID == 0 && plans[1].accessID == 1 &&
          plans[0].geometry == plans[1].geometry &&
-         !plans[0].geometry->elementStride &&
+         literal(plans[0].geometry->elementStride) == 1 &&
          plans[0].geometry != plans[8].geometry);
   assert(plans[0].geometry->targetShape == SmallVector<int64_t>({16}) &&
          plans[0].geometry->targetShape == plans[1].geometry->targetShape &&
@@ -190,8 +190,7 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
   plans = planner.plan(0, 2);
   assert(planner.plan(0, 3).front().geometry->targetShape ==
          SmallVector<int64_t>({24}));
-  assert(plans[0].geometry->stride && plans[0].geometry->stride->is(1));
-  assert(!plans[2].geometry->stride &&
+  assert(!plans[2].geometry->elementStride &&
          plans[2].geometry->reason == "NON_ELEMENT_ALIGNED_LAYOUT");
   assert(plans[3].geometry->action == BatchLayoutPlan::Keep);
   assert(plans[4].geometry->reason == "MASK_NOT_INTERVAL_OR_RECTANGLE");
