@@ -14,8 +14,8 @@ inline constexpr unsigned kBatchLayoutPlannerVersion = 3;
 struct BatchLayoutPlan {
   enum Action { Keep, MemoryView, PointwiseRegion };
   Action action = Keep;
-  BatchProjection *projection = nullptr;
   int gridAxis = -1;
+  BatchProjection *projection = nullptr;
   SmallVector<int64_t> localAxes, shape;
   int64_t tileExtent = 0, origin = 0;
   // Only a selected view needs SSA for the origin and residual weights.
@@ -26,6 +26,7 @@ struct BatchLayoutPlan {
   enum class Bridge { NotRequired, Proven, Unsupported, Unknown };
   Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;
+  bool loopUnitsMatch = true;
   bool linearMemoryView = false;
   // Only a leading group can collapse multiple axes. A column view widens
   // just the last dimension. An empty shape leaves the access semantic.
@@ -38,7 +39,6 @@ struct BatchLayoutPlan {
     return id - (shape.size() - targetShape.size());
   }
   SmallVector<std::pair<Value, int64_t>, 0> maskInductions;
-  bool loopUnitsMatch = true;
   SmallVector<Value> residualMasks;
   enum MaskClass { Unknown, Shared, Independent, LinearPrefix };
   MaskClass maskClass = Unknown;
@@ -62,7 +62,7 @@ struct BatchLayoutResult {
     SmallVector<Value, 7> checks;
     Value byteBase, byteOffset;
   };
-  std::shared_ptr<const Projection> projection;
+  const Projection *projection = nullptr;
 };
 } // namespace mlir::triton::cfg
 #endif

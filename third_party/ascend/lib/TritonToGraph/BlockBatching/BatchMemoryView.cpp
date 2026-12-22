@@ -130,6 +130,7 @@ struct ViewEmitter {
   const BatchPlan &batch;
   unsigned originalArgs;
   Value group, iterationLanes;
+  SmallVectorImpl<BatchLayoutResult::Projection> &projections;
   BatchProjection &ir = batch.facts().projection();
   graph::BlockValueBuilder r{function.getContext()};
   Location loc = function.getLoc();
@@ -139,7 +140,7 @@ struct ViewEmitter {
   IRMapping bindings{};
   struct View {
     Value scalar, tensor, mask;
-    std::shared_ptr<const BatchLayoutResult::Projection> proof;
+    const BatchLayoutResult::Projection *proof = nullptr;
   };
   // A view binds a complete geometry. Different views can still share
   // common subexpressions in the same block and physical shape.
@@ -419,13 +420,13 @@ struct ViewEmitter {
     if (!view.scalar || !view.tensor || !mask)
       return function.emitError("invalid projected memory access");
     Value bytes = ir.constant(fact.bytes);
-    auto proof = std::make_shared<BatchLayoutResult::Projection>();
-    proof->checks = {logical, index, endpoint, limit, base, offset};
+    auto &proof = projections.emplace_back();
+    proof.checks = {logical, index, endpoint, limit, base, offset};
     if (moves)
-      proof->checks.push_back(shiftedIndex);
-    proof->byteBase = mul(base, bytes);
-    proof->byteOffset = mul(add(base, offset), bytes);
-    view.proof = std::move(proof);
+      proof.checks.push_back(shiftedIndex);
+    proof.byteBase = mul(base, bytes);
+    proof.byteOffset = mul(add(base, offset), bytes);
+    view.proof = &proof;
     return success();
   }
 
@@ -539,8 +540,11 @@ BatchRewrite::rewriteViews(MutableArrayRef<BatchLayoutResult> results,
     return slot.geometry->linearMemoryView &&
            slot.geometry->action == BatchLayoutPlan::PointwiseRegion;
   });
-  ViewEmitter edit{function, batch, originalArgCount, group,
-                   workspace.iterationLanes};
+  // At most one new proof per slot. Keep every recorded address stable.
+  projections.reserve(projections.size() + plans.size());
+  ViewEmitter edit{
+      function,   batch, originalArgCount, group, workspace.iterationLanes,
+      projections};
   bool closed = columnRegion &&
                 edit.column.proveClosedRegion(plans, accesses, batch.factor());
   // Each access may decline only before its first insertion. A hard failure

@@ -45,6 +45,9 @@ private:
   BatchRewriteWorkspace workspace;
   std::shared_ptr<const BatchPlan> plan;
   SmallVector<BatchAccessLayout, 0> sourceLayouts;
+  // Source locations and roots stay per slot. Views may share a proof
+  // in this sandbox until the guard has been written.
+  SmallVector<BatchLayoutResult::Projection, 2> projections;
   SmallVector<BatchLayoutResult, 0> outcomes;
   BatchEffects pendingEffects;
   struct Aggregation {
