@@ -410,7 +410,9 @@ class ByteDomain(_Expressions):
                 _require(0 <= axis < 3 and 0 < divisor <= I32_MAX, "INVALID_PROGRAM_SPLIT")
                 _require(splits.setdefault(axis, divisor) == divisor, "INCOMPATIBLE_PROGRAM_SPLITS")
                 continue
-            pending.extend(item for item in reversed(node) if isinstance(item, list))
+            for operand in reversed(node):
+                if isinstance(operand, list):
+                    pending.append(operand)
         _require(not pending, "ANALYSIS_BUDGET_EXCEEDED")
         return tuple(sorted(splits.items()))
 
