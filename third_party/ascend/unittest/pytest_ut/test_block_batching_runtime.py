@@ -436,6 +436,36 @@ def _candidate_grid(kind, requested):
                 program_grid_transforms=None if grouped else grid)
 
 
+@pytest.mark.parametrize("workspace", [None, 0, 64])
+def test_vv_rebind_rechecks_published_resources(workspace):
+    reports = importlib.import_module(PACKAGE + '.block_batching_report')
+    md = _candidate_grid("lanes", -1)
+    if workspace is not None:
+        md["workspace_size"] = workspace
+    guard = md["block_batching"]["guard"]
+    guard_module.bind_plan(guard, "input")
+    md.update(block_batching_plan_sha256=guard["plan_fingerprint"],
+              block_batching_binary_sha256=hashlib.sha256(b"code").hexdigest())
+    assert reports.validate_compilation_result(md) is None
+
+    def bind(kernel=b"code", **changes):
+        fields = dict(md, **changes)
+        candidate = SimpleNamespace(metadata=namedtuple("Meta", fields)(**fields), kernel=kernel)
+        return reports.validated_candidate_report(candidate, batching.BatchRequest(2), batching.IMPLEMENTATION_VERSION)
+
+    assert bind()["workspace_bytes"] == (workspace or 0)
+    for mode in (dict(mix_mode="mix"), dict(is_pure_simt=True)):
+        with pytest.raises(worker_module.BatchCompileError, match="UNSUPPORTED_FINAL_EXECUTION_MODE"):
+            bind(**mode)
+    for bad in (-1, False, 1.0):
+        with pytest.raises(worker_module.BatchCompileError, match="INVALID_WORKSPACE_SIZE"):
+            bind(workspace_size=bad)
+    with pytest.raises(worker_module.BatchCompileError, match="CANDIDATE_WORKSPACE_MISMATCH"):
+        bind(workspace_size=0 if workspace is None else workspace + 1)
+    with pytest.raises(worker_module.BatchCompileError, match="CANDIDATE_BINARY_CHANGED"):
+        bind(kernel=b"other", workspace_size=-1)
+
+
 @pytest.mark.parametrize('kind', ['lanes', 'iterations', 'cv'])
 @pytest.mark.parametrize('requested', [-1, 2])
 def test_compiled_grid_matches_request_and_guard(kind, requested):

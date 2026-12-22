@@ -392,13 +392,19 @@ def _validate_cv_backend(metadata):
     _require(type(task) is int and (task == 0 or 1 <= task // 10 <= 4), "CV_INVALID_TASK_TYPE")
 
 
-def validate_compilation_result(metadata):
-    # Reuse the normal launcher's callback/default-zero workspace contract.
-    # Explicit invalid values must not silently become the default.
+def _execution_resources(metadata, cv):
+    # A missing workspace callback differs from an explicit zero.
     workspace = metadata.get("workspace_size", 0)
     _require(_index(workspace), "INVALID_WORKSPACE_SIZE")
+    source = "callback" if "workspace_size" in metadata else "standard_backend_default"
+    supported = not metadata.get("is_pure_simt") and metadata.get("mix_mode") in (("mix", "aic") if cv else ("aiv", ))
+    return workspace, source, supported
+
+
+def validate_compilation_result(metadata):
     cv = _is_cv_report(metadata["block_batching"])
-    if metadata.get("is_pure_simt") or metadata.get("mix_mode") not in (("mix", "aic") if cv else ("aiv", )):
+    workspace, source, supported = _execution_resources(metadata, cv)
+    if not supported:
         return BatchDecline("UNSUPPORTED_FINAL_EXECUTION_MODE", 'npubin')
     _validate_execution(metadata, cv)
     if cv and (decline := _validate_cv_backend(metadata)) is not None:
@@ -411,7 +417,7 @@ def validate_compilation_result(metadata):
         execution_mode_validation="standard_backend_metadata",
         internal_simt="not_inspected",
         workspace_bytes=workspace,
-        workspace_source="callback" if "workspace_size" in metadata else "standard_backend_default",
+        workspace_source=source,
     )
 
 
@@ -437,5 +443,11 @@ def validated_candidate_report(candidate, request, implementation_version):
     guard = report.get("guard", {})
     expected = getattr(metadata, "block_batching_plan_sha256", None)
     _require(validate_plan_binding(guard) and expected == guard.get("plan_fingerprint"), "CANDIDATE_PLAN_CHANGED")
-    _validate_execution(metadata._asdict(), cv)
+    fields = metadata._asdict()
+    if not cv:
+        workspace, source, supported = _execution_resources(fields, False)
+        _require(supported, "UNSUPPORTED_FINAL_EXECUTION_MODE")
+        _require(_matches_int(report, "workspace_bytes", workspace) and report.get("workspace_source") == source,
+                 "CANDIDATE_WORKSPACE_MISMATCH")
+    _validate_execution(fields, cv)
     return dict(report)
