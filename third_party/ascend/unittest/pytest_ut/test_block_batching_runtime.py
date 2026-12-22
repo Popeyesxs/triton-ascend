@@ -454,6 +454,13 @@ def test_vv_rebind_rechecks_published_resources(workspace):
         return reports.validated_candidate_report(candidate, batching.BatchRequest(2), batching.IMPLEMENTATION_VERSION)
 
     assert bind()["workspace_bytes"] == (workspace or 0)
+    for bad in (True, None, float(batching.IMPLEMENTATION_VERSION)):
+        changed = dict(md["block_batching"], implementation_version=bad)
+        with pytest.raises(worker_module.BatchCompileError, match="CANDIDATE_LAYOUT_MISMATCH"):
+            bind(block_batching=changed)
+        opt = SimpleNamespace(block_batching_implementation=batching.IMPLEMENTATION_VERSION)
+        with pytest.raises(worker_module.BatchCompileError, match="REWRITER_IMPLEMENTATION_MISMATCH"):
+            reports.admit_batch_rewrite(changed, opt, "auto", "input")
     for mode in (dict(mix_mode="mix"), dict(is_pure_simt=True)):
         with pytest.raises(worker_module.BatchCompileError, match="UNSUPPORTED_FINAL_EXECUTION_MODE"):
             bind(**mode)

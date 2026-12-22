@@ -55,9 +55,15 @@ def admit_batch_rewrite(report, opt, layout_policy, batch_source):
         return BatchDecline("ANALYSIS_BUDGET_EXCEEDED", "ttir")
 
 
+def _matches_implementation(report, version):
+    if _is_cv_report(report):
+        return report.get("implementation_version") == version
+    return _matches_int(report, "implementation_version", version)
+
+
 def _admit_batch_rewrite(report, opt, layout_policy, batch_source):
     import json
-    if report.get("implementation_version") != opt.block_batching_implementation:
+    if not _matches_implementation(report, opt.block_batching_implementation):
         raise BatchCompileError("REWRITER_IMPLEMENTATION_MISMATCH", stage="ttir")
     if report["compile_status"] == "REWRITTEN" and not _matches_int(report, "lane_width", opt.block_batching_factor):
         raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", stage="ttir")
@@ -434,7 +440,7 @@ def validated_candidate_report(candidate, request, implementation_version):
     _require((cv or report.get("cv_mode") == "disabled") and report.get("compile_status") == "COMPILED_GUARDED"
              and report.get("validation_policy") == (CV_VALIDATION_POLICY if cv else VALIDATION_POLICY),
              "CANDIDATE_VALIDATION_MISSING")
-    _require(report.get("implementation_version") == implementation_version
+    _require(_matches_implementation(report, implementation_version)
              and report.get("lane_width") == request.factor and report.get("requested_axis") == request.axis,
              "CANDIDATE_LAYOUT_MISMATCH")
     _require(not cv or report.get("tail_policy") == "full_groups_only", "CV_CONTRACT_MISMATCH")
