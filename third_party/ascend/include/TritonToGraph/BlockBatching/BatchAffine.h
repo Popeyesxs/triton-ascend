@@ -49,8 +49,8 @@ struct BatchAffineForm {
   enum class Profile { Integer, Parameter, Coordinates };
   static std::optional<BatchAffineForm>
   project(const BatchProjection &ir, Value e, unsigned &budget,
-          ArrayRef<BatchInput::Kind> leaves, Profile profile, unsigned rank = 0,
-          const DenseMap<Value, int64_t> *origins = nullptr);
+          ArrayRef<BatchInput::Kind> leaves, Profile profile,
+          unsigned rank = 0);
 };
 } // namespace mlir::triton::cfg
 #endif

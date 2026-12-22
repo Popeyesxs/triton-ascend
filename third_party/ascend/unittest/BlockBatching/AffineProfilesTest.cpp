@@ -13,17 +13,25 @@ using K = BatchInput;
 namespace arith = mlir::arith;
 using Profile = BatchAffineForm::Profile;
 
-static void checkCoefficients(BatchProjection &ir) {
+static void checkCoefficients(const std::shared_ptr<BatchProjection> &storage) {
+  auto &ir = *storage;
   auto iv = ir.input(K::Induction, 3);
-  mlir::DenseMap<Value, int64_t> origins{{iv, -3}};
+  BatchLoopFact loop{3,
+                     32,
+                     ir.constant(-3, 32),
+                     ir.constant(9, 32),
+                     ir.constant(1, 32),
+                     false,
+                     storage};
+  Value shifted = normalizeBatchAccessOnLogicalAxis(iv, loop);
   unsigned budget = 3;
-  auto mapped = BatchAffineForm::project(ir, iv, budget, kAddressLeaves,
-                                         Profile::Parameter, 0, &origins);
+  auto mapped = BatchAffineForm::project(ir, shifted, budget, kAddressLeaves,
+                                         Profile::Parameter);
   assert(mapped && mapped->offset.is(-3) && !budget);
   assert(mapped->lookup({K::Induction, 3, 0}).is(1));
   budget = 2;
-  assert(!BatchAffineForm::project(ir, iv, budget, kAddressLeaves,
-                                   Profile::Parameter, 0, &origins));
+  assert(!BatchAffineForm::project(ir, shifted, budget, kAddressLeaves,
+                                   Profile::Parameter));
   auto arg = ir.input(K::Argument, 7, 32);
   BatchAffineForm form;
   form.columns.emplace_back(0, arg);
@@ -254,7 +262,7 @@ int main() {
   auto &ir = *storage;
   checkLoopArithmetic(storage);
   checkSharedGeometry(storage);
-  checkCoefficients(ir);
+  checkCoefficients(storage);
   checkLoopDistributions(storage);
   auto value = [&](int64_t n) { return ir.constant(n, 64); };
   assert(ir.constant(1, 1) == ir.constant(-1, 1));

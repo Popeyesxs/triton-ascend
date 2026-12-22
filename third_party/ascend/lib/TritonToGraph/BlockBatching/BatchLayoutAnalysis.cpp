@@ -24,7 +24,7 @@ const Form *BatchLayoutPlanner::form(Value v, bool address) {
   if (fresh) {
     unsigned budget = address ? 512 : 256;
     it->second = address ? Form::project(ir, v, budget, kAddressLeaves,
-                                         Form::Profile::Parameter, 0, &origins)
+                                         Form::Profile::Parameter)
                          : Form::project(ir, v, budget, kBatchLoopLeaves,
                                          Form::Profile::Integer);
   }
@@ -277,23 +277,13 @@ BatchLayoutPlanner::BatchLayoutPlanner(const BatchFacts &facts)
   using Geometry =
       std::tuple<Value, Value, ArrayRef<int64_t>, unsigned, ArrayRef<unsigned>>;
   DenseMap<Geometry, unsigned> first;
-  // Constant translations cannot change program or split provenance.
-  // Keep the explicit SSA path for moving masks and dynamic loop bounds.
+  // The mask and offset use the same SCF induction variables and origins.
   IRMapping logical;
-  for (const auto &loop : facts.loops()) {
-    auto start = literal(loop.lower);
-    if (!start || !loop.bits) {
-      origins.clear();
-      break;
-    }
-    origins[ir.input(K::Induction, loop.id, loop.bits)] = *start;
-  }
   for (const auto &fact : facts.accesses()) {
-    if (fact.mask || origins.empty())
+    if (ir.uses(fact.mask).induction || ir.uses(fact.byteOffset).induction)
       for (unsigned id : llvm::reverse(fact.loopIDs))
         bindBatchLogicalAxis(*facts.findLoop(id), logical);
-    Value offset =
-        origins.empty() ? ir.remap(fact.byteOffset, logical) : fact.byteOffset;
+    Value offset = ir.remap(fact.byteOffset, logical);
     Value mask = ir.remap(fact.mask, logical);
     auto [entry, fresh] = clauses.try_emplace(mask);
     if (fresh)

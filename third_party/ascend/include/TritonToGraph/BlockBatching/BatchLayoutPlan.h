@@ -16,7 +16,6 @@ class BatchLayoutPlanner {
     unsigned first;
   };
   BatchProjection &ir;
-  DenseMap<Value, int64_t> origins;
   SmallVector<Input, 0> inputs;
   DenseMap<Value, SmallVector<Value>> clauses;
   // Per planner, keyed by the full projection, widths and range provenance.
