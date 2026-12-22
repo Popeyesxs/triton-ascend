@@ -325,7 +325,8 @@ class ByteDomain(_Expressions):
 
     @staticmethod
     def bits(value):
-        _require(type(value) is int and value in (1, 32, 64), "INVALID_INDEX_WIDTH")
+        if type(value) is not int or value not in (1, 32, 64):
+            raise GuardFailure("INVALID_INDEX_WIDTH")
         return value
 
     def __init__(self, arguments, grid, access, bounds=None, *, projected=False):
@@ -396,13 +397,19 @@ class ByteDomain(_Expressions):
             self.memo = arguments.proofs.setdefault(domain, self.memo)
 
     def _scan_splits(self, access, loops, projected):
+        checks = access.get("pointer_checks", ())
+        if isinstance(self.arguments, _BoundArguments) and isinstance(checks, (list, tuple)):
+            roots = 2 + len(checks) + 3 * len(loops)
+            if projected:
+                roots += len(access["positive"]) + len(access["checks"])
+            if roots <= self.arguments.schema.free_roots:
+                return ()
         pending = [access.get("offset"), access.get("mask")]
         if projected:
             pending.extend(access["positive"] + access["checks"])
-        pending.extend(access.get("pointer_checks", ()))
-        pending.extend(loop[k] for loop in loops for k in ("lower", "upper", "step"))
-        if isinstance(self.arguments, _BoundArguments) and len(pending) <= self.arguments.schema.free_roots:
-            return ()
+        pending.extend(checks)
+        if loops:
+            pending.extend(loop[k] for loop in loops for k in ("lower", "upper", "step"))
         pending.reverse()
         splits = {}
         for _ in range(_MAX_NODES):
@@ -417,7 +424,9 @@ class ByteDomain(_Expressions):
                 _require(0 <= axis < 3 and 0 < divisor <= I32_MAX, "INVALID_PROGRAM_SPLIT")
                 _require(splits.setdefault(axis, divisor) == divisor, "INCOMPATIBLE_PROGRAM_SPLITS")
                 continue
-            pending.extend(operand for operand in reversed(node) if isinstance(operand, list))
+            for operand in reversed(node):
+                if isinstance(operand, list):
+                    pending.append(operand)
         _require(not pending, "ANALYSIS_BUDGET_EXCEEDED")
         return tuple(sorted(splits.items()))
 
@@ -460,9 +469,11 @@ class ByteDomain(_Expressions):
             for root in roots:
                 hit = self.memo.get(id(root))
                 if hit and self.budget >= hit[2] and _same_expression(node, root):
-                    node = root
+                    self.budget -= hit[2]
+                    steps.append(hit[1])
                     break
-            steps.append(self.expression(node))
+            else:
+                steps.append(self.expression(node))
         self.validate()
         pointer = _pointer(pointer)
         for step in steps:
