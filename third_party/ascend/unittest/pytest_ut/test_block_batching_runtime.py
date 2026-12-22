@@ -1352,7 +1352,8 @@ def test_bound_schema_reuses_only_validated_slots(monkeypatch):
 @pytest.mark.parametrize("change", ["missing", "empty", "duplicate", "axis", "boolean_id", "legacy", "float",
                                     "rewritten", "no_check", "extra_check", "wrong_check", "no_schedule",
                                     "suppressed", "keep", "root", "bytes", "loops", "bridge", "scope", "form",
-                                    "original_shape", "axes", "physical_shape", "boolean_extent"])
+                                    "original_shape", "axes", "physical_shape", "boolean_extent", "tile", "stride",
+                                    "positive", "stride_type", "source_width", "missing_stride"])
 def test_native_layout_covers_exactly_the_guarded_accesses(change):
     reports = importlib.import_module(PACKAGE + '.block_batching_report')
     report = _candidate_grid('lanes', 2)['block_batching']
@@ -1370,7 +1371,23 @@ def test_native_layout_covers_exactly_the_guarded_accesses(change):
     sources = [dict(root=i, bytes=4, shape=[4], loops=[], device_address=False) for i in range(2)]
     report['guard'].update(accesses=sources, layout_checks=checks)
     assert reports.vv_layout_refusal(report, current=True) is None
-    if change == "missing":
+    report.update(compile_status="REWRITTEN")
+    rows[1].update(element_stride=["extsi", 64, ["arg", 4, 32]], tile_extent=4)
+    checks[0]["positive"] = [["extsi", 64, ["arg", 4, 32]]]
+    assert reports.vv_layout_refusal(report, current=True) is None
+    if change == "tile":
+        rows[1]["tile_extent"] = 321
+    elif change == "stride":
+        rows[1]["element_stride"] = one
+    elif change == "positive":
+        checks[0]["positive"] = [one]
+    elif change == "stride_type":
+        checks[0]["positive"][0][2][1] = 4.0
+    elif change == "source_width":
+        sources[1]["bytes"] = 4.0
+    elif change == "missing_stride":
+        rows[1].pop("element_stride")
+    elif change == "missing":
         rows.pop()
     elif change == "empty":
         rows.clear()

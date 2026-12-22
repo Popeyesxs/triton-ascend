@@ -151,7 +151,14 @@ def _layout_policy(report, current=False):
                                 or (len(shape) == 2 and _same_expression(axes, [1])))):
                     return False, mismatch
                 target = shape[len(axes) - 1:]
-                target[axes[0]] = prod(shape[j] for j in axes) * report["lane_width"]
+                tile = prod(shape[j] for j in axes)
+                target[axes[0]] = tile * report["lane_width"]
+                # Standalone v3 proofs need not carry native layout diagnostics.
+                if report.get("compile_status") == "REWRITTEN" and (
+                        not _matches_int(a, "tile_extent", tile)
+                        or not _same_expression(a["element_stride"], check["positive"][0])
+                        or not _matches_int(guard["accesses"][i], "bytes", check["bytes"])):
+                    return False, mismatch
                 if ((a.get("action"), a.get("bridge")) not in (("MemoryView", "ordered_view"),
                                                                ("PointwiseRegion", "direct_pointwise"))
                         or a.get("proof_scope") != "original_and_layout_runtime_guard"
