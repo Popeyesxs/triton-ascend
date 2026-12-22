@@ -360,10 +360,12 @@ struct AccessAnalysis {
     unsigned zeros = 0;
     if (isa<arith::MulIOp>(op))
       zeros = std::min(64u, child(0) + child(1));
-    else if (isa<arith::AddIOp, arith::SubIOp>(op))
-      zeros = std::min(child(0), child(1));
-    else if (isa<triton::SplatOp, arith::ExtSIOp, arith::ExtUIOp,
-                 arith::TruncIOp>(op))
+    else if (isa<arith::AddIOp, arith::SubIOp>(op)) {
+      zeros = child(0);
+      if (zeros)
+        zeros = std::min(zeros, child(1));
+    } else if (isa<triton::SplatOp, arith::ExtSIOp, arith::ExtUIOp,
+                   arith::TruncIOp>(op))
       zeros = std::min(bits(v), child(0));
     return alignment.try_emplace(key, zeros).first->second;
   }
@@ -394,15 +396,18 @@ struct AccessAnalysis {
         unsigned bytes = depth <= 32 ? batchElementBytes(ptr.getSrc()) : 0;
         return {{ptr.getSrc(), {}, bytes >= 2 ? bytes : 0}, std::move(proof)};
       }
-      if (axes || isa<triton::SplatOp>(op)) {
-        auto mapped = sourceAxes(op, projection);
-        if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op) &&
-            bits(op->getOperand(0)) == 64)
-          mapped = projection;
+      // Only splat preserves the original byte steps. Other shape
+      // changes may still have a legal projected address for the guard.
+      if (auto splat = dyn_cast<triton::SplatOp>(op))
+        return self(self, splat.getSrc(), {}, depth + 1);
+      if (axes) {
+        auto mapped = isa<arith::IndexCastOp, arith::IndexCastUIOp>(op) &&
+                              bits(op->getOperand(0)) == 64
+                          ? std::optional<Axes>(projection)
+                          : sourceAxes(op, projection);
         if (mapped) {
           auto path = self(self, op->getOperand(0), *mapped, depth + 1);
-          if (!isa<triton::SplatOp>(op))
-            path.bytes = 0;
+          path.bytes = 0;
           return path;
         }
       }
@@ -435,14 +440,19 @@ struct AccessAnalysis {
       auto &path = lhs.base ? lhs : rhs;
       if (axes)
         path.proof.shift(ir, evaluate(delta, projection), subtract);
-      if (path.bytes && byteZeros(delta) < llvm::Log2_32(path.bytes))
-        path.bytes = 0;
       path.byteOffsets.emplace_back(delta, subtract);
       return std::move(path);
     };
     auto path = visit(visit, address, axes ? *axes : Axes{}, 0);
     Pointer result = std::move(path.proof);
-    workspace.integerAddresses[address] = std::move(path);
+    auto &original = workspace.integerAddresses[address];
+    if (!original.base && path.base && reason.empty()) {
+      if (path.bytes && llvm::any_of(path.byteOffsets, [&](const auto &step) {
+            return byteZeros(step.first) < llvm::Log2_32(path.bytes);
+          }))
+        path.bytes = 0;
+      original = std::move(path);
+    }
     return result;
   }
   E readMask(Operation *op, const Axes &axes, unsigned depth) {
