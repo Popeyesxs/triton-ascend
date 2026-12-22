@@ -13,7 +13,6 @@
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/TypeUtilities.h"
-#include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -719,10 +718,6 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
     return module.emitError(
                "block batching generated an invalid grid contract"),
            failure();
-  // Views inspect the lifted IR before editing it. For semantic-only lanes
-  // the finalizer verifies this same generation after consuming its markers.
-  if (!request.semanticOnly && failed(verify(module)))
-    return module.emitError("block batching generated invalid TTIR"), failure();
   if (failed(verifyEmission(maskedBatch, group)))
     return failure();
   workspace.invalidateGenerated();

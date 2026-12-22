@@ -19,8 +19,7 @@ struct BatchLayoutPlan {
   BatchProjection *projection = nullptr;
   SmallVector<int64_t> localAxes, shape;
   int64_t tileExtent = 0, origin = 0;
-  // The two addptr operands are the same values used by the byte proof.
-  Value elementStride, scalarOffset, tensorOffset;
+  Value elementStride;
   enum class Bridge { NotRequired, Proven, Unsupported, Unknown };
   Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;
@@ -54,9 +53,8 @@ struct BatchLayoutPlan {
     return result;
   }
   bool ownsProjection() const {
-    return elementStride &&
-           projection->owns({elementStride, upper, scalarOffset, tensorOffset,
-                             logical, shifted, local}) &&
+    return elementStride && projection->owns({elementStride, upper}) &&
+           projection->owns(addressTerms) && projection->owns(maskTerms) &&
            projection->owns(residualMasks);
   }
   std::optional<unsigned> mappedAxis(unsigned id) const {
@@ -65,7 +63,10 @@ struct BatchLayoutPlan {
       return {};
     return id - (shape.size() - targetShape.size());
   }
-  Value logical, shifted, local;
+  // Non-fused additive terms in checked order. The selected access supplies
+  // the actual program and lane coordinates, shared by both byte endpoints.
+  SmallVector<Value, 2> addressTerms;
+  SmallVector<Value, 0> maskTerms;
   SmallVector<Value> residualMasks;
   enum MaskClass { Unknown, Shared, Independent, LinearPrefix };
   MaskClass maskClass = Unknown;

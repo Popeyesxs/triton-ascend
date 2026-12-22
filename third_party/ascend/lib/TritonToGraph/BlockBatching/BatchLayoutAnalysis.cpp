@@ -163,41 +163,21 @@ struct BatchLayoutPlanner::LayoutProof {
     bool simple = (plan.leading() || plan.column()) && fact.shape.size() <= 3;
     if (simple && canLowerMasks)
       plan.targetShape = plan.viewShape(total);
-    auto &base = plan.scalarOffset;
-    auto &offset = plan.tensorOffset;
     auto scale = [&](Value v, const BatchCoefficient &weight) {
       return weight.is(1)
                  ? v
                  : ir.combine<arith::MulIOp>(v, address.emit(ir, weight));
     };
-    if (emit && plan.canMaterialize()) {
-      base = ir.combine<arith::MulIOp>(ir.input(K::Program, plan.gridAxis),
-                                       ir.constant(total));
-      plan.local = offset =
-          ir.input(K::Coordinate, plan.localAxes.front(), 32, total);
-      plan.logical =
-          plan.origin
-              ? ir.combine<arith::AddIOp>(base, ir.constant(plan.origin))
-              : base;
-      // A moving mask uses the same widened IVs, independently of the pointer.
-      plan.shifted = plan.logical;
-      if (!fact.loopIDs.empty())
-        for (const auto &[key, input, weight] : direction.terms) {
-          auto [kind, id, extent] = key;
-          if (kind == K::Induction && weight.constant) {
-            Value iv =
-                batchViewInduction(*planner.source.findLoop(id), logical);
-            plan.shifted =
-                ir.combine<arith::AddIOp>(plan.shifted, scale(iv, weight));
-          }
+    bool physical = emit && plan.canMaterialize();
+    if (physical && !origin->is(0))
+      plan.addressTerms.push_back(address.emit(ir, *origin));
+    if (physical && !fact.loopIDs.empty())
+      for (const auto &[key, input, weight] : direction.terms)
+        if (std::get<0>(key) == K::Induction && weight.constant) {
+          auto &loop = *planner.source.findLoop(std::get<1>(key));
+          plan.maskTerms.push_back(
+              scale(batchViewInduction(loop, logical), weight));
         }
-      if (!stride->is(1)) {
-        base = ir.combine<arith::MulIOp>(base, plan.elementStride);
-        offset = ir.combine<arith::MulIOp>(offset, plan.elementStride);
-      }
-      if (!origin->is(0))
-        base = ir.combine<arith::AddIOp>(base, address.emit(ir, *origin));
-    }
     // BatchInput order fixes the ABI order, then axis and divisor.
     for (const auto &[key, input, coefficient] : address.terms) {
       auto [kind, id, divisor] = key;
@@ -220,7 +200,7 @@ struct BatchLayoutPlanner::LayoutProof {
       if (kind == K::Induction)
         plan.loopUnitsMatch &=
             origin->is(0) && (stride->is(1) || *scaled == *stride);
-      if (!base || !simple)
+      if (!physical || !simple)
         continue;
       Value v = input;
       if (kind == K::Coordinate) {
@@ -230,8 +210,7 @@ struct BatchLayoutPlanner::LayoutProof {
         v = ir.input(kind, *dim, 32, plan.targetShape[*dim]);
       } else if (kind == K::Induction)
         v = batchViewInduction(*planner.source.findLoop(id), logical);
-      Value &part = kind == K::Coordinate ? offset : base;
-      part = ir.combine<arith::AddIOp>(part, scale(v, *scaled));
+      plan.addressTerms.push_back(scale(v, *scaled));
     }
     __int128 maxIndex = maxCoordinate + plan.origin;
     if ((!plan.symbolic && magnitude * fact.bytes > INT64_MAX) ||

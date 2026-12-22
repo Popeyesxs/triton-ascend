@@ -179,10 +179,12 @@ static void checkSharedGeometry(std::shared_ptr<BatchProjection> storage) {
          !plans[0].geometry->mappedAxis(1) &&
          !plans[0].geometry->mappedAxis(2) &&
          !plans[2].geometry->canMaterialize());
-  assert(plans[0].geometry->scalarOffset && plans[0].geometry->tensorOffset);
+  // A direct view needs no extra arithmetic to be kept by the planner.
+  assert(plans[0].geometry->addressTerms.empty() &&
+         plans[0].geometry->maskTerms.empty());
   auto semantic = planner.plan(0, 2, false);
-  assert(!semantic[0].geometry->scalarOffset &&
-         !semantic[0].geometry->tensorOffset &&
+  assert(semantic[0].geometry->addressTerms.empty() &&
+         semantic[0].geometry->maskTerms.empty() &&
          semantic[0].geometry->targetShape == plans[0].geometry->targetShape);
   BatchEffects effects;
   effects.invariantLoads.assign(plans.size(), false);

@@ -2,6 +2,7 @@
 #include "BatchRewrite.h"
 #include "TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Verifier.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/Support/FormatVariadic.h"
 #include <limits>
@@ -47,6 +48,11 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch, Value group) {
                      llvm::any_of(plan->layouts(), [](const auto &slot) {
                        return slot.geometry->action != BatchLayoutPlan::Keep;
                      });
+  // Views inspect the lifted generation before editing it. Semantic
+  // lanes have only one generation, verified at final publication.
+  if ((views || (request.cv && !request.semanticOnly)) &&
+      failed(verify(module)))
+    return module.emitError("block batching generated invalid TTIR"), failure();
   const auto &facts = plan->facts();
   SmallVector<unsigned> counts(request.cv ? 0 : facts.accesses().size());
   SmallVector<Operation *, 8> observed;

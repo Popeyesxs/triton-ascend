@@ -340,14 +340,20 @@ struct ViewEmitter {
     auto origin = [&](Value v) {
       return plan.origin ? add(v, ir.constant(plan.origin)) : v;
     };
-    lowered.scalars.map(ir.input(K::Program, axis), group);
-    Value local = plan.local, logical = plan.logical;
+    Value pid = ir.input(K::Program, axis);
+    lowered.scalars.map(pid, group);
+    int64_t count = targetShape[fusedTarget];
+    Value base = mul(pid, ir.constant(count));
+    Value local = ir.input(K::Coordinate, fusedTarget, 32, count);
+    Value logical = origin(base), shifted = logical;
+    for (Value step : plan.maskTerms)
+      shifted = add(shifted, step);
     Value endpoint =
         origin(mul(ir.input(K::Grid, axis), ir.constant(plan.tileExtent)));
     Value limit = ir.combine<arith::MinSIOp>(plan.upper, endpoint);
     Value index = add(logical, local);
-    bool moves = plan.shifted != logical;
-    Value shiftedIndex = moves ? add(plan.shifted, local) : index;
+    bool moves = !plan.maskTerms.empty();
+    Value shiftedIndex = moves ? add(shifted, local) : index;
     // Keep flat comparisons separate from the broadcast pointer arithmetic.
     auto bound = [&](Value position, Value end) -> Value {
       auto cmp = ir.make<arith::CmpIOp>(arith::CmpIPredicate::slt, position,
@@ -383,8 +389,15 @@ struct ViewEmitter {
                     fusedTarget));
     }
 
-    Value base = plan.scalarOffset;
-    Value offset = plan.tensorOffset;
+    Value offset = local;
+    if (literal(plan.elementStride) != 1) {
+      base = mul(base, plan.elementStride);
+      offset = mul(offset, plan.elementStride);
+    }
+    for (Value step : plan.addressTerms) {
+      Value &part = ir.uses(step).coordinates ? offset : base;
+      part = add(part, step);
+    }
     view.scalar = lower(base);
     view.tensor = lower(offset);
     view.mask = mask;
