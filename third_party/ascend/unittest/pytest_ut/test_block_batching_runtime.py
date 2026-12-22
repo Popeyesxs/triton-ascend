@@ -1274,7 +1274,8 @@ def test_bound_schema_reuses_only_validated_slots(monkeypatch):
 
 
 @pytest.mark.parametrize("change", ["missing", "empty", "duplicate", "axis", "boolean_id", "legacy", "float",
-                                    "rewritten", "no_check", "extra_check", "wrong_check", "no_schedule"])
+                                    "rewritten", "no_check", "extra_check", "wrong_check", "no_schedule",
+                                    "suppressed", "keep", "root", "bytes", "loops", "bridge", "scope", "form"])
 def test_native_layout_covers_exactly_the_guarded_accesses(change):
     reports = importlib.import_module(PACKAGE + '.block_batching_report')
     report = _candidate_grid('lanes', 2)['block_batching']
@@ -1282,9 +1283,15 @@ def test_native_layout_covers_exactly_the_guarded_accesses(change):
     rows = report['layout']['accesses']
     for i in range(2):
         rows.append(dict(access_id=i, rewritten=i == 1, selected_grid_axis=2, original_shape=[4],
-                         symbolic_bridge="not_required"))
-    checks = [dict(access_id=1)]
-    report['guard'].update(accesses=[{}, {}], layout_checks=checks)
+                         symbolic_bridge="not_required", action="MemoryView", requires_layout_guard=True,
+                         bridge="ordered_view" if i else "not_applied",
+                         proof_scope="original_and_layout_runtime_guard" if i else "existing_guard_no_wrap",
+                         expected_memory_form="strided_block_candidate" if i else "semantic"))
+    one = ['const', 1, 64]
+    checks = [dict(access_id=1, version=1, axis=2, factor=2, root=1, bytes=4, shape=[8], loops=[],
+                   positive=[one], checks=[one], pointer_checks=[one, one])]
+    sources = [dict(root=i, bytes=4, loops=[], device_address=False) for i in range(2)]
+    report['guard'].update(accesses=sources, layout_checks=checks)
     assert reports.vv_layout_refusal(report, current=True) is None
     if change == "missing":
         rows.pop()
@@ -1300,8 +1307,16 @@ def test_native_layout_covers_exactly_the_guarded_accesses(change):
         report['layout']['planner_version'] = 2 if change == "legacy" else 3.0
     elif change == "rewritten":
         rows[1]['rewritten'] = 1
-    elif change == "no_check":
+    elif change in ("no_check", "suppressed"):
         checks.clear()
+        if change == "suppressed":
+            rows[1]['rewritten'] = False
+    elif change in ("root", "bytes", "loops"):
+        checks[0][change] = {"root": 0, "bytes": 8, "loops": [{}]}[change]
+    elif change == "keep":
+        rows[1]["action"] = "Keep"
+    elif change in ("bridge", "scope", "form"):
+        rows[0][{"bridge": "bridge", "scope": "proof_scope", "form": "expected_memory_form"}[change]] = "bad"
     elif change == "extra_check":
         checks.append(dict(access_id=1))
     elif change == "wrong_check":

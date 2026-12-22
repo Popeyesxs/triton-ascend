@@ -6,8 +6,8 @@ follow successful compilation and verification of the output binary.
 UB numbers are optional diagnostics, not another resource admission gate.
 """
 from .block_batching import _is_cv_report
-from .block_batching_guard import (_index, _matches_int, _same_expression, _valid_request, _valid_shape,
-                                   cv_reduction_axes, validate_plan_binding)
+from .block_batching_guard import (GuardFailure, _index, _layout_proofs, _matches_int, _same_expression,
+                                   _valid_request, _valid_shape, cv_reduction_axes, validate_plan_binding)
 from .block_batching_worker import BatchCompileError, BatchDecline
 
 VALIDATION_POLICY = "ta_only_v1"
@@ -109,12 +109,13 @@ def _skip_vv_checks(report):
 def _layout_policy(report, current=False):
     """Classify source rows once per observation of the mutable public report."""
     layout, guard = report.get("layout", {}), report.get("guard", {})
-    accesses, checks = layout.get("accesses", []), guard.get("layout_checks", [])
+    accesses = layout.get("accesses", [])
     mismatch = "CANDIDATE_LAYOUT_MISMATCH"
     if current:
         grouped = report.get("vv_lowering") == "sequential_iterations_v1"
+        checks = _layout_proofs(guard, report["lane_width"])
         if (not _matches_int(layout, "planner_version", 3) or not isinstance(layout.get("accesses"), list)
-                or not isinstance(checks, list) or grouped != ("loop_schedule" in guard)
+                or grouped != ("loop_schedule" in guard)
                 or not isinstance(guard.get("accesses"), list)
                 or len(accesses) != (0 if grouped else len(guard["accesses"])) or (not grouped and not accesses)):
             return False, mismatch
@@ -125,16 +126,22 @@ def _layout_policy(report, current=False):
                  and not any(operations.get(k) for k in ("tt.reduce", "tt.scan", "tt.dot")))
     modern = layout.get("planner_version", 2) >= 3
     independent = unsupported = invalid = False
-    pos = 0
     for i, a in enumerate(accesses):
         if current:
             if (type(a) is not dict or not _matches_int(a, "access_id", i) or type(a.get("rewritten")) is not bool
                     or not _matches_int(a, "selected_grid_axis", guard["axis"])):
                 return False, mismatch
+            # A planned view may stay semantic. Only the emitted bridge consumes a physical proof.
             if a["rewritten"]:
-                if pos >= len(checks) or type(checks[pos]) is not dict or not _matches_int(checks[pos], "access_id", i):
+                if ((a.get("action"), a.get("bridge")) not in (("MemoryView", "ordered_view"),
+                                                               ("PointwiseRegion", "direct_pointwise"))
+                        or a.get("proof_scope") != "original_and_layout_runtime_guard"
+                        or a.get("expected_memory_form") != "strided_block_candidate"
+                        or a.get("requires_layout_guard") is not True or next(checks, {}).get("access_id") != i):
                     return False, mismatch
-                pos += 1
+            elif (a.get("bridge") != "not_applied" or a.get("proof_scope") != "existing_guard_no_wrap"
+                  or a.get("expected_memory_form") != "semantic"):
+                return False, mismatch
         unsupported |= (a.get("symbolic_bridge") not in ("not_required", "proven") if modern
                         else a.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED")
         shape = a.get("original_shape")
@@ -151,7 +158,7 @@ def _layout_policy(report, current=False):
         structured = (structured and own and keep and free and a.get("proof_scope") == "existing_guard_no_wrap"
                       and not a.get("requires_layout_guard") and not a.get("symbolic_layout", a.get("symbolic_stride"))
                       and a.get("reason") == "ALREADY_STRUCTURED")
-    if current and pos != len(checks):
+    if current and next(checks, None) is not None:
         return False, mismatch
     # An unproved bridge may turn a masked store into a full-tile write.
     if unsupported:
@@ -164,7 +171,10 @@ def _layout_policy(report, current=False):
 def vv_layout_refusal(report, *, current=False):
     if _skip_vv_checks(report):
         return None
-    _, reason = _layout_policy(report, current)
+    try:
+        _, reason = _layout_policy(report, current)
+    except (GuardFailure, KeyError, TypeError, AttributeError):
+        reason = "CANDIDATE_LAYOUT_MISMATCH"
     if reason == "CANDIDATE_LAYOUT_MISMATCH":
         raise BatchCompileError(reason, kind="InvalidArtifact", stage="ttir")
     return reason
