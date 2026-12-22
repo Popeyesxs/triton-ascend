@@ -55,11 +55,9 @@ struct BatchLayoutPlan {
   }
   bool ownsProjection() const {
     return elementStride &&
-           projection->owns(
-               {elementStride, upper, scalarOffset, tensorOffset}) &&
-           projection->owns(residualMasks) &&
-           llvm::all_of(maskInductions,
-                        [&](auto iv) { return projection->owns({iv.first}); });
+           projection->owns({elementStride, upper, scalarOffset, tensorOffset,
+                             logical, shifted, local}) &&
+           projection->owns(residualMasks);
   }
   std::optional<unsigned> mappedAxis(unsigned id) const {
     if (!canMaterialize() || id >= shape.size() ||
@@ -67,7 +65,7 @@ struct BatchLayoutPlan {
       return {};
     return id - (shape.size() - targetShape.size());
   }
-  SmallVector<std::pair<Value, int64_t>, 0> maskInductions;
+  Value logical, shifted, local;
   SmallVector<Value> residualMasks;
   enum MaskClass { Unknown, Shared, Independent, LinearPrefix };
   MaskClass maskClass = Unknown;

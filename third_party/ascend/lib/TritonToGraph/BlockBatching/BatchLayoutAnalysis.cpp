@@ -109,10 +109,8 @@ struct BatchLayoutPlanner::LayoutProof {
         axes.push_back(id);
         shape.push_back(plan.shape[id]);
         weights.push_back(value);
-      } else if (kind == K::Induction)
-        // The mask can move independently of the pointer.
-        plan.maskInductions.emplace_back(input, value);
-      else if (key != Key{K::Program, plan.gridAxis, 0})
+      } else if (kind != K::Induction &&
+                 key != Key{K::Program, plan.gridAxis, 0})
         return nullptr;
     }
     if (axes.empty() || weights != mlir::computeStrides(shape) ||
@@ -130,7 +128,7 @@ struct BatchLayoutPlanner::LayoutProof {
 
   // Only after the direction and stride checks can byte coefficients become
   // element offsets. Preserve the reason, action and partial proof on refusal.
-  const char *planElementLayout(const Form &address,
+  const char *planElementLayout(const Form &address, const Form &direction,
                                 const BatchCoefficient &byteStride,
                                 int64_t total) {
     plan.maskClass = BatchLayoutPlan::LinearPrefix;
@@ -175,7 +173,24 @@ struct BatchLayoutPlanner::LayoutProof {
     if (emit && plan.canMaterialize()) {
       base = ir.combine<arith::MulIOp>(ir.input(K::Program, plan.gridAxis),
                                        ir.constant(total));
-      offset = ir.input(K::Coordinate, plan.localAxes.front(), 32, total);
+      plan.local = offset =
+          ir.input(K::Coordinate, plan.localAxes.front(), 32, total);
+      plan.logical =
+          plan.origin
+              ? ir.combine<arith::AddIOp>(base, ir.constant(plan.origin))
+              : base;
+      // A moving mask uses the same widened IVs, independently of the pointer.
+      plan.shifted = plan.logical;
+      if (!fact.loopIDs.empty())
+        for (const auto &[key, input, weight] : direction.terms) {
+          auto [kind, id, extent] = key;
+          if (kind == K::Induction && weight.constant) {
+            Value iv =
+                batchViewInduction(*planner.source.findLoop(id), logical);
+            plan.shifted =
+                ir.combine<arith::AddIOp>(plan.shifted, scale(iv, weight));
+          }
+        }
       if (!stride->is(1)) {
         base = ir.combine<arith::MulIOp>(base, plan.elementStride);
         offset = ir.combine<arith::MulIOp>(offset, plan.elementStride);
@@ -299,7 +314,7 @@ struct BatchLayoutPlanner::LayoutProof {
     }
     if (residualAxes & fused)
       return "MASK_NOT_INTERVAL_OR_RECTANGLE";
-    return planElementLayout(*address, stride, total);
+    return planElementLayout(*address, *direction, stride, total);
   }
 };
 

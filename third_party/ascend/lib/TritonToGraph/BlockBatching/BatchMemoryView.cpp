@@ -210,12 +210,16 @@ struct ViewEmitter {
       return a;
     if (op->getNumOperands() != 2)
       return {};
-    Value b = lower(op->getOperand(1), flat);
+    Value b = op->getOperand(0) == op->getOperand(1)
+                  ? a
+                  : lower(op->getOperand(1), flat);
     if (!b)
       return {};
     if (a.getType() != b.getType()) {
-      a = splatLike(a, b);
-      b = splatLike(b, a);
+      if (isa<RankedTensorType>(a.getType()))
+        b = splatLike(b, a);
+      else
+        a = splatLike(a, b);
     }
     auto type =
         isa<arith::CmpIOp>(op) ? getI1SameShape(a.getType()) : a.getType();
@@ -225,10 +229,8 @@ struct ViewEmitter {
     return r.reuse(copy);
   }
   Value splatLike(Value v, Value peer) {
-    auto type = dyn_cast<RankedTensorType>(peer.getType());
-    return !type || isa<RankedTensorType>(v.getType())
-               ? v
-               : r.make<triton::SplatOp>(loc, type.clone(v.getType()), v);
+    auto type = cast<RankedTensorType>(peer.getType());
+    return broadcastBatchValue(r, loc, v, type.clone(v.getType()), 0);
   }
   Value broadcast(Value v, unsigned axis = 0) {
     if (!v)
@@ -302,13 +304,19 @@ struct ViewEmitter {
       }
       // Both endpoints can fit i32 even when their difference does not.
       for (auto [id, loop] : llvm::zip_equal(fact.loopIDs, enclosing)) {
-        if (inductionVars.contains(id))
-          continue;
-        OpBuilder::InsertionGuard guard(r);
-        r.setInsertionPointToStart(loop.getBody());
-        Value iv = wide(loop.getInductionVar());
-        Value lower = wide(loop.getLowerBound());
-        inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
+        auto &delta = inductionVars[id];
+        if (!delta) {
+          OpBuilder::InsertionGuard guard(r);
+          r.setInsertionPointToStart(loop.getBody());
+          Value iv = wide(loop.getInductionVar());
+          delta = r.create<arith::SubIOp>(loop.getLoc(), iv,
+                                          wide(loop.getLowerBound()));
+        }
+        lowered.scalars.map(batchViewInduction(*batch.facts().findLoop(id),
+                                               batch.logicalAxis()
+                                                   ? &*batch.logicalAxis()
+                                                   : nullptr),
+                            delta);
       }
       if (failed(emitView(plan, fact, view, result.storage)))
         return failure();
@@ -322,7 +330,6 @@ struct ViewEmitter {
                          BatchLayoutResult::Projection &proof) {
     int axis = batch.axis();
     unsigned fusedTarget = plan.localAxes.front();
-    int64_t count = targetShape[fusedTarget];
     using K = BatchInput;
     auto add = [&](Value a, Value b) {
       return ir.combine<arith::AddIOp>(a, b);
@@ -333,30 +340,14 @@ struct ViewEmitter {
     auto origin = [&](Value v) {
       return plan.origin ? add(v, ir.constant(plan.origin)) : v;
     };
-    auto iv = [&](Value v) {
-      const auto &loop = *batch.facts().findLoop(ir.binding(v).id);
-      return batchViewInduction(
-          loop, batch.logicalAxis() ? &*batch.logicalAxis() : nullptr);
-    };
-    for (unsigned id : fact.loopIDs) {
-      const auto &loop = *batch.facts().findLoop(id);
-      lowered.scalars.map(iv(ir.input(K::Induction, id, loop.bits)),
-                          inductionVars.lookup(id));
-    }
-    Value pid = ir.input(K::Program, axis);
-    lowered.scalars.map(pid, group);
-    Value base = mul(pid, ir.constant(count)),
-          local = ir.input(K::Coordinate, fusedTarget, 32, count);
-    Value logical = origin(base), shifted = logical;
-    for (auto [input, weight] : plan.maskInductions)
-      shifted = add(shifted, weight == 1 ? iv(input)
-                                         : mul(iv(input), ir.constant(weight)));
+    lowered.scalars.map(ir.input(K::Program, axis), group);
+    Value local = plan.local, logical = plan.logical;
     Value endpoint =
         origin(mul(ir.input(K::Grid, axis), ir.constant(plan.tileExtent)));
     Value limit = ir.combine<arith::MinSIOp>(plan.upper, endpoint);
     Value index = add(logical, local);
-    bool moves = !plan.maskInductions.empty();
-    Value shiftedIndex = moves ? add(shifted, local) : index;
+    bool moves = plan.shifted != logical;
+    Value shiftedIndex = moves ? add(plan.shifted, local) : index;
     // Keep flat comparisons separate from the broadcast pointer arithmetic.
     auto bound = [&](Value position, Value end) -> Value {
       auto cmp = ir.make<arith::CmpIOp>(arith::CmpIPredicate::slt, position,
@@ -392,7 +383,7 @@ struct ViewEmitter {
                     fusedTarget));
     }
 
-    base = plan.scalarOffset;
+    Value base = plan.scalarOffset;
     Value offset = plan.tensorOffset;
     view.scalar = lower(base);
     view.tensor = lower(offset);
