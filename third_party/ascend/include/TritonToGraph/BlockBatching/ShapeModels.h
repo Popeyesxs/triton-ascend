@@ -4,7 +4,13 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include <cstdint>
+namespace mlir::triton::graph {
+class BlockValueBuilder;
+}
 namespace mlir::triton::cfg {
+Value broadcastBatchValue(graph::BlockValueBuilder &builder, Location loc,
+                          Value value, RankedTensorType target,
+                          unsigned firstAxis);
 inline constexpr int64_t kMaxBatchTileElements = 1 << 20;
 // Zero denotes an unsupported encoding, extent or element count.
 int64_t batchTileElements(RankedTensorType tile);

@@ -82,6 +82,9 @@ struct ColumnRegion {
     // materializes [M,F*N]. The same rule applies to a rank-one tile.
     for (const auto &slot : plans) {
       const auto &plan = *slot.geometry;
+      if (!laneWidth && (plan.action != BatchLayoutPlan::PointwiseRegion ||
+                         !plan.stride || !plan.stride->is(1)))
+        return false;
       if (plan.action != BatchLayoutPlan::PointwiseRegion)
         continue;
       Operation *op = accesses[slot.accessID];
@@ -91,12 +94,9 @@ struct ColumnRegion {
         semanticShape = plan.shape;
       else if (plan.shape != semanticShape)
         return false;
-      if (isa<triton::LoadOp>(op))
-        loads.insert(op);
-      else if (isa<triton::StoreOp>(op))
-        stores.insert(op);
-      else
+      if (!isa<triton::LoadOp, triton::StoreOp>(op))
         return false;
+      (isa<triton::LoadOp>(op) ? loads : stores).insert(op);
     }
     if (semanticShape.empty())
       return false;
@@ -234,17 +234,11 @@ struct ViewEmitter {
     auto tensor = dyn_cast_or_null<RankedTensorType>(peer);
     auto type = tensor ? tensor.clone(v.getType())
                        : RankedTensorType::get(targetShape, v.getType());
-    return r.make<triton::SplatOp>(loc, type, v);
+    return broadcastBatchValue(r, loc, v, type, 0);
   }
   Value expandAxis(Value value, unsigned axis) {
-    Type element = cast<RankedTensorType>(value.getType()).getElementType();
-    for (unsigned dim = 0; dim < targetShape.size(); ++dim)
-      if (dim != axis)
-        value = r.make<triton::ExpandDimsOp>(loc, value, dim);
-    auto target = RankedTensorType::get(targetShape, element);
-    if (value.getType() != target)
-      value = r.make<triton::BroadcastOp>(loc, target, value);
-    return value;
+    auto target = cast<RankedTensorType>(value.getType()).clone(targetShape);
+    return broadcastBatchValue(r, loc, value, target, axis);
   }
   Value flatRange(int64_t extent) {
     auto type = RankedTensorType::get({extent}, r.getI32Type());
@@ -253,27 +247,29 @@ struct ViewEmitter {
   }
 
   Value materializeRegion(Value value) {
-    if (!value || !isa<RankedTensorType>(value.getType()) ||
-        bindings.contains(value))
-      return value ? bindings.lookupOrDefault(value) : Value{};
+    if (!value || !isa<RankedTensorType>(value.getType()))
+      return value;
+    if (Value mapped = bindings.lookupOrNull(value))
+      return mapped;
     Operation *op = value.getDefiningOp();
     // Every tensor from a load must have been bound at its rewrite. Recreating
     // it as an elementwise op would lose its effect identity.
-    if (!op || !column.checked.contains(value) || column.loads.contains(op))
+    auto known = column.checked.find(value);
+    if (!op || known == column.checked.end() || column.loads.contains(op))
       return {};
     OpBuilder::InsertionGuard guard(r);
     r.setInsertionPoint(op);
     auto type = cast<RankedTensorType>(value.getType()).clone(targetShape);
-    auto input = column.checked.lookup(value);
+    auto input = known->second;
     auto loc = op->getLoc();
-    if (auto attr = dyn_cast_if_present<Attribute>(input)) {
-      auto literal = DenseElementsAttr::get(type, cast<TypedAttr>(attr));
-      bindings.map(value,
-                   r.create<arith::ConstantOp>(loc, type, literal).getResult());
-    } else if (auto scalar = dyn_cast_if_present<Value>(input)) {
-      bindings.map(value,
-                   r.create<triton::SplatOp>(loc, type, scalar).getResult());
-    } else {
+    if (auto attr = dyn_cast_if_present<Attribute>(input))
+      bindings.map(
+          value,
+          r.create<arith::ConstantOp>(
+              loc, type, DenseElementsAttr::get(type, cast<TypedAttr>(attr))));
+    else if (auto scalar = dyn_cast_if_present<Value>(input))
+      bindings.map(value, r.create<triton::SplatOp>(loc, type, scalar));
+    else {
       for (Value operand : op->getOperands())
         if (!materializeRegion(operand))
           return {};
@@ -313,7 +309,7 @@ struct ViewEmitter {
       // Both endpoints can fit i32 even when their difference does not.
       for (auto [id, loop] : llvm::zip_equal(fact.loopIDs, enclosing)) {
         if (inductionVars.contains(id))
-          continue; // One defining subtraction dominates every use in this
+          continue; // Its defining subtraction dominates every use in this
                     // loop.
         OpBuilder::InsertionGuard guard(r);
         r.setInsertionPointToStart(loop.getBody());
@@ -455,34 +451,27 @@ struct ViewEmitter {
 
   FailureOr<Value> buildPointer(Operation *op, Value root, const View &view,
                                 unsigned bytes) {
-    // Both verified memory operations have their pointer at operand zero.
-    Value oldPointer = op->getOperand(0);
+    Value oldPointer = batchMemoryAccess(op).ptr;
     auto tensorPointer = dyn_cast<RankedTensorType>(oldPointer.getType());
     if (!tensorPointer)
       return function.emitError("invalid semantic pointer type"), failure();
     auto targetPointer = tensorPointer.getElementType();
-    bool normalizedBool = op->hasAttr("was_bool_to_int8");
-    // The byte load's marker belongs to the final cast. Its source defines
-    // the units of both addptr steps, even when the argument is ptr<f32>.
-    Type stepPointer = targetPointer;
-    if (normalizedBool) {
-      if (!isBatchNormalizedBoolLoad(op))
-        return function.emitError("invalid normalized bool load"), failure();
-      auto cast = oldPointer.getDefiningOp<triton::BitcastOp>();
-      stepPointer = getElementTypeOrSelf(cast.getSrc());
-    }
+    // A normalized byte load steps in the units preceding its final cast.
+    Value source = batchBoolLoadSource(op);
+    if (!source && op->hasAttr("was_bool_to_int8"))
+      return function.emitError("invalid normalized bool load"), failure();
+    Type stepPointer = source ? getElementTypeOrSelf(source) : targetPointer;
     if (root.getType() != stepPointer)
       root = r.create<triton::BitcastOp>(loc, stepPointer, root);
     // Keep the uniform address base scalar as well. This exposes a normal
     // strided tensor offset to the existing structured pointer analysis.
     root = r.create<triton::AddPtrOp>(loc, root.getType(), root, view.scalar);
-    auto pointerType = RankedTensorType::get(targetShape, root.getType());
+    auto pointerType = tensorPointer.clone(targetShape, root.getType());
     Value pointer =
         r.create<triton::AddPtrOp>(loc, pointerType, splat(root), view.tensor);
-    if (!bytes || batchElementBytes(root, normalizedBool) != bytes ||
-        batchElementBytes(pointer, normalizedBool) != bytes)
+    if (!bytes || batchElementBytes(pointer, bool(source)) != bytes)
       return function.emitError("inconsistent memory view stride"), failure();
-    if (normalizedBool)
+    if (source)
       pointer = r.create<triton::BitcastOp>(
           loc, pointerType.clone(targetPointer), pointer);
     return pointer;
@@ -547,12 +536,6 @@ struct ViewEmitter {
 bool BatchRewrite::probeColumnRegion(
     ArrayRef<BatchAccessLayout> plans,
     llvm::function_ref<bool()> analyzeVariation) {
-  if (plans.empty() || llvm::any_of(plans, [](const BatchAccessLayout &slot) {
-        const auto &plan = *slot.geometry;
-        return plan.action != BatchLayoutPlan::PointwiseRegion ||
-               !plan.stride || !plan.stride->is(1);
-      }))
-    return false;
   ColumnRegion region(&function.getBody().front());
   if (!region.proveClosedRegion(plans, workspace.sourceAccesses()) ||
       region.needsActiveMask || !analyzeVariation())

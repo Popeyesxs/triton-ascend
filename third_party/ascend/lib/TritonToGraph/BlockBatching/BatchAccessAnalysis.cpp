@@ -153,16 +153,17 @@ struct AccessAnalysis {
       fail(op->getResult(0), "INVALID_INDEX_AXIS_MAP");
       return Axes{};
     }
-    Axes mapped = axes;
-    if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
-      mapped.erase(mapped.begin() + expand.getAxis());
-    } else if (isa<triton::BroadcastOp>(op)) {
-      for (auto [axis, extent] : llvm::enumerate(source.getShape()))
-        if (extent == 1)
-          mapped[axis] = ir.constant(0);
-    } else if (auto trans = dyn_cast<triton::TransOp>(op)) {
+    if (auto trans = dyn_cast<triton::TransOp>(op))
       return triton::applyPermutation(
           axes, triton::inversePermutation(trans.getOrder()));
+    Axes mapped = axes;
+    if (auto expand = dyn_cast<triton::ExpandDimsOp>(op))
+      mapped.erase(mapped.begin() + expand.getAxis());
+    else if (isa<triton::BroadcastOp>(op)) {
+      for (auto [coordinate, extent] :
+           llvm::zip_equal(mapped, source.getShape()))
+        if (extent == 1)
+          coordinate = ir.constant(0);
     } else if (source.getShape() != result.getShape()) {
       if (source.getNumElements() == 1)
         return Axes(source.getRank(), ir.constant(0));
@@ -238,9 +239,9 @@ struct AccessAnalysis {
     if (depth)
       return readMask(op, axes, *depth);
     if (auto pid = dyn_cast<triton::GetProgramIdOp>(op))
-      return ir.input(K::Program, int(pid.getAxis()), 32, 0, raw);
+      return ir.input(K::Program, pid.getAxisAsInt(), 32, 0, raw);
     if (auto grid = dyn_cast<triton::GetNumProgramsOp>(op))
-      return ir.input(K::Grid, int(grid.getAxis()), 32, 0, raw);
+      return ir.input(K::Grid, grid.getAxisAsInt(), 32, 0, raw);
     if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
       if (axes.size() != 1)
         return fail(value, "INVALID_INDEX_AXIS_MAP");
@@ -503,22 +504,15 @@ struct AccessAnalysis {
     SmallVector<BatchLoopFact, 0> table;
     DenseMap<unsigned, unsigned> loopCosts;
     for (Operation *op : workspace.sourceAccesses()) {
-      auto load = dyn_cast<triton::LoadOp>(op);
-      auto store = dyn_cast<triton::StoreOp>(op);
-      if (load ? !load.getBoundaryCheck().empty() || load.getPadding()
-               : !store.getBoundaryCheck().empty()) {
-        reason = "UNNORMALIZED_BOUNDARY_CHECK";
+      const auto memory = batchMemoryAccess(op);
+      if (memory.hasBoundary ||
+          (!memory.write && memory.mask && !memory.other)) {
+        reason = memory.hasBoundary ? "UNNORMALIZED_BOUNDARY_CHECK"
+                                    : "MASKED_LOAD_REQUIRES_OTHER";
         operation = op;
         break;
       }
-      if (load && load.getMask() && !load.getOther()) {
-        reason = "MASKED_LOAD_REQUIRES_OTHER";
-        operation = op;
-        break;
-      }
-      Value ptr = load ? load.getPtr() : store.getPtr();
-      Value predicate = load ? load.getMask() : store.getMask();
-      bool write = !!store, isVolatile = load && load.getIsVolatile();
+      Value ptr = memory.ptr;
       budget = kBudget;
       Axes axes;
       SmallVector<int64_t> shape;
@@ -532,7 +526,7 @@ struct AccessAnalysis {
           axes.push_back(ir.input(K::Coordinate, axis, 32, extent));
       }
       normalizedPointer = false;
-      allowDeviceAddress = !write && !isVolatile;
+      allowDeviceAddress = !memory.write && !memory.isVolatile;
       Pointer base = pointer(ptr, axes);
       bool deviceAddress = ir.uses(base.offset).unknown;
       if (base && allowDeviceAddress && !normalizedPointer &&
@@ -577,15 +571,13 @@ struct AccessAnalysis {
       }
       if (missingLoop)
         break;
-      E predicateMask = evaluate(predicate, axes, 0);
+      E predicateMask = evaluate(memory.mask, axes, 0);
       if (!reason.empty())
         break;
-      accesses.push_back(
-          {base.root, bytes, write, std::move(shape), std::move(base.offset),
-           std::move(predicateMask), std::move(base.checks), std::move(loops),
-           isVolatile, deviceAddress, normalizedPointer,
-           static_cast<int64_t>(load ? load.getCache() : store.getCache()),
-           static_cast<int64_t>(load ? load.getEvict() : store.getEvict())});
+      accesses.push_back({base.root, bytes, memory.write, std::move(shape),
+                          base.offset, predicateMask, std::move(base.checks),
+                          std::move(loops), memory.isVolatile, deviceAddress,
+                          normalizedPointer, memory.cache, memory.evict});
     }
     if (missingLoop)
       return Result::error(snapshotBatchDiagnostic(

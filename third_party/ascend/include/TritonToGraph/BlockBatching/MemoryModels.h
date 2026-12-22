@@ -11,9 +11,19 @@ namespace mlir::triton::cfg {
 // Candidate-only normalization; discard the clone on rejection.
 LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
                                    std::string &reason);
+// Non-owning operands and policy of a real TTIR load or store.
+struct BatchMemoryAccess {
+  Value ptr, mask, other;
+  bool write, isVolatile, hasBoundary;
+  int64_t cache, evict;
+};
+BatchMemoryAccess batchMemoryAccess(Operation *op);
 unsigned batchElementBytes(Value pointer, bool normalizedBool = false);
 bool isBatchBoolToByteCast(Operation *op);
-bool isBatchNormalizedBoolLoad(Operation *op);
+Value batchBoolLoadSource(Operation *op);
+inline bool isBatchNormalizedBoolLoad(Operation *op) {
+  return bool(batchBoolLoadSource(op));
+}
 // Signed scalar address arithmetic. Source validation requires 64-bit index.
 Value castBatchAddressI64(OpBuilder &builder, Location loc, Value value);
 // Only a module owned by block batching may provide lowering evidence.

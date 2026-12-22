@@ -77,7 +77,7 @@ private:
   }
 
   Value emitGrid() {
-    auto lane64 = RankedTensorType::get({lanes}, i64);
+    auto lane64 = lane32.clone(i64);
     Value group = rewriter.clone(*pidSource)->getResult(0);
     Value group64 = rewriter.create<arith::ExtSIOp>(loc, i64, group);
     lane = rewriter.create<triton::MakeRangeOp>(loc, lane32, 0, lanes);
@@ -115,24 +115,16 @@ private:
     return RankedTensorType::get(shape, getElementTypeOrSelf(t));
   }
 
-  Value broadcast(Value value, RankedTensorType target, bool varying) {
-    auto tensor = dyn_cast<RankedTensorType>(value.getType());
-    if (!tensor)
-      return rewriter.make<triton::SplatOp>(loc, target, value);
-    for (int rank = tensor.getRank(); rank < target.getRank(); ++rank)
-      value =
-          rewriter.make<triton::ExpandDimsOp>(loc, value, varying ? rank : 0);
-    return value.getType() == target
-               ? value
-               : rewriter.make<triton::BroadcastOp>(loc, target, value);
-  }
-
   Value lift(Value old, Type target) {
     Value value = generated.lookupOrNull(old);
     auto type = dyn_cast<RankedTensorType>(target);
     if (!value || !type || value.getType() == target)
       return value;
-    return broadcast(value, type, old.getType() != value.getType());
+    auto src = dyn_cast<RankedTensorType>(old.getType());
+    unsigned first = src && old.getType() == value.getType()
+                         ? type.getRank() - src.getRank()
+                         : 0;
+    return broadcastBatchValue(rewriter, loc, value, type, first);
   }
 
   Value liftLike(Value operand, RankedTensorType type) {
@@ -144,7 +136,7 @@ private:
     if (cv)
       return rewriter.make<arith::ConstantOp>(
           loc, maskType, DenseElementsAttr::get(maskType, true));
-    return broadcast(live, maskType, true);
+    return broadcastBatchValue(rewriter, loc, live, maskType, 0);
   }
 
   Value memoryMask(Value source, RankedTensorType type) {
@@ -161,15 +153,14 @@ private:
     current = op;
     loc = op->getLoc();
     if (auto oldPid = dyn_cast<triton::GetProgramIdOp>(op);
-        oldPid && static_cast<int>(oldPid.getAxis()) == axis) {
+        oldPid && oldPid.getAxisAsInt() == axis) {
       generated.map(oldPid.getResult(), pid);
       return success();
     }
     if (auto programs = dyn_cast<triton::GetNumProgramsOp>(op)) {
       generated.map(
           op->getResult(0),
-          function.getArgument(originalArgCount +
-                               static_cast<unsigned>(programs.getAxis())));
+          function.getArgument(originalArgCount + programs.getAxisAsInt()));
       return success();
     }
     if (!isa<scf::YieldOp, scf::IfOp, scf::ForOp>(op))
@@ -282,7 +273,7 @@ private:
     auto rowInt = dyn_cast<IntegerType>(rowType);
     if (!rowInt || rowInt.getWidth() < 32)
       return reject("LOOP_RETILING_FAILED");
-    auto rowVec = RankedTensorType::get({lanes}, rowType);
+    auto rowVec = lane32.clone(rowType);
     bool cyclic = plan.logicalAxis()->distribution == BatchLogicalAxis::Cyclic;
     if (cyclic)
       rows = constant(rowType, plan.logicalAxis()->chunk);

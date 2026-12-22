@@ -12,6 +12,21 @@ Value castBatchAddressI64(OpBuilder &builder, Location loc, Value value) {
   return convertScalarToDtype(builder, loc, value, builder.getI64Type(), false);
 }
 
+BatchMemoryAccess batchMemoryAccess(Operation *op) {
+  auto load = dyn_cast<triton::LoadOp>(op);
+  auto read = [&](auto access) -> BatchMemoryAccess {
+    return {access.getPtr(),
+            access.getMask(),
+            load ? load.getOther() : Value{},
+            !load,
+            load && load.getIsVolatile(),
+            !access.getBoundaryCheck().empty() || (load && load.getPadding()),
+            static_cast<int64_t>(access.getCache()),
+            static_cast<int64_t>(access.getEvict())};
+  };
+  return load ? read(load) : read(cast<triton::StoreOp>(op));
+}
+
 unsigned batchElementBytes(Value pointer, bool normalizedBool) {
   auto type = dyn_cast<triton::PointerType>(getElementTypeOrSelf(pointer));
   if (!type || !type.getPointeeType().isIntOrFloat())
@@ -35,12 +50,13 @@ bool isBatchBoolToByteCast(Operation *op) {
          source.getPointeeType().isInteger(1) &&
          result.getPointeeType().isInteger(8);
 }
-bool isBatchNormalizedBoolLoad(Operation *op) {
+Value batchBoolLoadSource(Operation *op) {
   auto load = dyn_cast_or_null<triton::LoadOp>(op);
-  if (!load)
-    return false;
-  auto marker = load->getAttrOfType<BoolAttr>("was_bool_to_int8");
-  return marker && marker.getValue() &&
-         isBatchBoolToByteCast(load.getPtr().getDefiningOp());
+  auto marker =
+      load ? load->getAttrOfType<BoolAttr>("was_bool_to_int8") : BoolAttr{};
+  if (!marker || !marker.getValue())
+    return {};
+  auto *cast = load.getPtr().getDefiningOp();
+  return isBatchBoolToByteCast(cast) ? cast->getOperand(0) : Value{};
 }
 } // namespace mlir::triton::cfg

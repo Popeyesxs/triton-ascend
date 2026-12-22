@@ -36,7 +36,7 @@ Value permuteAddress(Value value, ArrayRef<int32_t> order, IRRewriter &rewriter,
   if (type.getRank() != static_cast<int>(order.size()) || !budget)
     return {};
   --budget;
-  if (llvm::equal(order, llvm::seq<int32_t>(0, order.size())))
+  if (triton::isIota(order))
     return value;
   Operation *op = value.getDefiningOp();
   if (!op || op->getNumResults() != 1)
@@ -107,8 +107,7 @@ bool structuredControlMask(Value value, triton::FuncOp function,
   if (auto arg = dyn_cast<BlockArgument>(value)) {
     if (arg.getOwner() == &function.getBody().front())
       return isa<IntegerType>(arg.getType());
-    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
-    return loop && arg == loop.getInductionVar() && !control.isVarying(arg);
+    return scf::getForInductionVarOwner(arg) && !control.isVarying(arg);
   }
   Operation *op = value.getDefiningOp();
   if (!op || !isa<IntegerType>(getElementTypeOrSelf(value.getType())))
@@ -247,8 +246,7 @@ LogicalResult BatchRewrite::rewriteStructuredCV() {
       rewriter.replaceOp(op, group);
     else if (auto count = dyn_cast<triton::GetNumProgramsOp>(op))
       rewriter.replaceOp(
-          op, function.getArgument(originalArgCount +
-                                   static_cast<unsigned>(count.getAxis())));
+          op, function.getArgument(originalArgCount + count.getAxisAsInt()));
   });
   Value group64 =
       rewriter.create<arith::ExtSIOp>(loc, rewriter.getI64Type(), group);
@@ -285,10 +283,8 @@ Value MatrixLanes::pointerRecurrence(Value argument, Value initial,
       break;
     offset = op->getOperand(0);
   }
-  auto constant = offset.getDefiningOp<arith::ConstantOp>();
-  APInt delta;
-  if (!constant || !matchPattern(constant.getValue(), m_ConstantInt(&delta)) ||
-      delta.getBitWidth() > 64)
+  auto delta = literal(offset);
+  if (!delta)
     return {};
   OpBuilder::InsertionGuard guard(rewriter);
   rewriter.setInsertionPointToStart(loop.getBody());
@@ -303,8 +299,7 @@ Value MatrixLanes::pointerRecurrence(Value argument, Value initial,
   // a signed range spanning zero without introducing signed-overflow flags.
   Value iteration =
       rewriter.create<arith::DivUIOp>(loc, distance, asI64(loop.getStep()));
-  Value advance =
-      rewriter.create<arith::ConstantIntOp>(loc, delta.getSExtValue(), 64);
+  Value advance = rewriter.create<arith::ConstantIntOp>(loc, *delta, 64);
   Value displacement = rewriter.create<arith::MulIOp>(loc, iteration, advance);
   // Repeated i32 addptr deltas are sign-extended for each pointer addition.
   // Accumulate in i64, not i32: truncating the total could change an address
@@ -369,11 +364,9 @@ FailureOr<StringRef> MatrixLanes::transposeLoad(triton::LoadOp load,
     if (!inputs.emplace_back(permuteAddress(mapped, order, rewriter, budget)))
       return StringRef("CV_BATCH_MASK_LAYOUT_NOT_PROVEN");
   }
-  triton::LoadOp::Adaptor args(inputs, load);
-  auto loaded = rewriter.create<triton::LoadOp>(
-      loc, args.getPtr(), args.getMask(), args.getOther(),
-      load.getBoundaryCheck(), load.getPadding(), load.getCache(),
-      load.getEvict(), false);
+  auto loaded = cast<triton::LoadOp>(cloneBatchLeaf(
+      rewriter, load, inputs,
+      type.clone(triton::applyPermutation(type.getShape(), order))));
   replacement = rewriter.create<triton::TransOp>(
       loc, type, loaded, rewriter.getDenseI32ArrayAttr(order));
 
@@ -418,8 +411,8 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
   report.cvLowering = "batched_matmul";
   for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
     Operation *op = workspace.sourceAccesses()[id];
-    auto load = dyn_cast<triton::LoadOp>(op);
-    Value mask = load ? load.getMask() : cast<triton::StoreOp>(op).getMask();
+    const auto memory = batchMemoryAccess(op);
+    Value mask = memory.mask;
     if (!mask || constantTrueMask(mask))
       continue;
     diagnosticOp = op;
@@ -430,7 +423,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
           !structuredControlMask(mask, function, workspace, budget))
         return reject("CV_UNSTRUCTURED_MEMORY_MASK");
     }
-    if (load && !constantZero(load.getOther()))
+    if (!memory.write && !constantZero(memory.other))
       return reject("CV_MASKED_LOAD_REQUIRES_ZERO_OTHER");
     ++report.structuredMasks;
   }

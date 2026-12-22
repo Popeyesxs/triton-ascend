@@ -9,14 +9,12 @@ namespace mlir::triton::cfg {
 static constexpr llvm::StringLiteral effectID = "__vv_effect_id";
 static bool matchesBatchMemoryPolicy(Operation *op,
                                      const BatchFacts::Access &source) {
-  if (auto load = dyn_cast<triton::LoadOp>(op))
-    return !source.write && load.getIsVolatile() == source.isVolatile &&
-           static_cast<int64_t>(load.getCache()) == source.cache &&
-           static_cast<int64_t>(load.getEvict()) == source.evict;
-  auto store = dyn_cast<triton::StoreOp>(op);
-  return store && source.write && !source.isVolatile &&
-         static_cast<int64_t>(store.getCache()) == source.cache &&
-         static_cast<int64_t>(store.getEvict()) == source.evict;
+  if (!isa<triton::LoadOp, triton::StoreOp>(op))
+    return false;
+  const auto memory = batchMemoryAccess(op);
+  return memory.write == source.write &&
+         memory.isVolatile == source.isVolatile &&
+         memory.cache == source.cache && memory.evict == source.evict;
 }
 LogicalResult BatchRewrite::verifyEffects(ArrayRef<Operation *> effects) {
   if (effects.size() != plan->facts().accesses().size())

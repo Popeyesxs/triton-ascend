@@ -415,12 +415,12 @@ std::string BatchRewrite::validateOp(Operation &op) {
       return "UNSUPPORTED_POINTER_BITCAST";
   if (isa<arith::DivSIOp, arith::RemSIOp>(op))
     if (auto pid = op.getOperand(0).getDefiningOp<triton::GetProgramIdOp>())
-      workspace.programSplits[&op] = {static_cast<int>(pid.getAxis()),
+      workspace.programSplits[&op] = {pid.getAxisAsInt(),
                                       literal(op.getOperand(1)).value_or(0)};
   if (isa<triton::GetProgramIdOp, triton::GetNumProgramsOp>(op)) {
     auto pid = dyn_cast<triton::GetProgramIdOp>(op);
-    unsigned dim = static_cast<unsigned>(
-        pid ? pid.getAxis() : cast<triton::GetNumProgramsOp>(op).getAxis());
+    unsigned dim = pid ? pid.getAxisAsInt()
+                       : cast<triton::GetNumProgramsOp>(op).getAxisAsInt();
     if (dim >= std::size(pidSources))
       return "INVALID_PROGRAM_AXIS";
     if (pid && !pidSources[dim])

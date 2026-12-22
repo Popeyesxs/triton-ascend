@@ -1,10 +1,25 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
+#include "TritonToGraph/Transforms/BlockValueBuilder.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton::cfg {
+Value broadcastBatchValue(graph::BlockValueBuilder &builder, Location loc,
+                          Value value, RankedTensorType target,
+                          unsigned firstAxis) {
+  auto tensor = dyn_cast<RankedTensorType>(value.getType());
+  if (!tensor)
+    return builder.make<triton::SplatOp>(loc, target, value);
+  for (unsigned dim = 0; dim < target.getRank(); ++dim)
+    if (dim < firstAxis || dim >= firstAxis + tensor.getRank())
+      value = builder.make<triton::ExpandDimsOp>(loc, value, dim);
+  return value.getType() == target
+             ? value
+             : builder.make<triton::BroadcastOp>(loc, target, value);
+}
+
 int64_t batchTileElements(RankedTensorType tile) {
   if (tile.getEncoding())
     return 0;
