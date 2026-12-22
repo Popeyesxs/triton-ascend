@@ -151,13 +151,15 @@ void writeMatrix(BatchFields &proof, Stream &s,
 } // namespace
 
 bool BatchGuardWriter::encodeGuard(
-    BatchRewriteReport &report, const BatchMatrixContract &matrix,
+    BatchRewriteReport &report, const BatchMatrixContract &matrix, bool retain,
     std::optional<ArrayRef<BatchLayoutResult>> verified) const {
   assert((candidate || !verified) && "cannot publish a pending proof");
   BatchFields proof{&facts.projection()};
   std::string guard, layout;
   llvm::raw_string_ostream guardOS(guard), layoutOS(layout);
-  Stream g(guardOS), l(layoutOS);
+  // A read-only analysis still pays the full expression budget.
+  Stream g(retain ? static_cast<llvm::raw_ostream &>(guardOS) : llvm::nulls()),
+      l(layoutOS);
   Fragment checks;
   Stream &c = checks.out;
   auto layouts =

@@ -32,7 +32,8 @@ public:
   using Result = FailureOr<BatchRewriteReport>;
   explicit BatchRewrite(BatchRequest request)
       : request(request), axis(request.axis) {}
-  Result rewriteInSandbox(ModuleOp source, bool commit);
+  enum class Mode { Analyze, Probe, Commit };
+  Result rewriteInSandbox(ModuleOp source, Mode mode);
 
 private:
   // On commit, keep borrowed definitions alive through destruction of the

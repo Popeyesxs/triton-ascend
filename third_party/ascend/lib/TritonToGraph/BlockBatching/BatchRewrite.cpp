@@ -179,7 +179,7 @@ BatchRewrite::Result BatchRewrite::reject(StringRef reason) {
 }
 
 BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
-                                                    bool commit) {
+                                                    Mode mode) {
   diagnosticOp = source.getOperation();
   if (!request.isValid())
     return failure();
@@ -226,7 +226,7 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
            : BatchGuardWriter(*workspace.facts,
                               effectsPlanned ? &pendingEffects : nullptr, axis,
                               request.factor);
-  bool encoded = writer.encodeGuard(*result, matrix,
+  bool encoded = writer.encodeGuard(*result, matrix, mode != Mode::Analyze,
                                     verified ? std::optional(ArrayRef(outcomes))
                                              : std::nullopt);
   if (!verified)
@@ -238,8 +238,8 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
                                                  "ANALYSIS_BUDGET_EXCEEDED"));
     return result;
   }
-  result->status = "REWRITTEN";
-  if (commit) {
+  result->status = mode == Mode::Analyze ? "ANALYZED" : "REWRITTEN";
+  if (mode == Mode::Commit) {
     source->setAttrs(module->getAttrs());
     retired.takeBody(source.getBodyRegion());
     source.getBodyRegion().takeBody(module.getBodyRegion());
@@ -739,11 +739,13 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
 
 FailureOr<BatchRewriteReport> rewriteBlockBatching(ModuleOp module,
                                                    BatchRequest request) {
-  return BatchRewrite(request).rewriteInSandbox(module, /*commit=*/true);
+  return BatchRewrite(request).rewriteInSandbox(module,
+                                                BatchRewrite::Mode::Commit);
 }
 
 FailureOr<BatchRewriteReport> probeBlockBatching(ModuleOp module,
                                                  BatchRequest request) {
-  return BatchRewrite(request).rewriteInSandbox(module, /*commit=*/false);
+  return BatchRewrite(request).rewriteInSandbox(module,
+                                                BatchRewrite::Mode::Probe);
 }
 } // namespace mlir::triton::cfg

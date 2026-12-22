@@ -114,32 +114,28 @@ FailureOr<BatchAnalysisReport> analyzeBlockBatching(ModuleOp module,
   if (!request.isValid())
     return failure();
   BatchAnalysisReport report;
-  if (request.factor == 1) {
-    report.status = "DISABLED";
-    report.reason = "DISABLED";
-    return report;
-  }
   if (request.factor > std::numeric_limits<int32_t>::max()) {
     report.reason = "FACTOR_OUT_OF_RANGE";
     return report;
   }
-  if (llvm::count_if(module.getOps<triton::FuncOp>(),
+  if (request.factor != 1 &&
+      llvm::count_if(module.getOps<triton::FuncOp>(),
                      [](triton::FuncOp f) { return f.isPublic(); }) != 1) {
     report.reason = "EXPECTED_SINGLE_PUBLIC_ENTRY";
     return report;
   }
-  module.walk([&](Operation *op) {
-    const auto name = op->getName().getStringRef();
-    ++report.operations[name.str()];
-  });
-  // Keep the pre-normalization operation counts in the public analysis.
   request.semanticOnly = true;
-  auto rewrite = probeBlockBatching(module, request);
+  auto rewrite = BatchRewrite(request).rewriteInSandbox(
+      module, BatchRewrite::Mode::Analyze);
   if (failed(rewrite))
     return failure();
-  if (rewrite->status == "REWRITTEN")
-    rewrite->status = "ANALYZED";
-  rewrite->operations = std::move(report.operations);
+  // The source was never normalized. Count its operations, not the sandbox's.
+  if (request.factor != 1) {
+    rewrite->operations.clear();
+    module.walk([&](Operation *op) {
+      ++rewrite->operations[op->getName().getStringRef().str()];
+    });
+  }
   return BatchAnalysisReport(std::move(*rewrite));
 }
 } // namespace mlir::triton::cfg
