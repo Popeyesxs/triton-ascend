@@ -70,8 +70,9 @@ class Affine:
 
 
 def integer(value):
-    if isinstance(value, bool):
-        raise GuardFailure("BOOLEAN_INDEX")
+    if type(value) is int:
+        return value
+    _require(not isinstance(value, bool), "BOOLEAN_INDEX")
     try:
         return operator.index(value)
     except TypeError as error:
@@ -120,17 +121,6 @@ def _grid(grid):
 def _valid_request(axis, factor, unified):
     return (type(axis) is int and axis in (0, 1, 2) and type(factor) is int and factor >= 2
             and (not unified or factor <= 64))
-
-
-def _check_request(guard, arguments, grid, factor, bounds):
-    axis = guard["axis"]
-    unified = guard["version"] == 3
-    _require(_valid_request(axis, factor, unified), "INVALID_BATCH_REQUEST")
-    loop = iteration_schedule(guard, factor) if unified else None
-    if loop is not None:
-        check_iteration_arithmetic(loop, arguments, grid, factor, bounds)
-    tasks = math.prod((n + factor - 1) // factor if d == axis and loop is None else n for d, n in enumerate(grid))
-    _require(tasks <= I32_MAX, "G0_TASK_COUNT_OVERFLOW")
 
 
 def _interval(start, end, access):
@@ -268,14 +258,12 @@ class Domain(_Expressions):
         return checked(address.offset, address.offset + span)
 
 
-def _cv_padding_incomplete(shape, active, width):
+def _cv_prefix_refusal(shape, active, width, axes):
     quantum = min(16, 32 // width)
-    return any(n == 0 or (n + quantum - 1) // quantum != (full + quantum - 1) // quantum
-               for n, full in zip(active, shape))
-
-
-def _cv_reduction_incomplete(shape, active, axes):
-    return any(active[axis] < shape[axis] for axis in axes)
+    if any(not n or (n - 1) // quantum != (full - 1) // quantum for n, full in zip(active, shape)):
+        return "CV_BATCH_PADDING_NOT_PROVEN"
+    if any(active[axis] < shape[axis] for axis in axes):
+        return "CV_BATCH_REDUCTION_MASK_NOT_PROVEN"
 
 
 def _same_expression(a, b):
@@ -340,12 +328,12 @@ class ByteDomain(_Expressions):
         self.absorbed = {}
         loops = access.get("loops", ())
         _require(isinstance(loops, (tuple, list)) and len(loops) <= 8, "INVALID_LOOP_DOMAIN")
-        counts = []
+        full = [*grid, *self.shape]
         for loop in loops:
             identity = integer(loop["id"])
             _require(identity >= 0 and identity not in self.loop_axes, "INVALID_LOOP_DOMAIN")
-            lower, upper_expr, step, full = _loop_values(loop, arguments, grid, bounds)
-            upper_lo, upper = upper_expr.bounds(full)
+            lower, upper_expr, step, box = _loop_values(loop, arguments, grid, bounds)
+            upper_lo, upper = upper_expr.bounds(box)
             bits = self.bits(loop["bits"])
             _require(step > 0, "UNPROVEN_POSITIVE_LOOP_STEP")
             stride = step
@@ -365,10 +353,9 @@ class ByteDomain(_Expressions):
             # Each original program still increments its last IV by step.
             if count:
                 checked(lower.offset, lower.offset + (count - 1) * stride + step, bits)
-            position = 3 + len(self.shape) + len(counts)
-            self.loop_axes[identity] = (position, lower.offset, stride, bits)
-            counts.append(count)
-        self.loop_counts = tuple(counts)
+            self.loop_axes[identity] = (len(full), lower.offset, stride, bits)
+            full.append(count)
+        self.loop_counts = tuple(full[-len(loops):]) if loops else ()
         self.program_splits = {}
         # Only a bound proof owns stable access identities. Divisibility and
         # pointer bounds are launch facts, independent of this structural cache.
@@ -376,7 +363,6 @@ class ByteDomain(_Expressions):
         key = id(access), projected
         if key not in schema:
             schema[key] = self._scan_splits(access, loops, projected)
-        full = [*grid, *self.shape, *counts]
         for axis, divisor in schema[key]:
             _require(grid[axis] % divisor == 0, "NON_RECTANGULAR_PROGRAM_SPLIT")
             self.program_splits[axis] = (divisor, len(full))
@@ -424,23 +410,20 @@ class ByteDomain(_Expressions):
                 _require(0 <= axis < 3 and 0 < divisor <= I32_MAX, "INVALID_PROGRAM_SPLIT")
                 _require(splits.setdefault(axis, divisor) == divisor, "INCOMPATIBLE_PROGRAM_SPLITS")
                 continue
-            for operand in reversed(node):
-                if isinstance(operand, list):
-                    pending.append(operand)
+            pending.extend(item for item in reversed(node) if isinstance(item, list))
         _require(not pending, "ANALYSIS_BUDGET_EXCEEDED")
         return tuple(sorted(splits.items()))
 
     def coordinate(self, node):
         name = node[0]
         coefficients = [0] * len(self.full)
+        lower, step = 0, 1
         if name == "iv":
             identity = integer(node[1])
             _require(identity in self.loop_axes, "UNSUPPORTED_LOOP_CAPTURE")
             axis, lower, step, bits = self.loop_axes[identity]
             _require(self.bits(node[2]) == bits, "INVALID_LOOP_DOMAIN")
-            coefficients[axis] = step
-            return Affine(lower, tuple(coefficients))
-        if name == "coord":
+        elif name == "coord":
             axis = integer(node[1]) + 3
             _require(3 <= axis < 3 + len(self.shape) and self.full[axis] == integer(node[2]), "INVALID_LOCAL_AXIS")
         elif name == "pid":
@@ -456,8 +439,8 @@ class ByteDomain(_Expressions):
                 axis = split[1]
         else:
             raise GuardFailure("UNSUPPORTED_GUARD_EXPRESSION")
-        coefficients[axis] = 1
-        return Affine(0, tuple(coefficients))
+        coefficients[axis] = step
+        return Affine(lower, tuple(coefficients))
 
     def check_pointers(self, pointer, nodes, last_byte=0):
         # Private proofs already intern children. For direct calls, use an
@@ -551,16 +534,17 @@ class ByteDomain(_Expressions):
         # to prove the zero-filled reduction lanes of a transposed operand.
         before = self.budget
         active = self._cv_prefix(mask, reason)
-        _require(not _cv_padding_incomplete(self.shape, active, width), reason)
-        if axes:
+        failure = _cv_prefix_refusal(self.shape, active, width, axes or ())
+        if axes and failure != reason:
             # Preserve both charges. Replay a short budget in predicate order.
             cost = before - self.budget
-            reason = "CV_BATCH_REDUCTION_MASK_NOT_PROVEN"
             if self.budget < cost:
-                self._cv_prefix(mask, reason, axes)
-            else:
-                _require(not _cv_reduction_incomplete(self.shape, active, axes), reason)
+                self._cv_prefix(mask, "CV_BATCH_REDUCTION_MASK_NOT_PROVEN", axes)
+                return
+            if not failure:
                 self.budget -= cost
+        if failure:
+            raise GuardFailure(failure)
 
     def _cv_prefix(self, mask, reason=None, reduction=()):
         """Static filtering skips unknown clauses. A runtime proof requires every clause."""
@@ -775,11 +759,8 @@ def static_cv_mask_refusal(guard):
         domain.allowed = ("const", "coord", "addi", "subi", "muli", "extsi", "extui", "trunci")
         domain.budget = 256
         active = domain._cv_prefix(access.get("mask"))
-        if _cv_padding_incomplete(shape, active, width):
-            return "CV_BATCH_PADDING_NOT_PROVEN"
-        if _cv_reduction_incomplete(shape, active, reduction_axes.get(aid, ())):
-            return "CV_BATCH_REDUCTION_MASK_NOT_PROVEN"
-    return None
+        if reason := _cv_prefix_refusal(shape, active, width, reduction_axes.get(aid, ())):
+            return reason
 
 
 def iteration_schedule(guard, factor):
@@ -887,7 +868,7 @@ def _check_byte_accesses(guard, arguments, grid, bounds):
             ranges.append(interval)
     if unified and policy is None:
         if terminal:
-            _require(len(writes) == 1 and terminal == devices and max(terminal) < writes[0]
+            _require(len(writes) == 1 and terminal == devices and terminal[-1] < writes[0]
                      and not any(a["volatile"] for a in accesses), "INVALID_EFFECT_DEPENDENCY")
         else:
             _require(not writes or not devices, "UNPROVEN_MEMORY_NONINTERFERENCE")
@@ -925,7 +906,16 @@ def check_guard(guard, arguments, grid, factor):
             _require(_valid_header(guard, factor), "INVALID_GUARD_SCHEMA")
             grid = _grid(grid)
         bounds = {}
-        _check_request(guard, arguments, grid, factor, bounds)
+        axis = guard["axis"]
+        unified = guard["version"] == 3
+        _require(_valid_request(axis, factor, unified), "INVALID_BATCH_REQUEST")
+        loop = iteration_schedule(guard, factor) if unified else None
+        if loop is not None:
+            check_iteration_arithmetic(loop, arguments, grid, factor, bounds)
+        tasks = math.prod(grid)
+        if loop is None:
+            tasks = tasks // grid[axis] * ((grid[axis] + factor - 1) // factor)
+        _require(tasks <= I32_MAX, "G0_TASK_COUNT_OVERFLOW")
         if guard["version"] == 1:
             ranges = [Domain(arguments, grid).interval(access) for access in guard["accesses"]]
         else:
