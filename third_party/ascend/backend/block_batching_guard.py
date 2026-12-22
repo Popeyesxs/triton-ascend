@@ -390,10 +390,8 @@ class ByteDomain(_Expressions):
     def _scan_splits(self, access, loops, projected):
         checks = access.get("pointer_checks", ())
         if isinstance(self.arguments, _BoundArguments) and isinstance(checks, (list, tuple)):
-            roots = 2 + len(checks) + 3 * len(loops)
-            if projected:
-                roots += len(access["positive"]) + len(access["checks"])
-            if roots <= self.arguments.schema.free_roots:
+            extra = len(access["checks"]) + len(access["positive"]) if projected else 0
+            if 2 + len(checks) + 3 * len(loops) + extra <= self.arguments.schema.free_roots:
                 return ()
         pending = [access.get("offset"), access.get("mask")]
         if projected:
@@ -623,49 +621,42 @@ class ByteDomain(_Expressions):
                 if not (index.offset == limit if predicate == "eq" else index.offset < limit):
                     return None
                 continue
-            nonzero = [axis for axis, c in enumerate(index.coefficients) if c]
-            if index.offset < 0 or min(index.coefficients) < 0:
+            coeff = index.coefficients
+            if index.offset < 0 or min(coeff) < 0:
                 continue
             remaining = limit - index.offset
+            nonzero = [axis for axis, c in enumerate(coeff) if c]
             if predicate == "eq":
-                # A nonnegative affine sum equals zero only at zero on each
-                # participating axis. Other equalities retain the full box.
-                if remaining == 0:
+                # A nonnegative sum is zero only when all its terms are zero.
+                if not remaining:
                     for axis in nonzero:
                         counts[axis] = min(counts[axis], 1)
                 continue
             if remaining <= 0:
                 return None
-            if len(nonzero) == 1 and index.coefficients[nonzero[0]] == 1:
+            if len(nonzero) == 1 and coeff[nonzero[0]] == 1:
                 axis = nonzero[0]
                 counts[axis] = min(counts[axis], remaining)
             elif len(nonzero) == 2:
-                # Merge a program or loop tile only when its exact flattening
-                # also matches the address. Padded K lanes then have no span.
-                locals_ = range(3, 3 + len(self.shape))
-                loops = range(locals_.stop, locals_.stop + len(self.loop_axes))
-                g, local = nonzero if nonzero[1] in locals_ else reversed(nonzero)
-                if local not in locals_ or (g >= 3 and g not in loops):
+                # Flatten only a program/IV and a matching local address stride.
+                local_axes = range(3, 3 + len(self.shape))
+                g, local = nonzero if nonzero[1] in local_axes else reversed(nonzero)
+                if local not in local_axes or g in local_axes or g >= local_axes.stop + len(self.loop_axes):
                     continue
                 block = self.full[local]
-                if (index.coefficients[g] != block or index.coefficients[local] != 1
+                if (coeff[g] != block or coeff[local] != 1
                         or address.coefficients[g] != address.coefficients[local] * block):
                     continue
                 total = min(remaining, counts[g] * block)
-                key = (g, local)
-                merged[key] = min(merged.get(key, total), total)
-                counts[g] = min(counts[g], (total + block - 1) // block)
+                merged[g, local] = min(merged.get((g, local), total), total)
+                counts[g] = (total + block - 1) // block
                 counts[local] = min(counts[local], total)
-        covered = set()
         dimensions = []
         for (g, local), count in merged.items():
-            if g in covered or local in covered:
-                continue
-            covered.update((g, local))
-            dimensions.append((address.coefficients[local], count))
-        dimensions += [(stride, counts[axis])
-                       for axis, stride in enumerate(address.coefficients)
-                       if axis not in covered]
+            if counts[g] is not None and counts[local] is not None:
+                dimensions.append((address.coefficients[local], count))
+                counts[g] = counts[local] = None
+        dimensions += [(c, n) for c, n in zip(address.coefficients, counts) if n is not None]
         if any(count <= 0 for _, count in dimensions):
             return None
         span = positive_span(dimensions, width - 1, lambda: exclusive, overlap_reason)
@@ -908,12 +899,10 @@ def _failure_reason(error):
 def check_guard(guard, arguments, grid, factor):
     """Prove a schema 1/2/3 plan without changing arguments or device state."""
     try:
-        if isinstance(arguments, _BoundArguments):
-            schema = arguments.schema
-        else:
+        schema = arguments.schema if isinstance(arguments, _BoundArguments) else None
+        if schema is None:
             _require(_valid_header(guard, factor), "INVALID_GUARD_SCHEMA")
-            grid = _grid(grid)
-            schema = _ProofSchema()
+            grid, schema = _grid(grid), _ProofSchema()
         # Only the private copy survives a call. Publish the complete request
         # before doing any launch-dependent arithmetic.
         if schema.request is None:
@@ -921,12 +910,11 @@ def check_guard(guard, arguments, grid, factor):
             _require(_valid_request(axis, factor, unified), "INVALID_BATCH_REQUEST")
             schema.request = axis, iteration_schedule(guard, factor) if unified else None
         axis, loop = schema.request
-        bounds = {}
-        if loop is not None:
-            check_iteration_arithmetic(loop, arguments, grid, factor, bounds)
-        tasks = math.prod(grid)
+        bounds, tasks = {}, math.prod(grid)
         if loop is None:
             tasks = tasks // grid[axis] * ((grid[axis] + factor - 1) // factor)
+        else:
+            check_iteration_arithmetic(loop, arguments, grid, factor, bounds)
         _require(tasks <= I32_MAX, "G0_TASK_COUNT_OVERFLOW")
         if guard["version"] == 1:
             ranges = [Domain(arguments, grid).interval(access) for access in guard["accesses"]]
