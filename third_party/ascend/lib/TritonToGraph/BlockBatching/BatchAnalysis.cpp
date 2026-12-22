@@ -49,9 +49,14 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch, Value group) {
                      });
   const auto &facts = plan->facts();
   SmallVector<unsigned> counts(request.cv ? 0 : facts.accesses().size());
-  auto checkEffect = [&](Operation *op) -> WalkResult {
+  SmallVector<Operation *, 8> observed;
+  auto checkEffect = [&](Operation *op, bool defer = false) -> WalkResult {
     if (!isa<triton::LoadOp, triton::StoreOp>(op))
       return WalkResult::advance();
+    if (defer) {
+      observed.push_back(op);
+      return WalkResult::advance();
+    }
     auto id = dyn_cast_or_null<IntegerAttr>(op->removeAttr(effectID));
     if (!id || id.getInt() < 0 || size_t(id.getInt()) >= counts.size() ||
         (views && workspace.semanticAccesses[id.getInt()] != op) ||
@@ -67,7 +72,7 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch, Value group) {
     return function.emitError("missing or invalid planned memory effect");
   unsigned generated = 0;
   auto checked = module.walk([&](Operation *op) -> WalkResult {
-    if (!views && !request.cv && checkEffect(op).wasInterrupted())
+    if (!request.cv && checkEffect(op, views).wasInterrupted())
       return WalkResult::interrupt();
     bool aggregation = !request.cv && isa<triton::ReduceOp, triton::ScanOp>(op);
     auto id =
@@ -115,9 +120,17 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch, Value group) {
     if (workspace.semanticAccesses.size() != outcomes.size() ||
         failed(verifyEffects(workspace.semanticAccesses)))
       return function.emitError("missing or invalid planned memory effect");
-    if (failed(rewriteViews(group)) ||
-        function.walk(checkEffect).wasInterrupted())
+    if (failed(rewriteViews(group)))
       return failure();
+    if (llvm::any_of(outcomes,
+                     [](const auto &result) { return result.projection; })) {
+      if (function.walk([&](Operation *op) { return checkEffect(op); })
+              .wasInterrupted())
+        return failure();
+    } else
+      for (Operation *op : observed)
+        if (checkEffect(op).wasInterrupted())
+          return failure();
   }
   if (request.cv)
     return success();
