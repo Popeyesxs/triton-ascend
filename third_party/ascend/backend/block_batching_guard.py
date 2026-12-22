@@ -289,13 +289,17 @@ def _same_expression(a, b):
     return True
 
 
+_loop_nodes = operator.itemgetter("lower", "upper", "step")
+
+
 def _loop_values(loop, arguments, grid, bounds, grouped=False):
     # Loop expressions use the original grid even for a physical layout.
     # A shared ID alone does not prove that all three bounds are identical.
-    nodes = [loop[key] for key in ("lower", "upper", "step")]
+    nodes = _loop_nodes(loop)
     identity = loop["id"]
-    if bounds and identity in bounds and _same_expression(nodes, bounds[identity][0]):
-        return bounds[identity][1]
+    previous = bounds.get(identity) if bounds else None
+    if previous and all(a is b or _same_expression(a, b) for a, b in zip(nodes, previous[0])):
+        return previous[1]
     domain = ByteDomain(arguments, grid, {} if grouped else {"pointer_checks": nodes})
     lower, upper, step = map(domain.expression, nodes)
     _require(not grouped or (upper.uniform and step.uniform and step.offset > 0), "INVALID_LOOP_SCHEDULE")
@@ -319,15 +323,18 @@ class ByteDomain(_Expressions):
 
     def __init__(self, arguments, grid, access, bounds=None, *, projected=False):
         self.arguments, self.grid, self.access = arguments, grid, access
-        self.shape = tuple(map(integer, access.get("shape", ())))
-        _require(len(self.shape) <= 8 and all(n > 0 for n in self.shape), "UNSUPPORTED_ACCESS_RANK")
-        self.checks = []
-        self.memo = {}
-        self.budget = _MAX_NODES
-        self.loop_axes = {}
-        self.absorbed = {}
+        schema = arguments.schema if isinstance(arguments, _BoundArguments) and "root" in access else None
+        key = id(access), projected
+        cached = schema.get(key) if schema is not None else None
         loops = access.get("loops", ())
-        _require(isinstance(loops, (tuple, list)) and len(loops) <= 8, "INVALID_LOOP_DOMAIN")
+        if cached is None:
+            self.shape = tuple(map(integer, access.get("shape", ())))
+            _require(len(self.shape) <= 8 and all(n > 0 for n in self.shape), "UNSUPPORTED_ACCESS_RANK")
+            _require(isinstance(loops, (tuple, list)) and len(loops) <= 8, "INVALID_LOOP_DOMAIN")
+        else:
+            self.shape, splits = cached
+        self.checks, self.memo, self.budget = [], {}, _MAX_NODES
+        self.loop_axes, self.absorbed, self.program_splits = {}, {}, {}
         full = [*grid, *self.shape]
         for loop in loops:
             identity = integer(loop["id"])
@@ -355,15 +362,13 @@ class ByteDomain(_Expressions):
                 checked(lower.offset, lower.offset + (count - 1) * stride + step, bits)
             self.loop_axes[identity] = (len(full), lower.offset, stride, bits)
             full.append(count)
-        self.loop_counts = tuple(full[-len(loops):]) if loops else ()
-        self.program_splits = {}
-        # Only a bound proof owns stable access identities. Divisibility and
-        # pointer bounds are launch facts, independent of this structural cache.
-        schema = arguments.schema if isinstance(arguments, _BoundArguments) and "root" in access else {}
-        key = id(access), projected
-        if key not in schema:
-            schema[key] = self._scan_splits(access, loops, projected)
-        for axis, divisor in schema[key]:
+        self.loop_counts = full[3 + len(self.shape):]
+        # The split scan follows the loop proof. Only its static inputs survive a launch.
+        if cached is None:
+            splits = self._scan_splits(access, loops, projected)
+            if schema is not None:
+                schema[key] = self.shape, splits
+        for axis, divisor in splits:
             _require(grid[axis] % divisor == 0, "NON_RECTANGULAR_PROGRAM_SPLIT")
             self.program_splits[axis] = (divisor, len(full))
             full[axis] //= divisor
@@ -376,9 +381,9 @@ class ByteDomain(_Expressions):
         self.full = tuple(full)
         # Scalar arguments and the original grid are fixed for this proof.
         # Equal extents alone do not establish equal IVs or PID coordinates.
-        if isinstance(schema, _ProofSchema) and arguments.proofs is not None:
+        if schema is not None and arguments.proofs is not None:
             domain = (projected, self.shape, self.full, tuple(self.loop_axes.items()), tuple(self.absorbed.items()),
-                      tuple(self.program_splits.items()))
+                      splits)
             # Accesses run serially. Failure aborts this proof, including its memo.
             self.memo = arguments.proofs.setdefault(domain, self.memo)
 
@@ -394,8 +399,8 @@ class ByteDomain(_Expressions):
         if projected:
             pending.extend(access["positive"] + access["checks"])
         pending.extend(checks)
-        if loops:
-            pending.extend(loop[k] for loop in loops for k in ("lower", "upper", "step"))
+        for loop in loops:
+            pending.extend(_loop_nodes(loop))
         pending.reverse()
         splits = {}
         for _ in range(_MAX_NODES):

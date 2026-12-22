@@ -1280,6 +1280,20 @@ def test_bound_proof_separates_induction_origins():
     assert not expected[0] and guard_module.RuntimeGuard(spec, 2)(args, grid) == expected
 
 
+def test_bound_domain_rechecks_distinct_loop_steps_and_dynamic_split():
+    zero = ['const', 0, 32]
+    loop = dict(id=0, lower=zero, upper=['arg', 2, 32], step=['const', 1, 32], bits=32)
+    first = dict(root=0, bytes=4, write=False, offset=['pid_rem', 0, 2, 32], mask=None, shape=[],
+                 pointer_checks=[], loops=[loop], volatile=False, device_address=False)
+    spec = _guard_spec(3, [first, dict(first, root=1, loops=[dict(loop, step=['arg', 3, 32])])])
+    bound = guard_module.RuntimeGuard(spec, 2)
+    for size, step, reason in [(4, 1, 'PROVEN_AT_RUNTIME'), (3, 0, 'NON_RECTANGULAR_PROGRAM_SPLIT'),
+                               (4, 0, 'UNPROVEN_POSITIVE_LOOP_STEP'), (6, 2, 'PROVEN_AT_RUNTIME')]:
+        args, grid = [4096, 8192, 8, step], (size, 1, 1)
+        assert bound(args, grid) == guard_module.check_guard(spec, args, grid, 2)
+        assert bound(args, grid)[1] == reason
+
+
 def test_bound_schedule_does_not_cache_launch_arithmetic(monkeypatch):
     zero = ['const', 0, 32]
     loop = dict(id=0, lower=zero, upper=['arg', 1, 32], step=['const', 1, 32], bits=32)
