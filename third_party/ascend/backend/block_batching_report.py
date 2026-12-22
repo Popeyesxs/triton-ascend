@@ -5,6 +5,8 @@ Source/layout checks precede backend code generation. Final contract checks
 follow successful compilation and verification of the output binary.
 UB numbers are optional diagnostics, not another resource admission gate.
 """
+from math import prod
+
 from .block_batching import _is_cv_report
 from .block_batching_guard import (GuardFailure, _index, _layout_proofs, _matches_int, _same_expression,
                                    _valid_request, _valid_shape, cv_reduction_axes, validate_plan_binding)
@@ -139,11 +141,23 @@ def _layout_policy(report, current=False):
                 return False, mismatch
             # A planned view may stay semantic. Only the emitted bridge consumes a physical proof.
             if a["rewritten"]:
+                # Only materialized slots have a physical shape. Scalar joint
+                # stores retain their separate source rows and alias hull.
+                check = next(checks, {})
+                shape, axes = a["original_shape"], a["local_axes"]
+                if (not _valid_shape(shape) or not shape or not _same_expression(shape, guard["accesses"][i]["shape"])
+                        or not isinstance(axes, list) or not axes or len(axes) > len(shape)
+                        or not (_same_expression(axes, list(range(len(axes))))
+                                or (len(shape) == 2 and _same_expression(axes, [1])))):
+                    return False, mismatch
+                target = shape[len(axes) - 1:]
+                target[axes[0]] = prod(shape[j] for j in axes) * report["lane_width"]
                 if ((a.get("action"), a.get("bridge")) not in (("MemoryView", "ordered_view"),
                                                                ("PointwiseRegion", "direct_pointwise"))
                         or a.get("proof_scope") != "original_and_layout_runtime_guard"
                         or a.get("expected_memory_form") != "strided_block_candidate"
-                        or a.get("requires_layout_guard") is not True or next(checks, {}).get("access_id") != i):
+                        or a.get("requires_layout_guard") is not True or check.get("access_id") != i
+                        or not _same_expression(check["shape"], target)):
                     return False, mismatch
             elif (a.get("bridge") != "not_applied" or a.get("proof_scope") != "existing_guard_no_wrap"
                   or a.get("expected_memory_form") != "semantic"):

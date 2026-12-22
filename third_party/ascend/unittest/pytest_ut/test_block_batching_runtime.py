@@ -1351,14 +1351,15 @@ def test_bound_schema_reuses_only_validated_slots(monkeypatch):
 
 @pytest.mark.parametrize("change", ["missing", "empty", "duplicate", "axis", "boolean_id", "legacy", "float",
                                     "rewritten", "no_check", "extra_check", "wrong_check", "no_schedule",
-                                    "suppressed", "keep", "root", "bytes", "loops", "bridge", "scope", "form"])
+                                    "suppressed", "keep", "root", "bytes", "loops", "bridge", "scope", "form",
+                                    "original_shape", "axes", "physical_shape", "boolean_extent"])
 def test_native_layout_covers_exactly_the_guarded_accesses(change):
     reports = importlib.import_module(PACKAGE + '.block_batching_report')
     report = _candidate_grid('lanes', 2)['block_batching']
     report.update(owner='block_batching', layout=dict(planner_version=3, accesses=[]))
     rows = report['layout']['accesses']
     for i in range(2):
-        rows.append(dict(access_id=i, rewritten=i == 1, selected_grid_axis=2, original_shape=[4],
+        rows.append(dict(access_id=i, rewritten=i == 1, selected_grid_axis=2, original_shape=[4], local_axes=[0],
                          symbolic_bridge="not_required", action="MemoryView", requires_layout_guard=True,
                          bridge="ordered_view" if i else "not_applied",
                          proof_scope="original_and_layout_runtime_guard" if i else "existing_guard_no_wrap",
@@ -1366,7 +1367,7 @@ def test_native_layout_covers_exactly_the_guarded_accesses(change):
     one = ['const', 1, 64]
     checks = [dict(access_id=1, version=1, axis=2, factor=2, root=1, bytes=4, shape=[8], loops=[],
                    positive=[one], checks=[one], pointer_checks=[one, one])]
-    sources = [dict(root=i, bytes=4, loops=[], device_address=False) for i in range(2)]
+    sources = [dict(root=i, bytes=4, shape=[4], loops=[], device_address=False) for i in range(2)]
     report['guard'].update(accesses=sources, layout_checks=checks)
     assert reports.vv_layout_refusal(report, current=True) is None
     if change == "missing":
@@ -1393,6 +1394,12 @@ def test_native_layout_covers_exactly_the_guarded_accesses(change):
         rows[1]["action"] = "Keep"
     elif change in ("bridge", "scope", "form"):
         rows[0][{"bridge": "bridge", "scope": "proof_scope", "form": "expected_memory_form"}[change]] = "bad"
+    elif change == "original_shape":
+        rows[1]["original_shape"] = [27]
+    elif change == "axes":
+        rows[1]["local_axes"] = [False]
+    elif change in ("physical_shape", "boolean_extent"):
+        checks[0]["shape"] = [4 if change == "physical_shape" else True]
     elif change == "extra_check":
         checks.append(dict(access_id=1))
     elif change == "wrong_check":
