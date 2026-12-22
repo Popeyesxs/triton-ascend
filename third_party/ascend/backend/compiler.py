@@ -81,7 +81,7 @@ from triton.backends.ascend.block_batching_report import (
     VALIDATION_POLICY,
     CV_AUTO_BLOCKIFY_LOWERINGS,
     CV_MASKED_BATCH_LOWERINGS,
-    admit_batch_rewrite,
+    _admit_rewrite,
     validate_compilation_result,
 )
 from triton.backends.ascend.program_grid import (
@@ -445,7 +445,7 @@ def make_ttir(mod, metadata, opt):
         _remove_attr = getattr(ascend.ir, "remove_attr", None)
         if _remove_attr is not None:
             _remove_attr(mod, "hacc.block_batching_grid")
-        decline = admit_batch_rewrite(report, opt, layout_policy, batch_source, native=native)
+        decline = _admit_rewrite(report, opt, layout_policy, batch_source, native=native)
         if decline is not None:
             return decline
         report["plan_id"] = metadata["hash"]

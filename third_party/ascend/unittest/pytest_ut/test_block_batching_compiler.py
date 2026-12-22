@@ -1108,11 +1108,22 @@ def test_vv_physical_access_cannot_be_relabelled_as_semantic(tmp_path):
     report, *native = ascend.passes.ttir._rewrite_vv(module, 2, 0, "auto")
     options = SimpleNamespace(block_batching_factor=2, block_batching_layout="auto",
                               block_batching_implementation=report["implementation_version"])
-    assert lowering_reports.admit_batch_rewrite(dict(report), options, "auto", "input", native=native) is None
+    assert lowering_reports._admit_rewrite(dict(report), options, "auto", "input", native=native) is None
     layout, guard = map(json.loads, native)
     slot = guard["layout_checks"].pop(0)["access_id"]
     layout["accesses"][slot].update(rewritten=False, bridge="not_applied", proof_scope="existing_guard_no_wrap",
                                     expected_memory_form="semantic")
     report.update(layout_json=json.dumps(layout), guard_json=json.dumps(guard))
     with pytest.raises(lowering_reports.BatchCompileError, match="CANDIDATE_LAYOUT_MISMATCH"):
-        lowering_reports.admit_batch_rewrite(report, options, "auto", "input", native=native)
+        lowering_reports._admit_rewrite(report, options, "auto", "input", native=native)
+
+
+def test_vv_internal_admission_consumes_emitted_geometry(tmp_path, monkeypatch):
+    report, *native = ascend.passes.ttir._rewrite_vv(parse(tmp_path, pointwise(0)), 2, 0, "auto")
+    options = SimpleNamespace(block_batching_factor=2, block_batching_layout="auto",
+                              block_batching_implementation=report["implementation_version"])
+    strict = dict(report)
+    assert lowering_reports.admit_batch_rewrite(strict, options, "auto", "input") is None
+    monkeypatch.setattr(lowering_reports, "_layout_proofs", lambda *_: pytest.fail("repeated physical proof"))
+    assert lowering_reports._admit_rewrite(report, options, "auto", "input", native=native) is None
+    assert report == strict

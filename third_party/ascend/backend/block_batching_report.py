@@ -48,13 +48,17 @@ def _has_dot(mod):
     return found
 
 
-def admit_batch_rewrite(report, opt, layout_policy, batch_source, *, native=None):
+def admit_batch_rewrite(report, opt, layout_policy, batch_source):
+    return _admit_rewrite(report, opt, layout_policy, batch_source)
+
+
+def _admit_rewrite(report, opt, layout_policy, batch_source, *, native=None):
     """Decode native proofs and record admission only after both TTIR checks pass."""
     if native is not None and (len(native) != 2 or report.get("layout_json") is not native[0]
                                or report.get("guard_json") is not native[1]):
         raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
     try:
-        return _admit_batch_rewrite(report, opt, layout_policy, batch_source)
+        return _admit_batch_rewrite(report, opt, layout_policy, batch_source, native is not None)
     except RecursionError:
         # Older native proofs can exceed either the decoder or the signer stack.
         return BatchDecline("ANALYSIS_BUDGET_EXCEEDED", "ttir")
@@ -66,7 +70,7 @@ def _matches_implementation(report, version):
     return _matches_int(report, "implementation_version", version)
 
 
-def _admit_batch_rewrite(report, opt, layout_policy, batch_source):
+def _admit_batch_rewrite(report, opt, layout_policy, batch_source, verified):
     import json
     if not _matches_implementation(report, opt.block_batching_implementation):
         raise BatchCompileError("REWRITER_IMPLEMENTATION_MISMATCH", stage="ttir")
@@ -104,7 +108,9 @@ def _admit_batch_rewrite(report, opt, layout_policy, batch_source):
     if refusal:
         analysis = dict(stage="source", computation=report["computation"], operations=report["operations"])
         return BatchDecline(refusal, "ttir", analysis=analysis)
-    refusal = vv_layout_refusal(report, current=True)
+    # Only the compiler receives both strings directly from the emitting call.
+    # Standalone reports and older bindings still need the full physical join.
+    refusal = vv_layout_refusal(report, current=not verified)
     if refusal:
         analysis = {key: report[key] for key in ("selected_axis", "operations", "layout", "computation")}
         return BatchDecline(refusal, "ttir", analysis=analysis)
@@ -184,14 +190,15 @@ def _layout_policy(report, current=False):
                         or a.get("requires_layout_guard") is not True or check.get("access_id") != i
                         or not _same_expression(check["shape"], target)):
                     return False, mismatch
-                structured = pointwise = False
-                continue
-            if (a.get("bridge") != "not_applied" or a.get("proof_scope") != "existing_guard_no_wrap"
-                    or a.get("expected_memory_form") != "semantic"):
+            elif (a.get("bridge") != "not_applied" or a.get("proof_scope") != "existing_guard_no_wrap"
+                  or a.get("expected_memory_form") != "semantic"):
                 return False, mismatch
         shape = a.get("original_shape")
-        if not _valid_shape(shape):
+        if not (current and a["rewritten"]) and not _valid_shape(shape):
             invalid = True
+            continue
+        if a.get("rewritten") is True:
+            structured = pointwise = False
             continue
         # A scalar can be shared, but cannot establish an independent row.
         row = sum(d != 1 for d in shape) <= 1
