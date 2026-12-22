@@ -42,6 +42,21 @@ struct BatchAnalysisReport {
   std::map<std::string, unsigned> operations;
 };
 
+// Only source access IDs and the two applied permutations outlive the dot.
+// No operation or region from a discarded matrix attempt may escape.
+struct BatchMatrixContract {
+  struct Mask {
+    struct Input {
+      unsigned access;
+      int32_t axes[2];
+    } inputs[2];
+    llvm::SmallVector<unsigned, 1> outputs;
+  };
+  std::optional<Mask> mask;
+  std::string rejection;
+  bool empty() const { return !mask && rejection.empty(); }
+};
+
 struct BatchRewriteReport : BatchAnalysisReport {
   std::string guardJSON;
   std::string cvMode = "disabled";

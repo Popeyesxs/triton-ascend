@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
+#include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/IR/Verifier.h"
@@ -179,9 +180,7 @@ BatchRewrite::publish(BatchSchedule emitted,
     report.operations.try_emplace("scf.for");
     report.operations.try_emplace("scf.if");
   }
-  BatchGuardWriter::encodeGuard(report, plan->facts(), &plan->effects(),
-                                plan->axis(), plan->factor(), matrix,
-                                plan.get(), layouts);
+  BatchGuardWriter(*plan).encodeGuard(report, matrix, layouts);
   report.status = "REWRITTEN";
   report.reason.clear();
   return std::move(report);

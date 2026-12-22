@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BatchRewrite.h"
+#include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
 #include "TritonToGraph/BlockBatching/BatchLayoutPlan.h"
 #include "TritonToGraph/BlockBatching/BatchLoopForm.h"
 #include "TritonToGraph/BlockBatching/BatchLoopLegality.h"
@@ -215,15 +216,15 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
   if (aggregations)
     result->computationJSON = computationJSON(rewritten && !request.cv);
   if (!rewritten) {
-    if (plan || workspace.facts) {
-      const auto &facts = plan ? plan->facts() : *workspace.facts;
-      const auto *effects = plan             ? &plan->effects()
-                            : effectsPlanned ? &pendingEffects
-                                             : nullptr;
-      if (!plan && effects && !effects->validFor(facts))
+    if (plan)
+      BatchGuardWriter(*plan).encodeGuard(*result, matrix);
+    else if (workspace.facts) {
+      if (effectsPlanned && !pendingEffects.validFor(*workspace.facts))
         return failure();
-      BatchGuardWriter::encodeGuard(*result, facts, effects, axis,
-                                    request.factor, matrix, plan.get());
+      BatchGuardWriter(*workspace.facts,
+                       effectsPlanned ? &pendingEffects : nullptr, axis,
+                       request.factor)
+          .encodeGuard(*result, {});
     }
   } else if (result->guardJSON.empty()) {
     result->status = "REJECTED";

@@ -33,20 +33,6 @@ struct BatchEffects {
         terminalReads, [&](unsigned id) { return id < invariantLoads.size(); });
   }
 };
-// Only source access IDs and the two applied permutations outlive the dot.
-// No operation or region from a discarded matrix attempt may escape.
-struct BatchMatrixContract {
-  struct Mask {
-    struct Input {
-      unsigned access;
-      int32_t axes[2];
-    } inputs[2];
-    SmallVector<unsigned, 1> outputs;
-  };
-  std::optional<Mask> mask;
-  std::string rejection;
-  bool empty() const { return !mask && rejection.empty(); }
-};
 
 // All consumers share exactly the decision validated by createChecked. Layout
 // and effect buffers transfer only on success so refusals can still report
@@ -155,19 +141,6 @@ private:
   std::optional<BatchLogicalAxis> loopAxis;
   llvm::SmallVector<BatchAccessLayout, 0> layoutPlans;
   BatchEffects proof;
-};
-// Only a verified rewrite can publish an executable contract.
-struct BatchRewriteReport;
-class BatchGuardWriter {
-  friend class BatchRewrite;
-  friend std::string batchEffectsText(const BatchFacts &);
-  // A missing outcome describes a decline. A verified schedule may have
-  // an empty outcome, for instance when it groups loop iterations.
-  static void
-  encodeGuard(BatchRewriteReport &report, const BatchFacts &facts,
-              const BatchEffects *effects, int axis, int64_t factor,
-              const BatchMatrixContract &matrix, const BatchPlan *plan,
-              std::optional<ArrayRef<BatchLayoutResult>> verified = {});
 };
 } // namespace mlir::triton::cfg
 #endif

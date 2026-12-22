@@ -1,10 +1,36 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #ifndef TRITON_TO_GRAPH_BLOCK_BATCHING_FACTS_JSON_H
 #define TRITON_TO_GRAPH_BLOCK_BATCHING_FACTS_JSON_H
-#include "TritonToGraph/BlockBatching/BatchFacts.h"
+#include "TritonToGraph/BlockBatching/BatchPlan.h"
 #include "llvm/Support/JSON.h"
 
 namespace mlir::triton::cfg {
+struct BatchRewriteReport;
+struct BatchMatrixContract;
+
+// A candidate supplies all accepted facts together. A diagnostic before plan
+// selection can only describe the facts available at the point of refusal.
+class BatchGuardWriter {
+  friend class BatchRewrite;
+  friend std::string batchEffectsText(const BatchFacts &);
+  const BatchFacts &facts;
+  const BatchEffects *effects;
+  int axis;
+  int64_t factor;
+  const BatchPlan *candidate = nullptr;
+
+  explicit BatchGuardWriter(const BatchPlan &plan)
+      : facts(plan.facts()), effects(&plan.effects()), axis(plan.axis()),
+        factor(plan.factor()), candidate(&plan) {}
+  explicit BatchGuardWriter(const BatchFacts &facts,
+                            const BatchEffects *effects = nullptr, int axis = 0,
+                            int64_t factor = 0)
+      : facts(facts), effects(effects), axis(axis), factor(factor) {}
+  void
+  encodeGuard(BatchRewriteReport &report, const BatchMatrixContract &matrix,
+              std::optional<ArrayRef<BatchLayoutResult>> verified = {}) const;
+};
+
 std::string batchEffectsText(const BatchFacts &facts);
 std::string batchLoopText(const BatchLoopFact &loop);
 

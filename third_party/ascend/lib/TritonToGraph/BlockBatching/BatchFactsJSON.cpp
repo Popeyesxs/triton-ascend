@@ -1,6 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/BatchFactsJSON.h"
-#include "TritonToGraph/BlockBatching/BatchPlan.h"
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "llvm/Support/JSON.h"
 #include <type_traits>
@@ -147,8 +146,11 @@ void layoutRow(Proof &proof, Stream &s, const BatchAccessLayout &slot,
 
 void writeMatrix(Proof &proof, Stream &s, const BatchMatrixContract &matrix,
                  const BatchRewriteReport &report) {
-  StringRef lowering = report.cvLowering;
-  if (lowering.contains("uniform_control"))
+  const auto &lowering = report.cvLowering;
+  if (lowering == "static_uniform_control_lanes_v1" ||
+      lowering == "rank3_uniform_control_batch_v1" ||
+      lowering == "m_concat_matmul_uniform_control" ||
+      lowering == "n_concat_matmul_uniform_control")
     s.attributeObject("cv_control_flow_contract", [&] {
       proof.fields(s, "dot_rank", matrix.mask ? 3 : 2, "for_count",
                    report.operations.at("scf.for"), "if_count",
@@ -180,10 +182,9 @@ void writeMatrix(Proof &proof, Stream &s, const BatchMatrixContract &matrix,
 } // namespace
 
 void BatchGuardWriter::encodeGuard(
-    BatchRewriteReport &report, const BatchFacts &facts,
-    const BatchEffects *effects, int axis, int64_t factor,
-    const BatchMatrixContract &matrix, const BatchPlan *candidate,
-    std::optional<ArrayRef<BatchLayoutResult>> verified) {
+    BatchRewriteReport &report, const BatchMatrixContract &matrix,
+    std::optional<ArrayRef<BatchLayoutResult>> verified) const {
+  assert((candidate || !verified) && "cannot publish a pending proof");
   Proof proof{&facts.projection()};
   std::string guard, layout;
   llvm::raw_string_ostream guardOS(guard), layoutOS(layout);
@@ -285,7 +286,7 @@ void BatchGuardWriter::encodeGuard(
 
 std::string batchEffectsText(const BatchFacts &facts) {
   BatchRewriteReport report;
-  BatchGuardWriter::encodeGuard(report, facts, nullptr, 0, 0, {}, nullptr);
+  BatchGuardWriter(facts).encodeGuard(report, {});
   return std::move(report.guardJSON);
 }
 
