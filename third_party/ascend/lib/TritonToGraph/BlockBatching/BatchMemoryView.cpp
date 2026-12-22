@@ -143,7 +143,7 @@ struct ViewEmitter {
   IRMapping bindings{};
   struct View {
     Value scalar, tensor, mask;
-    BatchLayoutResult::Projection proof;
+    std::shared_ptr<const BatchLayoutResult::Projection> proof;
   };
   // A view binds a complete geometry. Different views can still share
   // common subexpressions in the same block and physical shape.
@@ -316,18 +316,15 @@ struct ViewEmitter {
         Value lower = wide(loop.getLowerBound());
         inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
       }
-      if (failed(emitView(slot, fact, view)))
+      if (failed(emitView(plan, fact, view)))
         return failure();
     }
-    if (failed(replaceAccess(op, fact, plan, view)))
-      return failure();
     result.projection = view.proof;
-    return success();
+    return replaceAccess(op, fact, plan, view);
   }
 
-  LogicalResult emitView(const BatchAccessLayout &slot,
+  LogicalResult emitView(const BatchLayoutPlan &plan,
                          const BatchFacts::Access &fact, View &view) {
-    const auto &plan = *slot.geometry;
     int axis = batch.axis();
     unsigned fusedTarget = plan.localAxes.front();
     int64_t count = targetShape[fusedTarget];
@@ -408,7 +405,7 @@ struct ViewEmitter {
     // used by the two byte endpoints and all intermediate no-wrap checks.
     Value offset = local;
     if (!plan.stride->is(1)) {
-      Value stride = slot.elementStride;
+      Value stride = plan.elementStride;
       base = mul(base, stride);
       offset = mul(offset, stride);
     }
@@ -434,12 +431,13 @@ struct ViewEmitter {
     if (!view.scalar || !view.tensor || !mask)
       return function.emitError("invalid projected memory access");
     Value bytes = ir.constant(fact.bytes);
-    auto &proof = view.proof;
-    proof = {{logical, index, endpoint, limit, base, offset},
-             mul(base, bytes),
-             mul(add(base, offset), bytes)};
+    auto proof = std::make_shared<BatchLayoutResult::Projection>();
+    proof->checks = {logical, index, endpoint, limit, base, offset};
     if (moves)
-      proof.checks.push_back(shiftedIndex);
+      proof->checks.push_back(shiftedIndex);
+    proof->byteBase = mul(base, bytes);
+    proof->byteOffset = mul(add(base, offset), bytes);
+    view.proof = std::move(proof);
     return success();
   }
 

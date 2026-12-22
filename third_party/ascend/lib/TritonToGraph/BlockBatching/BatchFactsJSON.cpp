@@ -104,7 +104,7 @@ void layoutRow(BatchFields &proof, Stream &s, const BatchAccessLayout &slot,
   static constexpr StringLiteral masks[] = {
       "unknown", "shared", "independent_axes", "linear_prefix"};
   const auto &plan = *slot.geometry;
-  bool rewritten = outcome.projection.has_value();
+  bool rewritten = bool(outcome.projection);
   bool refused = !outcome.refusal.empty();
   auto action = refused ? BatchLayoutPlan::Keep : plan.action;
   static constexpr StringLiteral actions[] = {"Keep", "MemoryView",
@@ -219,7 +219,7 @@ bool BatchGuardWriter::encodeGuard(
 
         const auto &slot = layouts[id];
         Fragment stride;
-        proof.emit(stride.out, slot.elementStride);
+        proof.emit(stride.out, slot.geometry->elementStride);
         const auto &result = outcome(id);
         layoutRow(proof, l, slot, result, stride);
         if (const auto &view = result.projection) {

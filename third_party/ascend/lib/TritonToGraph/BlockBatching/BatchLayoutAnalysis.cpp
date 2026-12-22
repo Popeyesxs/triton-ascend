@@ -316,7 +316,6 @@ SmallVector<BatchAccessLayout, 0> BatchLayoutPlanner::plan(int axis,
     }
     auto plan = std::make_shared<BatchLayoutPlan>();
     plan->projection = &ir;
-    plan->firstAccess = input.first;
     plan->gridAxis = axis;
     plan->shape = input.fact.shape;
     plan->reason =

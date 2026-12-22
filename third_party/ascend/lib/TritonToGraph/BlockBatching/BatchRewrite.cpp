@@ -606,11 +606,9 @@ bool BatchRewrite::acceptPlan(BatchStrategy strategy,
   // The source location and control context only matter for the chosen axis.
   for (auto &layout : sourceLayouts) {
     const auto &geometry = *layout.geometry;
-    if (geometry.stride)
-      layout.elementStride =
-          geometry.firstAccess == layout.accessID
-              ? geometry.elements.emit(*geometry.projection, *geometry.stride)
-              : sourceLayouts[geometry.firstAccess].elementStride;
+    if (geometry.stride && !geometry.elementStride)
+      geometry.elementStride =
+          geometry.elements.emit(*geometry.projection, *geometry.stride);
     auto *source = workspace.sourceAccesses()[layout.accessID];
     const auto &fact = workspace.facts->access(layout.accessID);
     layout.controlFlowIndependent =

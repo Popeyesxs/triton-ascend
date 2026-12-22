@@ -16,12 +16,13 @@ struct BatchLayoutPlan {
   Action action = Keep;
   BatchProjection *projection = nullptr;
   int gridAxis = -1;
-  unsigned firstAccess = 0; // First source slot with this geometry.
   SmallVector<int64_t> localAxes, shape;
   int64_t tileExtent = 0, origin = 0;
   // Only a selected view needs SSA for the origin and residual weights.
   BatchAffineForm elements;
   std::optional<BatchCoefficient> stride;
+  // Populated in the single-owner sandbox before publishing the selected plan.
+  mutable Value elementStride;
   enum class Bridge { NotRequired, Proven, Unsupported, Unknown };
   Bridge symbolicBridge = Bridge::NotRequired;
   bool symbolic = false;
@@ -51,7 +52,6 @@ struct BatchAccessLayout {
   std::shared_ptr<const BatchLayoutPlan> geometry;
   std::string location;
   bool controlFlowIndependent = false;
-  Value elementStride;
 };
 // Results occupy the same immutable access slots as the accepted plan.
 // Only a refused view overrides the planned action and reason.
@@ -59,10 +59,10 @@ struct BatchLayoutResult {
   StringRef refusal;
   // The enclosing plan owns the projected block, independently of the source.
   struct Projection {
-    SmallVector<Value, 0> checks;
+    SmallVector<Value, 7> checks;
     Value byteBase, byteOffset;
   };
-  std::optional<Projection> projection;
+  std::shared_ptr<const Projection> projection;
 };
 } // namespace mlir::triton::cfg
 #endif
