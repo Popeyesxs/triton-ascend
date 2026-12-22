@@ -530,8 +530,7 @@ private:
 } // namespace
 
 BatchRewrite::Result BatchRewrite::lowerLanes(const MatrixLanes *matrix) {
-  report.selectedAxis = axis;
-  report.laneWidth = request.factor;
+  describeMapping();
   if (failed(addProgramGridHiddenExtentArguments(function, 3)))
     return reject("HIDDEN_ARGUMENT_CONFLICT");
 

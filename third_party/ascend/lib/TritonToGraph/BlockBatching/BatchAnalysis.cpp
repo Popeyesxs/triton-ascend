@@ -94,7 +94,6 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch) {
     if (a.targets.empty() || (!sequential && a.targets.size() != 1))
       return function.emitError("missing VV aggregation correspondence"),
              failure();
-  computationSchedule = sequential ? "sequential_iterations" : "program_lanes";
   return success();
 }
 

@@ -441,8 +441,7 @@ BatchRewrite::Result BatchRewrite::rewriteCV() {
         function.emitError("CV_SPATIAL_GRID_CONTRACT_FAILED");
       return failure();
     }
-    report.selectedAxis = axis;
-    report.laneWidth = request.factor;
+    describeMapping();
     return publish(BatchSchedule::ProgramLanes);
   };
   auto staticLanes = [&](StringRef lowering,

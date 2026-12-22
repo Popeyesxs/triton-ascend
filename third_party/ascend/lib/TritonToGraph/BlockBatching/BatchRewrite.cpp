@@ -211,9 +211,10 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
   // actual generated domains before this single serialization.
   if (failed(result))
     return failure();
-  if (aggregations && result->computationJSON.empty())
-    result->computationJSON = computationJSON();
-  if (result->status == "REJECTED") {
+  const bool rewritten = result->status == "REWRITTEN";
+  if (aggregations)
+    result->computationJSON = computationJSON(rewritten && !request.cv);
+  if (!rewritten) {
     if (plan || workspace.facts) {
       const auto &facts = plan ? plan->facts() : *workspace.facts;
       const auto *effects = plan             ? &plan->effects()
@@ -224,12 +225,12 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
       BatchGuardWriter::encodeGuard(*result, facts, effects, axis,
                                     request.factor, matrix, plan.get());
     }
-  } else if (result->status == "REWRITTEN" && result->guardJSON.empty()) {
+  } else if (result->guardJSON.empty()) {
     result->status = "REJECTED";
     applyBatchDiagnostic(*result,
                          snapshotBatchDiagnostic(module, "analysis",
                                                  "ANALYSIS_BUDGET_EXCEEDED"));
-  } else if (commit && result->status == "REWRITTEN") {
+  } else if (commit) {
     source->setAttrs(module->getAttrs());
     retired.takeBody(source.getBodyRegion());
     source.getBodyRegion().takeBody(module.getBodyRegion());
@@ -668,8 +669,7 @@ BatchRewrite::Result BatchRewrite::rewriteVV() {
 
 BatchRewrite::Result BatchRewrite::rewriteSequential(scf::ForOp scheduledLoop) {
   report.vvLowering = "sequential_iterations_v1";
-  report.selectedAxis = plan->axis();
-  report.laneWidth = plan->factor();
+  describeMapping();
   if (failed(verifyEffects(workspace.sourceAccesses())))
     return module.emitError("missing source VV effect"), failure();
   workspace.invalidateSource();

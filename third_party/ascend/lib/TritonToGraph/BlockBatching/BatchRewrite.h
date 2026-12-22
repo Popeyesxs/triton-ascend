@@ -59,7 +59,6 @@ private:
     bool valid() const { return type && axis >= 0 && axis < type.getRank(); }
   };
   std::optional<SmallVector<Aggregation, 0>> aggregations;
-  StringRef computationSchedule;
   BatchMatrixContract matrix;
   bool effectsPlanned = false;
   BatchRewriteReport report;
@@ -78,7 +77,11 @@ private:
   void describeComputation();
   FailureOr<StringRef> analyzeAggregation();
   std::optional<BatchDiagnostic> analyzeVariation(int candidate);
-  std::string computationJSON() const;
+  std::string computationJSON(bool mapped) const;
+  void describeMapping() {
+    report.selectedAxis = plan->axis();
+    report.laneWidth = plan->factor();
+  }
   void markAggregations();
   LogicalResult verifyEffects(ArrayRef<Operation *> effects);
   LogicalResult verifyEmission(bool maskedBatch = false);

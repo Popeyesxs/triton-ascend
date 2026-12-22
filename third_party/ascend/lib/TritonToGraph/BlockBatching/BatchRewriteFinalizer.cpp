@@ -30,7 +30,7 @@ LogicalResult BatchRewrite::verifyEffects(ArrayRef<Operation *> effects) {
   return success();
 }
 
-std::string BatchRewrite::computationJSON() const {
+std::string BatchRewrite::computationJSON(bool mapped) const {
   std::string result;
   llvm::raw_string_ostream out(result);
   llvm::json::OStream s(out);
@@ -91,12 +91,13 @@ std::string BatchRewrite::computationJSON() const {
     }
   });
   s.attribute("lane_policy", "separate_original_domains");
-  if (!computationSchedule.empty())
-    s.attribute("schedule", computationSchedule);
+  if (mapped)
+    s.attribute("schedule", plan->preservesGrid() ? "sequential_iterations"
+                                                  : "program_lanes");
   s.attribute("scope", "normalized_original_program");
-  if (!computationSchedule.empty())
+  if (mapped)
     s.attribute("stage", "semantic_ttir_before_memory_views");
-  s.attribute("version", computationSchedule.empty() ? 1 : 2);
+  s.attribute("version", mapped ? 2 : 1);
   s.objectEnd();
   return result;
 }
