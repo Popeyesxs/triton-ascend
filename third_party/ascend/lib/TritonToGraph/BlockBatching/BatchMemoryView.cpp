@@ -12,6 +12,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
@@ -26,7 +27,7 @@ struct ColumnRegion {
   DenseSet<Operation *> loads, stores;
   bool needsActiveMask = false;
   // Keep the proven scalar or splat once for both variation and emission.
-  DenseMap<Value, OpFoldResult> checked;
+  llvm::SmallMapVector<Value, OpFoldResult, 8> checked;
   unsigned budget = 4096;
 
   static OpFoldResult uniformInput(Value value) {
@@ -101,12 +102,17 @@ struct ColumnRegion {
     if (laneWidth)
       semanticShape.insert(semanticShape.begin(), *laneWidth);
 
-    // Visit each edge, including non-data uses of shared store operands.
+    // Record the producer postorder in access order. Output-only uses
+    // checked by the forward walk below never need materialization.
     llvm::SetVector<Value> pending;
-    for (Operation *op : loads) {
-      if (!supports(cast<triton::LoadOp>(op).getOther()))
+    for (Operation *op : accesses) {
+      if (loads.contains(op)) {
+        if (!supports(cast<triton::LoadOp>(op).getOther()))
+          return false;
+        pending.insert(op->getResult(0));
+      } else if (stores.contains(op) &&
+                 !supports(cast<triton::StoreOp>(op).getValue()))
         return false;
-      pending.insert(op->getResult(0));
     }
     for (size_t i = 0; i < pending.size(); ++i)
       for (OpOperand &use : pending[i].getUses()) {
@@ -120,9 +126,7 @@ struct ColumnRegion {
           pending.insert(user->getResult(0));
         }
       }
-    return llvm::all_of(stores, [&](Operation *op) {
-      return supports(cast<triton::StoreOp>(op).getValue());
-    });
+    return true;
   }
 };
 
@@ -138,6 +142,7 @@ struct ViewEmitter {
   ArrayRef<int64_t> targetShape{};
   DenseMap<int64_t, Value> inductionVars{};
   IRMapping bindings{};
+  unsigned nextProducer = 0;
   struct View {
     Value scalar, tensor, mask;
     const BatchLayoutResult::Projection *proof = nullptr;
@@ -238,36 +243,33 @@ struct ViewEmitter {
   }
 
   Value materializeRegion(Value value) {
-    if (!value || !isa<RankedTensorType>(value.getType()))
+    if (!isa<RankedTensorType>(value.getType()))
       return value;
-    if (Value mapped = bindings.lookupOrNull(value))
-      return mapped;
-    Operation *op = value.getDefiningOp();
-    // Every tensor from a load must have been bound at its rewrite. Recreating
-    // it as an elementwise op would lose its effect identity.
-    auto known = column.checked.find(value);
-    if (!op || known == column.checked.end() || column.loads.contains(op))
-      return {};
     OpBuilder::InsertionGuard guard(r);
-    r.setInsertionPoint(op);
-    auto type = cast<RankedTensorType>(value.getType()).clone(targetShape);
-    auto input = known->second;
-    auto loc = op->getLoc();
-    Value result;
-    if (auto attr = dyn_cast_if_present<Attribute>(input))
-      result = r.create<arith::ConstantOp>(
-          loc, type, DenseElementsAttr::get(type, cast<TypedAttr>(attr)));
-    else if (auto scalar = dyn_cast_if_present<Value>(input))
-      result = r.create<triton::SplatOp>(loc, type, scalar);
-    else {
-      auto operands = llvm::map_to_vector(
-          op->getOperands(), [&](Value v) { return materializeRegion(v); });
-      if (llvm::is_contained(operands, Value{}))
+    auto order = column.checked.getArrayRef();
+    while (!bindings.contains(value) && nextProducer < order.size()) {
+      auto [source, input] = order[nextProducer++];
+      if (bindings.contains(source))
+        continue;
+      Operation *op = source.getDefiningOp();
+      if (column.loads.contains(op))
         return {};
-      result = cloneBatchLeaf(r, op, operands, type)->getResult(0);
+      r.setInsertionPoint(op);
+      auto type = cast<RankedTensorType>(source.getType()).clone(targetShape);
+      auto loc = op->getLoc();
+      if (auto attr = dyn_cast_if_present<Attribute>(input))
+        bindings.map(
+            source,
+            r.create<arith::ConstantOp>(
+                 loc, type, DenseElementsAttr::get(type, cast<TypedAttr>(attr)))
+                .getResult());
+      else if (auto scalar = dyn_cast_if_present<Value>(input))
+        bindings.map(source,
+                     r.create<triton::SplatOp>(loc, type, scalar).getResult());
+      else
+        r.cloneWithoutRegions(*op, bindings)->getResult(0).setType(type);
     }
-    bindings.map(value, result);
-    return result;
+    return bindings.lookupOrNull(value);
   }
 
   LogicalResult rewriteMemoryView(Operation *&op, const BatchAccessLayout &slot,
