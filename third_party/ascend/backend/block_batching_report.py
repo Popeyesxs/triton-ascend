@@ -6,7 +6,8 @@ follow successful compilation and verification of the output binary.
 UB numbers are optional diagnostics, not another resource admission gate.
 """
 from .block_batching import _is_cv_report
-from .block_batching_guard import _index, _matches_int, _same_expression, _valid_shape
+from .block_batching_guard import (_index, _matches_int, _same_expression, _valid_request, _valid_shape,
+                                   cv_reduction_axes, validate_plan_binding)
 from .block_batching_worker import BatchCompileError, BatchDecline
 
 VALIDATION_POLICY = "ta_only_v1"
@@ -268,6 +269,11 @@ def memory_compile_options(metadata, compiler_path, supports_inlining):
     return ["--enable-lib-call-no-inline=false"] if lowering["libcall_inlining"] else []
 
 
+def _require(condition, reason):
+    if not condition:
+        raise BatchCompileError(reason, kind="InvalidArtifact", stage="validate")
+
+
 def _batch_grid_flags(metadata, mapped):
     # The launcher requires explicit booleans and no residual row coalescing.
     factor, axis = metadata.get("coalesce_factor", 1), metadata.get("coalesce_axis", -1)
@@ -288,9 +294,9 @@ def validate_vv_loop_contract(metadata):
         loop = iteration_schedule(guard, report['lane_width'])
     except (GuardFailure, KeyError, TypeError) as error:
         raise BatchCompileError('VV_LOOP_SCHEDULE_MISMATCH', kind='InvalidArtifact', stage='validate') from error
-    if (not grouped or loop is None or report.get('cv_mode') != 'disabled'
-            or metadata.get('program_grid_transforms') is not None or not _batch_grid_flags(metadata, mapped=False)):
-        raise BatchCompileError('VV_LOOP_GRID_CONTRACT_MISMATCH', kind='InvalidArtifact', stage='validate')
+    _require(grouped and loop is not None and report.get("cv_mode") == "disabled"
+             and metadata.get("program_grid_transforms") is None and _batch_grid_flags(metadata, mapped=False),
+             "VV_LOOP_GRID_CONTRACT_MISMATCH")
     return True
 
 
@@ -301,13 +307,12 @@ def _validate_batch_grid(metadata, cv):
     guard = report.get("guard", {})
     axis, requested = report.get("selected_axis"), report.get("requested_axis")
     width = report.get("lane_width")
-    axes = (axis, requested, metadata.get("block_batching_axis"), guard.get("axis"))
-    factors = (width, report.get("requested_factor"), report.get("candidate_factor"),
-               metadata.get("block_batching_factor"), guard.get("factor"))
-    if (any(type(n) is not int for n in axes + factors) or axis not in (0, 1, 2) or axis != guard["axis"]
-            or requested not in (-1, axis) or requested != metadata["block_batching_axis"] or not 2 <= width <= 64
-            or any(n != width for n in factors)):
-        raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="validate")
+    _require(_valid_request(axis, width, unified=True) and _matches_int(guard, "axis", axis)
+             and type(requested) is int and requested in (-1, axis)
+             and _matches_int(metadata, "block_batching_axis", requested)
+             and _matches_int(metadata, "block_batching_factor", width) and _matches_int(guard, "factor", width)
+             and _matches_int(report, "requested_factor", width) and _matches_int(report, "candidate_factor", width),
+             "CANDIDATE_LAYOUT_MISMATCH")
     if validate_vv_loop_contract(metadata):
         return
     mismatch = "CV_GRID_CONTRACT_MISMATCH" if cv else "VV_GRID_CONTRACT_MISMATCH"
@@ -317,11 +322,8 @@ def _validate_batch_grid(metadata, cv):
         raise BatchCompileError(mismatch, kind="InvalidArtifact", stage="validate") from error
     # The v3 parser guarantees three original extents and a single ceil-div.
     transform = contract["transforms"][0]
-    if contract["version"] != 3 or transform["axis"] != axis or transform["factor"] != width:
-        raise BatchCompileError(mismatch, kind="InvalidArtifact", stage="validate")
-    if not _batch_grid_flags(metadata, mapped=True):
-        raise BatchCompileError("CV_MAPPING_CONFLICT" if cv else "VV_MAPPING_CONFLICT", kind="InvalidArtifact",
-                                stage="validate")
+    _require(contract["version"] == 3 and transform["axis"] == axis and transform["factor"] == width, mismatch)
+    _require(_batch_grid_flags(metadata, mapped=True), "CV_MAPPING_CONFLICT" if cv else "VV_MAPPING_CONFLICT")
 
 
 def _validate_execution(metadata, cv):
@@ -329,47 +331,39 @@ def _validate_execution(metadata, cv):
     report = metadata["block_batching"]
     lowering = report.get("cv_lowering", "")
     if not cv:
-        if (report.get("cv_mode") != "disabled" or lowering not in ("", "disabled")
-                or report.get("vv_lowering") not in ("vector_lanes_v1", "sequential_iterations_v1")):
-            raise BatchCompileError("VV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
+        _require(report.get("cv_mode") == "disabled" and lowering in ("", "disabled")
+                 and report.get("vv_lowering") in ("vector_lanes_v1", "sequential_iterations_v1"),
+                 "VV_LOWERING_CONTRACT_MISSING")
         return _validate_batch_grid(metadata, cv=False)
-    if lowering not in _CV_LOWERINGS[report["cv_mode"]] or report.get("vv_lowering", "") not in ("", "disabled"):
-        raise BatchCompileError("CV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
     guard = report["guard"]
+    _require(lowering in _CV_LOWERINGS[report["cv_mode"]] and report.get("vv_lowering", "") in ("", "disabled"),
+             "CV_LOWERING_CONTRACT_MISSING")
     if lowering == "static_integer_lanes_v1":
-        expected = dict(version=1, input_bits=8, accumulator_bits=32, lane_semantics="original_program_clone",
-                        dot_rank=2)
-        proof = guard.get("cv_integer_contract")
-        if not _same_expression(proof, expected):
-            raise BatchCompileError("CV_INTEGER_LANE_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
+        expected = dict(version=1, input_bits=8, accumulator_bits=32, dot_rank=2,
+                        lane_semantics="original_program_clone")
+        _require(_same_expression(guard.get("cv_integer_contract"), expected), "CV_INTEGER_LANE_CONTRACT_MISSING")
     if lowering in _UNIFORM:
         semantics, rank = _UNIFORM[lowering]
-        proof = guard.get("cv_control_flow_contract", {})
-        if (type(proof) is not dict or not _matches_int(proof, "version", 1) or proof.get("lane_semantics") != semantics
-                or proof.get("uniform_bounds") is not True or not _matches_int(proof, "dot_rank", rank)
-                or not _index(proof.get("for_count")) or not _index(proof.get("if_count"))
-                or proof["for_count"] + proof["if_count"] == 0 or type(report.get("operations")) is not dict
-                or any(not _matches_int(report["operations"], "scf." + op, proof[op + "_count"])
-                       for op in ("for", "if"))):
-            raise BatchCompileError("CV_UNIFORM_CONTROL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
+        proof, ops = guard.get("cv_control_flow_contract"), report.get("operations")
+        _require(type(proof) is dict and _matches_int(proof, "version", 1) and proof.get("lane_semantics") == semantics
+                 and proof.get("uniform_bounds") is True and _matches_int(proof, "dot_rank", rank)
+                 and type(ops) is dict and all(_index(proof.get(op + "_count"))
+                                               and _matches_int(ops, "scf." + op, proof[op + "_count"])
+                                               for op in ("for", "if")) and (proof["for_count"] or proof["if_count"]),
+                 "CV_UNIFORM_CONTROL_CONTRACT_MISSING")
+    batch_mma = metadata.get("enable_hivm_batch_matmul") is True
     if lowering in _FULL_TILE_LOWERINGS:
-        if metadata.get("enable_hivm_batch_matmul") is not True or guard.get("require_full_masks") is not True:
-            raise BatchCompileError("CV_FULL_TILE_BATCH_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
+        _require(batch_mma and guard.get("require_full_masks") is True, "CV_FULL_TILE_BATCH_CONTRACT_MISSING")
     if lowering in CV_MASKED_BATCH_LOWERINGS:
-        if metadata.get("enable_hivm_batch_matmul") is not True or "require_full_masks" in guard:
-            raise BatchCompileError("CV_MASKED_BATCH_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
-        if (report.get("cv_memory_lowering") != "full_reduction_guard_v3"
-                or guard.get("require_same_fractal_bounds") is not True):
-            raise BatchCompileError("CV_MASKED_BATCH_MEMORY_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
-        from .block_batching_guard import cv_reduction_axes
-        if cv_reduction_axes(guard) is None:
-            raise BatchCompileError("CV_MASKED_BATCH_DOT_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
-    if (("cv_integer_contract" in guard and lowering != "static_integer_lanes_v1")
-            or ("cv_control_flow_contract" in guard and lowering not in _UNIFORM)
-            or ("cv_mask_contract" in guard and lowering not in CV_MASKED_BATCH_LOWERINGS)):
-        raise BatchCompileError("CV_LOWERING_CONTRACT_MISSING", kind="InvalidArtifact", stage="validate")
-    if report.get("tail_policy") != "full_groups_only":
-        raise BatchCompileError("CV_TAIL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
+        _require(batch_mma and "require_full_masks" not in guard, "CV_MASKED_BATCH_CONTRACT_MISSING")
+        _require(report.get("cv_memory_lowering") == "full_reduction_guard_v3"
+                 and guard.get("require_same_fractal_bounds") is True, "CV_MASKED_BATCH_MEMORY_CONTRACT_MISSING")
+        _require(cv_reduction_axes(guard) is not None, "CV_MASKED_BATCH_DOT_CONTRACT_MISSING")
+    _require(("cv_integer_contract" not in guard or lowering == "static_integer_lanes_v1")
+             and ("cv_control_flow_contract" not in guard or lowering in _UNIFORM)
+             and ("cv_mask_contract" not in guard or lowering in CV_MASKED_BATCH_LOWERINGS),
+             "CV_LOWERING_CONTRACT_MISSING")
+    _require(report.get("tail_policy") == "full_groups_only", "CV_TAIL_CONTRACT_MISSING")
     _validate_batch_grid(metadata, cv=True)
 
 
@@ -385,16 +379,14 @@ def _validate_cv_backend(metadata):
     if type(locks) is not int or locks != 0:
         return BatchDecline("CV_GLOBAL_SYNC_NOT_SUPPORTED", 'npubin')
     task = metadata.get("bs_task_type", 0)
-    if type(task) is not int or (task != 0 and task // 10 not in (1, 2, 3, 4)):
-        raise BatchCompileError("CV_INVALID_TASK_TYPE", kind='InvalidArtifact', stage='validate')
+    _require(type(task) is int and (task == 0 or 1 <= task // 10 <= 4), "CV_INVALID_TASK_TYPE")
 
 
 def validate_compilation_result(metadata):
     # Reuse the normal launcher's callback/default-zero workspace contract.
     # Explicit invalid values must not silently become the default.
     workspace = metadata.get("workspace_size", 0)
-    if not _index(workspace):
-        raise BatchCompileError("INVALID_WORKSPACE_SIZE", kind='InvalidArtifact', stage='validate')
+    _require(_index(workspace), "INVALID_WORKSPACE_SIZE")
     cv = _is_cv_report(metadata["block_batching"])
     if metadata.get("is_pure_simt") or metadata.get("mix_mode") not in (("mix", "aic") if cv else ("aiv", )):
         return BatchDecline("UNSUPPORTED_FINAL_EXECUTION_MODE", 'npubin')
@@ -420,25 +412,20 @@ def validated_candidate_report(candidate, request, implementation_version):
     Runtime proof, lazy handle initialization and variant selection are separate.
     """
     import hashlib
-    native_report = getattr(candidate.metadata, "block_batching", {})
-    cv = _is_cv_report(native_report)
-    if ((not cv and native_report.get("cv_mode") != "disabled")
-            or native_report.get("compile_status") != "COMPILED_GUARDED"
-            or native_report.get("validation_policy") != (CV_VALIDATION_POLICY if cv else VALIDATION_POLICY)):
-        raise BatchCompileError("CANDIDATE_VALIDATION_MISSING", kind='InvalidArtifact', stage='validate')
-    if (native_report.get("implementation_version") != implementation_version
-            or native_report.get("lane_width") != request.factor
-            or native_report.get("requested_axis") != request.axis):
-        raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind='InvalidArtifact', stage='validate')
-    if cv and native_report.get("tail_policy") != "full_groups_only":
-        raise BatchCompileError("CV_CONTRACT_MISMATCH", kind='InvalidArtifact', stage='validate')
-    expected = getattr(candidate.metadata, "block_batching_binary_sha256", None)
-    if expected != hashlib.sha256(candidate.kernel).hexdigest():
-        raise BatchCompileError("CANDIDATE_BINARY_CHANGED", kind='InvalidArtifact', stage='validate')
-    from .block_batching_guard import validate_plan_binding
-    guard = native_report.get("guard", {})
-    if (not validate_plan_binding(guard)
-            or getattr(candidate.metadata, "block_batching_plan_sha256", None) != guard.get("plan_fingerprint")):
-        raise BatchCompileError("CANDIDATE_PLAN_CHANGED", kind='InvalidArtifact', stage='validate')
-    _validate_execution(candidate.metadata._asdict(), cv)
-    return dict(native_report)
+    metadata = candidate.metadata
+    report = getattr(metadata, "block_batching", {})
+    cv = _is_cv_report(report)
+    _require((cv or report.get("cv_mode") == "disabled") and report.get("compile_status") == "COMPILED_GUARDED"
+             and report.get("validation_policy") == (CV_VALIDATION_POLICY if cv else VALIDATION_POLICY),
+             "CANDIDATE_VALIDATION_MISSING")
+    _require(report.get("implementation_version") == implementation_version
+             and report.get("lane_width") == request.factor and report.get("requested_axis") == request.axis,
+             "CANDIDATE_LAYOUT_MISMATCH")
+    _require(not cv or report.get("tail_policy") == "full_groups_only", "CV_CONTRACT_MISMATCH")
+    _require(getattr(metadata, "block_batching_binary_sha256", None) == hashlib.sha256(candidate.kernel).hexdigest(),
+             "CANDIDATE_BINARY_CHANGED")
+    guard = report.get("guard", {})
+    expected = getattr(metadata, "block_batching_plan_sha256", None)
+    _require(validate_plan_binding(guard) and expected == guard.get("plan_fingerprint"), "CANDIDATE_PLAN_CHANGED")
+    _validate_execution(metadata._asdict(), cv)
+    return dict(report)
