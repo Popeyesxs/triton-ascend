@@ -59,7 +59,8 @@ FailureOr<StringRef> BatchRewrite::analyzeAggregation() {
   };
   // Reuse the source axes and types captured for both accepted and declined
   // reports.
-  for (auto [a, op] : llvm::zip_equal(*aggregations, workspace.aggregations)) {
+  for (auto [op, id] : workspace.aggregations) {
+    const auto &a = (*aggregations)[*id];
     if (a.scan)
       continue;
     if (!a.valid())

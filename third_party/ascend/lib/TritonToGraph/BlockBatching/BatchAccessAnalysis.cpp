@@ -631,9 +631,7 @@ bool BatchRewriteWorkspace::proveIndexLayout(ModuleOp module) {
 }
 
 void BatchRewriteWorkspace::recordSource(Operation *op) {
-  if (isa<triton::ReduceOp, triton::ScanOp>(op))
-    aggregations.push_back(op);
-  else if (isa<scf::ForOp>(op))
+  if (isa<scf::ForOp>(op))
     recordLoop(op, loopIDs.size());
   else if (isa<triton::LoadOp, triton::StoreOp>(op))
     recordAccess(op);

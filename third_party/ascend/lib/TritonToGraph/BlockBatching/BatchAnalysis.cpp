@@ -7,36 +7,14 @@
 #include <limits>
 
 namespace mlir::triton::cfg {
-void BatchRewrite::describeComputation() {
-  aggregations.emplace();
-  llvm::DenseMap<Operation *, std::optional<unsigned>> ids;
-  for (auto [id, op] : llvm::enumerate(workspace.aggregations)) {
-    ids[op] = id;
-    auto &a = aggregations->emplace_back();
-    a.scan = isa<triton::ScanOp>(op);
-    if (op->getNumOperands())
-      a.type = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
-    if (auto axis = op->getAttrOfType<IntegerAttr>("axis"))
-      a.axis = axis.getInt();
-    // Only direct SSA producers, even when the source is later rejected.
-    for (Value input : op->getOperands())
-      a.inputs.push_back(ids.lookup(input.getDefiningOp()));
-    for (Operation *p = op->getParentOp(); p && p != function.getOperation();
-         p = p->getParentOp()) {
-      a.loops += isa<scf::ForOp>(p);
-      a.branches += isa<scf::IfOp>(p);
-    }
-  }
-}
-
 namespace {
 constexpr llvm::StringLiteral vvAggregationId = "__vv_aggregation_id";
 }
 
 void BatchRewrite::markAggregations() {
   Builder builder(function.getContext());
-  for (auto [id, op] : llvm::enumerate(workspace.aggregations))
-    op->setAttr(vvAggregationId, builder.getI64IntegerAttr(id));
+  for (auto [op, id] : workspace.aggregations)
+    op->setAttr(vvAggregationId, builder.getI64IntegerAttr(*id));
 }
 
 // Consume correspondence markers in the same postorder traversal that

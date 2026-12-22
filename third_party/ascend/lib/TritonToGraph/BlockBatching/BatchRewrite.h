@@ -74,7 +74,6 @@ private:
   const BatchLoopFact *programLoop = nullptr;
   std::optional<BatchLogicalAxis> logicalAxis;
 
-  void describeComputation();
   FailureOr<StringRef> analyzeAggregation();
   std::optional<BatchDiagnostic> analyzeVariation(int candidate);
   std::string computationJSON(bool mapped) const;

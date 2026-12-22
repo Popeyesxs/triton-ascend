@@ -271,9 +271,7 @@ std::string BatchRewrite::validateSource() {
   if (failed(normalizeBatchMemory(module, diagnosticOp, normalizationReason)))
     return normalizationReason;
   originalArgCount = function.getNumArguments();
-  bool valid = collect();
-  describeComputation();
-  if (!valid)
+  if (!collect())
     return "REGION_DEPTH_EXCEEDED";
   for (Operation *op : validated)
     if (auto reason = validateOp(*op); !reason.empty())
@@ -284,7 +282,9 @@ std::string BatchRewrite::validateSource() {
 // Validation and loop-form checks use preorder. Public loop and aggregation
 // IDs use postorder, even when a later source check declines the candidate.
 bool BatchRewrite::collect() {
-  unsigned depth = 0;
+  aggregations.emplace();
+  auto &ids = workspace.aggregations;
+  unsigned loopDepth = 0, branchDepth = 0;
   bool valid = true;
   Operation *opaque = nullptr;
   function.walk([&](Operation *op, const WalkStage &stage) {
@@ -296,8 +296,28 @@ bool BatchRewrite::collect() {
       reshape.erase();
       return WalkResult::skip();
     }
-    if (stage.isAfterAllRegions())
-      workspace.recordSource(op);
+    const unsigned depth = loopDepth + branchDepth;
+    if (stage.isAfterAllRegions()) {
+      loopDepth -= isa<scf::ForOp>(op);
+      branchDepth -= isa<scf::IfOp>(op);
+      if (isa<triton::ReduceOp, triton::ScanOp>(op)) {
+        ids.insert({op, ids.size()});
+        auto &a = aggregations->emplace_back();
+        a.scan = isa<triton::ScanOp>(op);
+        a.loops = loopDepth;
+        a.branches = branchDepth;
+        if (op->getNumOperands())
+          a.type = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+        if (auto axis = op->getAttrOfType<IntegerAttr>("axis"))
+          a.axis = axis.getInt();
+        for (Value input : op->getOperands())
+          a.inputs.push_back(ids.lookup(input.getDefiningOp()));
+      } else
+        workspace.recordSource(op);
+    } else if (stage.isBeforeAllRegions()) {
+      loopDepth += isa<scf::ForOp>(op);
+      branchDepth += isa<scf::IfOp>(op);
+    }
     // Combiners have their own checks. Keep the full aggregation report
     // even for a rejected nested operation.
     if (!valid)
@@ -316,13 +336,11 @@ bool BatchRewrite::collect() {
       validated.push_back(op);
       if (auto loop = dyn_cast<scf::ForOp>(op))
         loops.push_back(loop);
-      if (isa<scf::IfOp, scf::ForOp>(op)) {
+      if (isa<scf::IfOp, scf::ForOp>(op))
         cvControlFlow = request.cv;
-        ++depth;
-      } else if (op->getNumRegions())
+      else if (op->getNumRegions())
         opaque = op;
-    } else if (stage.isAfterAllRegions())
-      --depth;
+    }
     return WalkResult::advance();
   });
   return valid;
@@ -415,10 +433,11 @@ std::string BatchRewrite::validateOp(Operation &op) {
       return reason;
     }
     // Scans must stay inside one original program's row domain.
-    if (!request.cv && isa<triton::ScanOp>(op) &&
+    if (auto scan = dyn_cast<triton::ScanOp>(op);
+        !request.cv && scan &&
         !hasBatchIndependentScanDomain(
-            cast<RankedTensorType>(op.getOperand(0).getType()),
-            op.getAttrOfType<IntegerAttr>("axis").getInt()))
+            cast<RankedTensorType>(scan.getSrcs().front().getType()),
+            scan.getAxis()))
       return "VV_SCAN_DOMAIN_NOT_SUPPORTED";
     for (Operation &nested : op.getRegion(0).front())
       ++report.operations[nested.getName().getStringRef().str()];

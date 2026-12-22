@@ -27,7 +27,8 @@ public:
   // Reverse clone bindings expire with source analysis.
   IRMapping scalars;
   std::shared_ptr<const BatchFacts> facts;
-  SmallVector<Operation *> semanticAccesses, aggregations;
+  SmallVector<Operation *> semanticAccesses;
+  llvm::SmallMapVector<Operation *, std::optional<unsigned>, 2> aggregations;
   llvm::DenseMap<Value, BatchPointerPlan> integerAddresses;
   // Only direct signed divisions of an original pid. A dynamic or invalid
   // divisor is still a split and must not opt a matrix path into fusion.
