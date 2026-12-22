@@ -61,7 +61,8 @@ struct BatchLayoutResult {
   struct Projection {
     SmallVector<Value, 7> checks;
     Value byteBase, byteOffset;
-  };
+  } storage;
+  // The selected slots are sized once. A repeated view borrows its first slot.
   const Projection *projection = nullptr;
 };
 } // namespace mlir::triton::cfg

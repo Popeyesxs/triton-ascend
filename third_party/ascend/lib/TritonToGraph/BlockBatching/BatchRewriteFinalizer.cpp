@@ -85,14 +85,6 @@ BatchRewrite::Result BatchRewrite::publish(BatchSchedule emitted) {
   if (!plan || plan->schedule() != emitted || plan->isMatrix() != request.cv ||
       (!request.cv && !matrix.empty()))
     return fail("invalid finalized batch strategy");
-  if (outcomes.size() != plan->layouts().size())
-    return fail("incomplete finalized batch layouts");
-  for (auto [planned, result] : llvm::zip_equal(plan->layouts(), outcomes))
-    if (result.projection &&
-        (!result.refusal.empty() ||
-         planned.geometry->action == BatchLayoutPlan::Keep ||
-         !planned.geometry->canMaterialize()))
-      return fail("invalid finalized batch layout outcome");
   for (auto candidate : module.getOps<triton::FuncOp>())
     if (candidate.isPublic() && candidate != function)
       return fail("multiple finalized batch entry points");

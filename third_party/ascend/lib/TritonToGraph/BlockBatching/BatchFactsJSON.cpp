@@ -192,7 +192,7 @@ bool BatchGuardWriter::encodeGuard(
   bool hasChecks = false;
   const BatchLayoutResult pending;
   auto outcome = [&](unsigned id) -> const BatchLayoutResult & {
-    return verified && !layouts.empty() ? (*verified)[id] : pending;
+    return verified && !verified->empty() ? (*verified)[id] : pending;
   };
   l.objectBegin();
   g.objectBegin();

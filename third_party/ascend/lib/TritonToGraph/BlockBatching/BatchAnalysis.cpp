@@ -109,8 +109,8 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch, Value group) {
   });
   if (checked.wasInterrupted())
     return failure();
-  outcomes.resize(plan->layouts().size());
   if (views) {
+    outcomes.resize(plan->layouts().size());
     if (workspace.semanticAccesses.size() != outcomes.size() ||
         failed(verifyEffects(workspace.semanticAccesses)))
       return function.emitError("missing or invalid planned memory effect");

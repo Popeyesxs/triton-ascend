@@ -130,7 +130,6 @@ struct ViewEmitter {
   const BatchPlan &batch;
   unsigned originalArgs;
   Value group, iterationLanes;
-  SmallVectorImpl<BatchLayoutResult::Projection> &projections;
   BatchProjection &ir = batch.facts().projection();
   graph::BlockValueBuilder r{function.getContext()};
   Location loc = function.getLoc();
@@ -308,7 +307,7 @@ struct ViewEmitter {
         Value lower = wide(loop.getLowerBound());
         inductionVars[id] = r.create<arith::SubIOp>(loop.getLoc(), iv, lower);
       }
-      if (failed(emitView(plan, fact, view)))
+      if (failed(emitView(plan, fact, view, result.storage)))
         return failure();
     }
     result.projection = view.proof;
@@ -316,7 +315,8 @@ struct ViewEmitter {
   }
 
   LogicalResult emitView(const BatchLayoutPlan &plan,
-                         const BatchFacts::Access &fact, View &view) {
+                         const BatchFacts::Access &fact, View &view,
+                         BatchLayoutResult::Projection &proof) {
     int axis = batch.axis();
     unsigned fusedTarget = plan.localAxes.front();
     int64_t count = targetShape[fusedTarget];
@@ -422,7 +422,6 @@ struct ViewEmitter {
     if (!view.scalar || !view.tensor || !mask)
       return function.emitError("invalid projected memory access");
     Value bytes = ir.constant(fact.bytes);
-    auto &proof = projections.emplace_back();
     proof = {{logical, index, endpoint, limit, base, offset},
              mul(base, bytes),
              mul(add(base, offset), bytes)};
@@ -535,11 +534,8 @@ LogicalResult BatchRewrite::rewriteViews(Value group) {
     return slot.geometry->linearMemoryView &&
            slot.geometry->action == BatchLayoutPlan::PointwiseRegion;
   });
-  // At most one new proof per slot. Keep every recorded address stable.
-  projections.reserve(projections.size() + plans.size());
-  ViewEmitter edit{
-      function,   *plan, originalArgCount, group, workspace.iterationLanes,
-      projections};
+  ViewEmitter edit{function, *plan, originalArgCount, group,
+                   workspace.iterationLanes};
   bool closed = columnRegion &&
                 edit.column.proveClosedRegion(plans, accesses, plan->factor());
   // Each access may decline only before its first insertion. A hard failure
@@ -551,9 +547,12 @@ LogicalResult BatchRewrite::rewriteViews(Value group) {
         result.refusal = "EXPENSIVE_LAYOUT_BRIDGE";
       continue;
     }
-    if (plan.action != BatchLayoutPlan::Keep && plan.canMaterialize() &&
-        failed(edit.rewriteMemoryView(op, slot, result)))
+    if (plan.action == BatchLayoutPlan::Keep || !plan.canMaterialize())
+      continue;
+    if (failed(edit.rewriteMemoryView(op, slot, result)))
       return failure();
+    if (bool(result.projection) != result.refusal.empty())
+      return function.emitError("invalid finalized batch layout outcome");
   }
   return closed ? edit.eraseColumnSources() : success();
 }
