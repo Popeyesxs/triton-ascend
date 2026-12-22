@@ -838,54 +838,53 @@ def _effect_needs_interval(access, proof, identity, has_writes):
 def _check_byte_accesses(guard, arguments, grid, bounds):
     accesses = guard["accesses"]
     unified = guard["version"] == 3
-    cv_required = any(key in guard for key in ("require_full_masks", "require_same_fractal_bounds", "cv_mask_contract"))
-    if unified:
-        obligations = guard["obligations"]
-        _require(
-            isinstance(accesses, list) and accesses and isinstance(obligations, list)
-            and len(accesses) == len(obligations), "INVALID_PROOF_SCHEMA")
-        write_ids = [i for i, access in enumerate(accesses) if access["write"]]
-        device_ids = [i for i, access in enumerate(accesses) if access["device_address"]]
-        terminal = guard["terminal_read_ids"]
-        _require(isinstance(terminal, list) and all(type(i) is int for i in terminal), "INVALID_EFFECT_DEPENDENCY")
-    full_masks = guard.get("require_full_masks", False)
-    same_bounds = guard.get("require_same_fractal_bounds", False)
-    _require(type(full_masks) is bool and type(same_bounds) is bool, "INVALID_GUARD_SCHEMA")
-    if same_bounds:
-        input_axes = cv_reduction_axes(guard)
-        _require(input_axes is not None, "CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-    # The private snapshot is immutable. Cache only a validated prefix so a
-    # malformed later slot never hides an earlier dynamic read failure.
     bound = unified and isinstance(arguments, _BoundArguments)
-    # Integer effect IDs never collide with (access, projected) split keys.
-    intervals = arguments.schema if bound else {}
-    if bound and not cv_required:
+    schema = arguments.schema if bound else _ProofSchema()
+    # Publish only complete structural checks. First-use slot checks must
+    # remain interleaved with dynamic reads to preserve refusal order.
+    policy = schema.policy
+    if policy is None:
+        if unified:
+            obligations = guard["obligations"]
+            _require(isinstance(accesses, list) and accesses and isinstance(obligations, list)
+                     and len(accesses) == len(obligations), "INVALID_PROOF_SCHEMA")
+            writes = [i for i, a in enumerate(accesses) if a["write"]]
+            devices = [i for i, a in enumerate(accesses) if a["device_address"]]
+            terminal = guard["terminal_read_ids"]
+            _require(isinstance(terminal, list) and all(type(i) is int for i in terminal), "INVALID_EFFECT_DEPENDENCY")
+        full, same = guard.get("require_full_masks", False), guard.get("require_same_fractal_bounds", False)
+        _require(type(full) is bool and type(same) is bool, "INVALID_GUARD_SCHEMA")
+        axes = cv_reduction_axes(guard) if same else None
+        _require(not same or axes is not None, "CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
+        cv = any(key in guard for key in ("require_full_masks", "require_same_fractal_bounds", "cv_mask_contract"))
+    else:
+        cv, full, axes = policy
+    if bound and not cv:
         arguments.proofs = {}
     ranges = []
     for identity, access in enumerate(accesses):
-        if unified and identity not in intervals:
-            intervals[identity] = _effect_needs_interval(access, obligations[identity], identity, bool(write_ids))
+        if unified and policy is None and identity not in schema:
+            schema[identity] = _effect_needs_interval(access, obligations[identity], identity, bool(writes))
         pointer = _memory_pointer(arguments, access)
         _require(0 < pointer < 1 << 64, "INVALID_MEMORY_ARGUMENT")
-        _require(not (unified and cv_required and access["device_address"]), "CV_DEVICE_ADDRESS_NOT_PROVEN")
-        if unified and not intervals[identity] and not cv_required:
+        _require(not (unified and cv and access["device_address"]), "CV_DEVICE_ADDRESS_NOT_PROVEN")
+        if unified and not cv and not schema[identity]:
             continue
-        # CV constraints and the interval proof share one fresh domain and its
-        # expression budget. Effect correspondence alone cannot prove padding
-        # or reduction safety, even for a read-only replicated access.
+        # CV padding and byte intervals share a fresh domain and budget.
         domain = ByteDomain(arguments, grid, access, bounds)
-        if full_masks:
+        if full:
             domain.require_full_mask(access.get("mask"))
-        if same_bounds:
-            domain.require_same_fractal_bounds(input_axes.get(identity))
+        if axes is not None:
+            domain.require_same_fractal_bounds(axes.get(identity))
         if (interval := domain.interval(pointer)) is not None:
             ranges.append(interval)
-    if unified and terminal:
-        _require(
-            len(write_ids) == 1 and terminal == device_ids and all(i < write_ids[0] for i in terminal)
-            and not any(access["volatile"] for access in accesses), "INVALID_EFFECT_DEPENDENCY")
-    elif unified:
-        _require(not write_ids or not device_ids, "UNPROVEN_MEMORY_NONINTERFERENCE")
+    if unified and policy is None:
+        if terminal:
+            _require(len(writes) == 1 and terminal == devices and max(terminal) < writes[0]
+                     and not any(a["volatile"] for a in accesses), "INVALID_EFFECT_DEPENDENCY")
+        else:
+            _require(not writes or not devices, "UNPROVEN_MEMORY_NONINTERFERENCE")
+        schema.policy = cv, full, axes
     return ranges
 
 
@@ -961,7 +960,7 @@ def validate_plan_binding(guard):
 class _ProofSchema(dict):
     """Private structural facts. Never retain launch arguments or ranges."""
     free_roots = 0
-    layouts = None
+    layouts = policy = None
 
 
 def copy_report(root, dependencies=None, *, splits=None):
