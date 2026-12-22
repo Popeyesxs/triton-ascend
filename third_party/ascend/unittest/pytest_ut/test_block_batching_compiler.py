@@ -1101,3 +1101,18 @@ def test_aggregation_counts_are_exact_integers(tmp_path, count):
     _, report = rewrite(tmp_path, reduction_ir('sum'))
     report['operations']['tt.reduce'] = count
     assert vv_computation_refusal(report) == 'VV_COMPUTATION_DOMAIN_NOT_PROVEN'
+
+
+def test_vv_physical_access_cannot_be_relabelled_as_semantic(tmp_path):
+    module = parse(tmp_path, pointwise(0))
+    report, *native = ascend.passes.ttir._rewrite_vv(module, 2, 0, "auto")
+    options = SimpleNamespace(block_batching_factor=2, block_batching_layout="auto",
+                              block_batching_implementation=report["implementation_version"])
+    assert lowering_reports.admit_batch_rewrite(dict(report), options, "auto", "input", native=native) is None
+    layout, guard = map(json.loads, native)
+    slot = guard["layout_checks"].pop(0)["access_id"]
+    layout["accesses"][slot].update(rewritten=False, bridge="not_applied", proof_scope="existing_guard_no_wrap",
+                                    expected_memory_form="semantic")
+    report.update(layout_json=json.dumps(layout), guard_json=json.dumps(guard))
+    with pytest.raises(lowering_reports.BatchCompileError, match="CANDIDATE_LAYOUT_MISMATCH"):
+        lowering_reports.admit_batch_rewrite(report, options, "auto", "input", native=native)

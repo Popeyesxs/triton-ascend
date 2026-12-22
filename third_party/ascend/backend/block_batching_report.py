@@ -48,8 +48,11 @@ def _has_dot(mod):
     return found
 
 
-def admit_batch_rewrite(report, opt, layout_policy, batch_source):
+def admit_batch_rewrite(report, opt, layout_policy, batch_source, *, native=None):
     """Decode native proofs and record admission only after both TTIR checks pass."""
+    if native is not None and (len(native) != 2 or report.get("layout_json") is not native[0]
+                               or report.get("guard_json") is not native[1]):
+        raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
     try:
         return _admit_batch_rewrite(report, opt, layout_policy, batch_source)
     except RecursionError:
@@ -114,6 +117,18 @@ def _skip_vv_checks(report):
             or report.get("lane_width", 1) <= 1)
 
 
+def _native_endpoints(check):
+    # Only the native producer has positional base and tensor offsets. An
+    # older standalone v3 guard can have a different number of checks.
+    steps = check["checks"]
+    if len(steps) not in (6, 7):
+        return False
+    base, offset = steps[4:6]
+    width = ["const", check["bytes"], 64]
+    return _same_expression(check["pointer_checks"], [
+        ["muli", 64, base, width], ["muli", 64, ["addi", 64, base, offset], width]])
+
+
 def _layout_policy(report, current=False):
     """Classify source rows once per observation of the mutable public report."""
     layout, guard = report.get("layout", {}), report.get("guard", {})
@@ -157,7 +172,8 @@ def _layout_policy(report, current=False):
                 if report.get("compile_status") == "REWRITTEN" and (
                         not _matches_int(a, "tile_extent", tile)
                         or not _same_expression(a["element_stride"], check["positive"][0])
-                        or not _matches_int(guard["accesses"][i], "bytes", check["bytes"])):
+                        or not _matches_int(guard["accesses"][i], "bytes", check["bytes"])
+                        or not _native_endpoints(check)):
                     return False, mismatch
                 if ((a.get("action"), a.get("bridge")) not in (("MemoryView", "ordered_view"),
                                                                ("PointwiseRegion", "direct_pointwise"))

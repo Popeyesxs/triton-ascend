@@ -435,13 +435,17 @@ def make_ttir(mod, metadata, opt):
         batch_matmul = opt.enable_hivm_batch_matmul
         if batch_matmul is None and not opt.target_arch.startswith("Ascend950"):
             batch_matmul = False
-        report = dict(
-            rewrite(mod, opt.block_batching_factor, opt.block_batching_axis, layout_policy, cv, cv and batch_matmul))
+        args = (mod, opt.block_batching_factor, opt.block_batching_axis, layout_policy)
+        emit_vv = None if cv else getattr(ascend.passes.ttir, "_rewrite_vv", None)
+        if emit_vv is None:
+            report, native = dict(rewrite(*args, cv, cv and batch_matmul)), None
+        else:
+            report, *native = emit_vv(*args)
         # Selection is done; hivmc rejects hacc.* module attrs it does not know.
         _remove_attr = getattr(ascend.ir, "remove_attr", None)
         if _remove_attr is not None:
             _remove_attr(mod, "hacc.block_batching_grid")
-        decline = admit_batch_rewrite(report, opt, layout_policy, batch_source)
+        decline = admit_batch_rewrite(report, opt, layout_policy, batch_source, native=native)
         if decline is not None:
             return decline
         report["plan_id"] = metadata["hash"]

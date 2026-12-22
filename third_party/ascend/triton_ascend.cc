@@ -173,29 +173,34 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
   m.def("clear_block_batching_owner", [](ModuleOp module) {
     return mlir::triton::cfg::observeBatchMemory(module, true).owned;
   });
-  m.def(
-      "rewrite_block_batching",
-      [](ModuleOp module, py::object factor, py::object axis,
-         std::string policy, py::object cv, py::object batch) {
-        auto request = parseBatchRequest(factor, axis, cv, batch, policy);
-        auto result = mlir::triton::cfg::rewriteBlockBatching(module, request);
-        if (failed(result))
-          throw std::runtime_error(
-              "block batching rewrite failed verification");
-        auto report = batchReport(*result, request);
-        report["selected_axis"] = result->selectedAxis;
-        report["lane_width"] = result->laneWidth;
-        report["guard_json"] = result->guardJSON;
-        report["cv_mode"] = result->cvMode;
-        report["cv_lowering"] = result->cvLowering;
-        report["vv_lowering"] = result->vvLowering;
-        report["structured_masks"] = result->structuredMasks;
-        report["tail_policy"] = request.cv ? "full_groups_only" : "masked";
-        return report;
-      },
-      py::arg("module"), py::arg("factor"), py::arg("axis"),
-      py::arg("layout_policy") = "auto", py::arg("cv") = false,
-      py::arg("cv_batch_matmul") = false);
+  auto rewrite = [](ModuleOp module, py::object factor, py::object axis,
+                    std::string policy, py::object cv, py::object batch) {
+    auto request = parseBatchRequest(factor, axis, cv, batch, policy);
+    auto result = mlir::triton::cfg::rewriteBlockBatching(module, request);
+    if (failed(result))
+      throw std::runtime_error("block batching rewrite failed verification");
+    auto report = batchReport(*result, request);
+    report["selected_axis"] = result->selectedAxis;
+    report["lane_width"] = result->laneWidth;
+    report["guard_json"] = result->guardJSON;
+    report["cv_mode"] = result->cvMode;
+    report["cv_lowering"] = result->cvLowering;
+    report["vv_lowering"] = result->vvLowering;
+    report["structured_masks"] = result->structuredMasks;
+    report["tail_policy"] = request.cv ? "full_groups_only" : "masked";
+    return report;
+  };
+  m.def("rewrite_block_batching", rewrite, py::arg("module"), py::arg("factor"),
+        py::arg("axis"), py::arg("layout_policy") = "auto",
+        py::arg("cv") = false, py::arg("cv_batch_matmul") = false);
+  // Keep the verified wire strings out of the mutable diagnostics. The
+  // compiler consumes these references before publishing the report.
+  m.def("_rewrite_vv", [rewrite](ModuleOp module, py::object factor,
+                                 py::object axis, std::string policy) {
+    auto report = rewrite(module, factor, axis, policy, py::bool_(false),
+                          py::bool_(false));
+    return py::make_tuple(report, report["layout_json"], report["guard_json"]);
+  });
   m.def(
       "analyze_block_batching",
       [](ModuleOp module, py::object factor, py::object axis, py::object cv) {

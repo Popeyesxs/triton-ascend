@@ -1353,7 +1353,7 @@ def test_bound_schema_reuses_only_validated_slots(monkeypatch):
                                     "rewritten", "no_check", "extra_check", "wrong_check", "no_schedule",
                                     "suppressed", "keep", "root", "bytes", "loops", "bridge", "scope", "form",
                                     "original_shape", "axes", "physical_shape", "boolean_extent", "tile", "stride",
-                                    "positive", "stride_type", "source_width", "missing_stride"])
+                                    "positive", "stride_type", "source_width", "missing_stride", "endpoint", "short"])
 def test_native_layout_covers_exactly_the_guarded_accesses(change):
     reports = importlib.import_module(PACKAGE + '.block_batching_report')
     report = _candidate_grid('lanes', 2)['block_batching']
@@ -1374,8 +1374,15 @@ def test_native_layout_covers_exactly_the_guarded_accesses(change):
     report.update(compile_status="REWRITTEN")
     rows[1].update(element_stride=["extsi", 64, ["arg", 4, 32]], tile_extent=4)
     checks[0]["positive"] = [["extsi", 64, ["arg", 4, 32]]]
+    width = ["const", 4, 64]
+    checks[0].update(checks=[one] * 6, pointer_checks=[
+        ["muli", 64, one, width], ["muli", 64, ["addi", 64, one, one], width]])
     assert reports.vv_layout_refusal(report, current=True) is None
-    if change == "tile":
+    if change == "endpoint":
+        checks[0]["pointer_checks"][1] = checks[0]["pointer_checks"][0]
+    elif change == "short":
+        checks[0]["checks"].pop()
+    elif change == "tile":
         rows[1]["tile_extent"] = 321
     elif change == "stride":
         rows[1]["element_stride"] = one

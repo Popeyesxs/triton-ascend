@@ -54,6 +54,7 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch, Value group) {
       return WalkResult::advance();
     auto id = dyn_cast_or_null<IntegerAttr>(op->removeAttr(effectID));
     if (!id || id.getInt() < 0 || size_t(id.getInt()) >= counts.size() ||
+        (views && workspace.semanticAccesses[id.getInt()] != op) ||
         !matchesBatchMemoryPolicy(op, facts.access(id.getInt())))
       return op->emitError("invalid finalized VV effect correspondence");
     ++counts[id.getInt()];

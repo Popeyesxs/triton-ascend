@@ -269,7 +269,7 @@ struct ViewEmitter {
     return result;
   }
 
-  LogicalResult rewriteMemoryView(Operation *op, const BatchAccessLayout &slot,
+  LogicalResult rewriteMemoryView(Operation *&op, const BatchAccessLayout &slot,
                                   BatchLayoutResult &result) {
     const auto &fact = batch.facts().access(slot.accessID);
     const auto &plan = *slot.geometry;
@@ -431,7 +431,7 @@ struct ViewEmitter {
     return success();
   }
 
-  LogicalResult replaceAccess(Operation *op, const BatchFacts::Access &fact,
+  LogicalResult replaceAccess(Operation *&op, const BatchFacts::Access &fact,
                               const BatchLayoutPlan &plan, const View &view) {
     Value root = function.getArgument(fact.root);
     const auto memory = batchMemoryAccess(op);
@@ -488,10 +488,14 @@ struct ViewEmitter {
         bindings.map(data, result);
       else
         r.replaceOpWithNewOp<triton::ReshapeOp>(op, type, result);
+      op = result.getDefiningOp();
     } else {
       r.modifyOpInPlace(op,
                         [&] { op->setOperands({pointer, value, view.mask}); });
     }
+    const auto emitted = batchMemoryAccess(op);
+    if (emitted.ptr != pointer || emitted.mask != view.mask)
+      return function.emitError("physical access differs from its guard");
     return success();
   }
 
@@ -527,7 +531,7 @@ bool BatchRewrite::probeColumnRegion(
 
 LogicalResult BatchRewrite::rewriteViews(Value group) {
   const auto plans = plan->layouts();
-  auto accesses = ArrayRef<Operation *>(workspace.semanticAccesses);
+  auto &accesses = workspace.semanticAccesses;
   if (!group || !group.getType().isInteger(64))
     return function.emitError("incomplete memory view access mapping");
   bool columnRegion = llvm::any_of(plans, [](const auto &slot) {
