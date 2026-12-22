@@ -537,6 +537,40 @@ def test_source_cannot_supply_private_vv_provenance(tmp_path, marker):
     assert str(module) == before
 
 
+@pytest.mark.parametrize('policy', ['auto', 'semantic_only'])
+def test_shared_vv_geometry_keeps_each_pointer_and_symbolic_stride(tmp_path, policy):
+    # Three accesses cross the inline result capacity. Both loads and the store
+    # have the same symbolic offset, but different roots and effect identities.
+    source = pointwise(0).replace('%n: i32)', '%n: i32, %z: !tt.ptr<f32>, %s: i32)')
+    source = source.replace(', %idx : tensor<4x!tt.ptr<f32>>', ', %offset : tensor<4x!tt.ptr<f32>>')
+    source = source.replace('    %xp =', '''    %pitch = tt.splat %s : i32 -> tensor<4xi32>
+    %offset = arith.muli %idx, %pitch : tensor<4xi32>
+    %zp = tt.splat %z : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+    %za = tt.addptr %zp, %offset : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
+    %xp =''')
+    source = source.replace('    %result = arith.addf %v, %gv',
+                            '''    %w = tt.load %za, %mask, %zero : tensor<4x!tt.ptr<f32>>
+    %sum = arith.addf %v, %w : tensor<4xf32>
+    %result = arith.addf %sum, %gv''')
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 3, 0, policy)
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert module.verify()
+    guard = json.loads(report['guard_json'])
+    rows = json.loads(report['layout_json'])['accesses']
+    stride = ['extsi', 64, ['arg', 4, 32], 32]
+    assert [a['root'] for a in guard['accesses']] == [0, 3, 1]
+    assert [(a['access_id'], a['rewritten'], a['element_stride']) for a in rows] == [
+        (i, policy == 'auto', stride) for i in range(3)
+    ]
+    checks = guard.get('layout_checks', [])
+    assert [(c['access_id'], c['root'], c['positive']) for c in checks] == (
+        [(0, 0, [stride]), (1, 3, [stride]), (2, 1, [stride])] if policy == 'auto' else [])
+    if checks:
+        assert checks[0]['checks'] == checks[1]['checks'] == checks[2]['checks']
+        assert checks[0]['pointer_checks'] == checks[1]['pointer_checks'] == checks[2]['pointer_checks']
+
+
 @pytest.mark.parametrize('semantic_only', [False, True])
 @pytest.mark.parametrize('factor', [3, 6])
 def test_finalized_vv_effect_markers_never_escape_sandbox(tmp_path, semantic_only, factor):
