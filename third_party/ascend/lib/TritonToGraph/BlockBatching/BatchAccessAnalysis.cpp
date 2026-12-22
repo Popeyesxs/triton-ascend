@@ -466,11 +466,9 @@ struct AccessAnalysis {
       return ir.combine<arith::AndIOp>(lhs, rhs, 1);
     }
     auto cmp = dyn_cast<arith::CmpIOp>(op);
-    if (!cmp)
-      return ir.input(K::Unknown, 0, 1);
     using P = arith::CmpIPredicate;
-    auto pred = cmp.getPredicate();
-    if (pred != P::slt && pred != P::ult && pred != P::eq && pred != P::sge)
+    constexpr P supported[] = {P::slt, P::ult, P::eq, P::sge};
+    if (!cmp || !llvm::is_contained(supported, cmp.getPredicate()))
       return ir.input(K::Unknown, 0, 1);
     // A data-dependent mask may use a full-box proof. An exhausted analysis
     // must decline at the original failing operation.
@@ -486,7 +484,7 @@ struct AccessAnalysis {
       return ir.input(K::Unknown, 0, 1);
     }
     unsigned width = bits(cmp.getLhs());
-    if (pred == P::sge) {
+    if (cmp.getPredicate() == P::sge) {
       // Canonical block-pointer lower bound x >= 0 is exactly -1 < x.
       // Keep the original device predicate; this only exposes its meaning
       // to the byte-domain proof. Never subtract one from an arbitrary bound.
@@ -494,7 +492,7 @@ struct AccessAnalysis {
         return ir.input(K::Unknown, 0, 1);
       return ir.make<arith::CmpIOp>(P::slt, ir.constant(-1, width), lhs);
     }
-    return ir.make<arith::CmpIOp>(pred, lhs, rhs);
+    return ir.make<arith::CmpIOp>(cmp.getPredicate(), lhs, rhs);
   }
 
   BatchResult<std::shared_ptr<const BatchFacts>>
@@ -579,18 +577,18 @@ struct AccessAnalysis {
                           std::move(loops), memory.isVolatile, deviceAddress,
                           normalizedPointer, memory.cache, memory.evict});
     }
+    auto diagnostic = [&](Operation *op, StringRef why) {
+      return snapshotBatchDiagnostic(op ? op : fallbackLocation, "source", why);
+    };
     if (missingLoop)
-      return Result::error(snapshotBatchDiagnostic(
-          missingLoop, "source", "MISSING_BATCH_SOURCE_LOOP"));
+      return Result::error(
+          diagnostic(missingLoop, "MISSING_BATCH_SOURCE_LOOP"));
     if (!reason.empty())
-      return Result::decline(snapshotBatchDiagnostic(
-          operation ? operation : fallbackLocation, "source", reason));
+      return Result::decline(diagnostic(operation, reason));
     if (!workspace.validSourceMapping(accesses.size()))
-      return Result::error(snapshotBatchDiagnostic(
-          fallbackLocation, "source", "INVALID_BATCH_SOURCE_MAPPING"));
+      return Result::error(diagnostic(nullptr, "INVALID_BATCH_SOURCE_MAPPING"));
     if (accesses.empty())
-      return Result::decline(snapshotBatchDiagnostic(fallbackLocation, "source",
-                                                     "NO_MEMORY_ACCESSES"));
+      return Result::decline(diagnostic(nullptr, "NO_MEMORY_ACCESSES"));
     // Complete casts that no memory operation consumed.
     for (auto &entry : workspace.integerAddresses)
       if (!entry.second.base)

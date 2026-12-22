@@ -82,28 +82,26 @@ struct ColumnRegion {
     // materializes [M,F*N]. The same rule applies to a rank-one tile.
     for (const auto &slot : plans) {
       const auto &plan = *slot.geometry;
-      if (!laneWidth && (plan.action != BatchLayoutPlan::PointwiseRegion ||
-                         !plan.stride || !plan.stride->is(1)))
-        return false;
-      if (plan.action != BatchLayoutPlan::PointwiseRegion)
+      if (laneWidth && plan.action != BatchLayoutPlan::PointwiseRegion)
         continue;
       Operation *op = accesses[slot.accessID];
-      if (!op || op->getBlock() != block || !plan.canMaterialize())
+      if (plan.action != BatchLayoutPlan::PointwiseRegion ||
+          !plan.canMaterialize() ||
+          (!laneWidth && (!plan.stride || !plan.stride->is(1))) ||
+          !isa_and_nonnull<triton::LoadOp, triton::StoreOp>(op) ||
+          op->getBlock() != block)
         return false;
       if (semanticShape.empty())
         semanticShape = plan.shape;
       else if (plan.shape != semanticShape)
         return false;
-      if (!isa<triton::LoadOp, triton::StoreOp>(op))
-        return false;
       (isa<triton::LoadOp>(op) ? loads : stores).insert(op);
     }
-    if (semanticShape.empty())
+    if (semanticShape.empty() ||
+        (!laneWidth && (loads.empty() || stores.empty())))
       return false;
     if (laneWidth)
       semanticShape.insert(semanticShape.begin(), *laneWidth);
-    else if (loads.empty() || stores.empty())
-      return false;
 
     // Visit each edge, including non-data uses of shared store operands.
     llvm::SetVector<Value> pending;
@@ -220,9 +218,8 @@ struct ViewEmitter {
       a = splat(a, b.getType());
       b = splat(b, a.getType());
     }
-    Type type = a.getType();
-    if (isa<arith::CmpIOp>(op))
-      type = getI1SameShape(type);
+    auto type =
+        isa<arith::CmpIOp>(op) ? getI1SameShape(a.getType()) : a.getType();
     auto *copy = cloneBatchLeaf(r, op, {a, b}, type);
     copy->setLoc(loc);
     copy->removeAttr("batch.range");
@@ -237,6 +234,8 @@ struct ViewEmitter {
     return broadcastBatchValue(r, loc, v, type, 0);
   }
   Value expandAxis(Value value, unsigned axis) {
+    if (!value)
+      return {};
     auto target = cast<RankedTensorType>(value.getType()).clone(targetShape);
     return broadcastBatchValue(r, loc, value, target, axis);
   }
@@ -320,11 +319,8 @@ struct ViewEmitter {
       if (failed(emitView(slot, fact, view)))
         return failure();
     }
-    auto pointer =
-        buildPointer(op, function.getArgument(fact.root), view, fact.bytes);
-    if (failed(pointer) || failed(replaceAccess(op, *pointer, view.mask, plan)))
+    if (failed(replaceAccess(op, fact, plan, view)))
       return failure();
-    lowered.lastPointer = pointer->getDefiningOp();
     result.projection = view.proof;
     return success();
   }
@@ -377,8 +373,7 @@ struct ViewEmitter {
     auto bound = [&](Value position, Value end) -> Value {
       auto cmp = ir.make<arith::CmpIOp>(arith::CmpIPredicate::slt, position,
                                         ir.castWidth(end, 64, true, true));
-      Value mask = lower(cmp, true);
-      return mask ? expandAxis(mask, fusedTarget) : Value{};
+      return expandAxis(lower(cmp, true), fusedTarget);
     };
     Value mask = bound(shiftedIndex, moves ? plan.upper : limit);
     auto intersect = [&](Value other) {
@@ -392,8 +387,7 @@ struct ViewEmitter {
       // residual axis. Its flat range retains the original extent.
       if (llvm::isPowerOf2_32(coords)) {
         auto dim = plan.mappedAxis(llvm::countr_zero(coords));
-        Value test = lower(residual, true);
-        intersect(dim && test ? expandAxis(test, *dim) : Value{});
+        intersect(dim ? expandAxis(lower(residual, true), *dim) : Value{});
       } else if (!coords || targetShape.size() == plan.shape.size())
         intersect(splat(lower(residual)));
       else
@@ -449,17 +443,18 @@ struct ViewEmitter {
     return success();
   }
 
-  FailureOr<Value> buildPointer(Operation *op, Value root, const View &view,
-                                unsigned bytes) {
-    Value oldPointer = batchMemoryAccess(op).ptr;
-    auto tensorPointer = dyn_cast<RankedTensorType>(oldPointer.getType());
+  LogicalResult replaceAccess(Operation *op, const BatchFacts::Access &fact,
+                              const BatchLayoutPlan &plan, const View &view) {
+    Value root = function.getArgument(fact.root);
+    const auto memory = batchMemoryAccess(op);
+    auto tensorPointer = dyn_cast<RankedTensorType>(memory.ptr.getType());
     if (!tensorPointer)
-      return function.emitError("invalid semantic pointer type"), failure();
+      return function.emitError("invalid semantic pointer type");
     auto targetPointer = tensorPointer.getElementType();
     // A normalized byte load steps in the units preceding its final cast.
     Value source = batchBoolLoadSource(op);
     if (!source && op->hasAttr("was_bool_to_int8"))
-      return function.emitError("invalid normalized bool load"), failure();
+      return function.emitError("invalid normalized bool load");
     Type stepPointer = source ? getElementTypeOrSelf(source) : targetPointer;
     if (root.getType() != stepPointer)
       root = r.create<triton::BitcastOp>(loc, stepPointer, root);
@@ -469,16 +464,13 @@ struct ViewEmitter {
     auto pointerType = tensorPointer.clone(targetShape, root.getType());
     Value pointer =
         r.create<triton::AddPtrOp>(loc, pointerType, splat(root), view.tensor);
-    if (!bytes || batchElementBytes(pointer, bool(source)) != bytes)
-      return function.emitError("inconsistent memory view stride"), failure();
+    if (!fact.bytes || batchElementBytes(pointer, bool(source)) != fact.bytes)
+      return function.emitError("inconsistent memory view stride");
     if (source)
       pointer = r.create<triton::BitcastOp>(
           loc, pointerType.clone(targetPointer), pointer);
-    return pointer;
-  }
+    lowered.lastPointer = pointer.getDefiningOp();
 
-  LogicalResult replaceAccess(Operation *op, Value pointer, Value mask,
-                              const BatchLayoutPlan &plan) {
     bool inColumnRegion = plan.action == BatchLayoutPlan::PointwiseRegion;
     auto load = dyn_cast<triton::LoadOp>(op);
     Value data = load ? load.getResult() : cast<triton::StoreOp>(op).getValue();
@@ -489,7 +481,7 @@ struct ViewEmitter {
           load ? "invalid semantic load shape for memory view"
                : "invalid semantic store shape for memory view");
     auto target = type.clone(targetShape);
-    Value input = load ? load.getOther() : data;
+    Value input = load ? memory.other : data;
     if (!input || (!inColumnRegion && !isa<RankedTensorType>(input.getType())))
       return function.emitError("invalid semantic load fallback type");
     Value value =
@@ -502,16 +494,17 @@ struct ViewEmitter {
     // The semantic load already has mask and other. Keep its operand segments,
     // policy, bool marker and effect identity intact when changing the shape.
     if (load) {
-      if (!load.getMask())
+      if (!memory.mask)
         return function.emitError("missing semantic load mask");
-      Value result =
-          cloneBatchLeaf(r, op, {pointer, mask, value}, target)->getResult(0);
+      Value result = cloneBatchLeaf(r, op, {pointer, view.mask, value}, target)
+                         ->getResult(0);
       if (inColumnRegion)
         bindings.map(data, result);
       else
         r.replaceOpWithNewOp<triton::ReshapeOp>(op, type, result);
     } else {
-      r.modifyOpInPlace(op, [&] { op->setOperands({pointer, value, mask}); });
+      r.modifyOpInPlace(op,
+                        [&] { op->setOperands({pointer, value, view.mask}); });
     }
     return success();
   }
