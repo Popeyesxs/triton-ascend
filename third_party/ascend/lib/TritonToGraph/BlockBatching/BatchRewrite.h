@@ -85,7 +85,7 @@ private:
   }
   void markAggregations();
   LogicalResult verifyEffects(ArrayRef<Operation *> effects);
-  LogicalResult verifyEmission(bool maskedBatch = false);
+  LogicalResult verifyEmission(bool maskedBatch = false, Value group = {});
   Result reject(StringRef reason);
   std::string validateSource();
   bool collect();

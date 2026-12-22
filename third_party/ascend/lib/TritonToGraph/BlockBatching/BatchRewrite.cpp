@@ -727,10 +727,7 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
   // the finalizer verifies this same generation after consuming its markers.
   if (!request.semanticOnly && failed(verify(module)))
     return module.emitError("block batching generated invalid TTIR"), failure();
-  if (failed(verifyEmission(maskedBatch)))
-    return failure();
-  outcomes.resize(plan->layouts().size());
-  if (!request.semanticOnly && failed(rewriteViews(outcomes, group)))
+  if (failed(verifyEmission(maskedBatch, group)))
     return failure();
   workspace.invalidateGenerated();
 

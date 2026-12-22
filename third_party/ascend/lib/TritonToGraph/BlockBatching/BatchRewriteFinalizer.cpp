@@ -6,28 +6,6 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/Support/JSON.h"
 namespace mlir::triton::cfg {
-static constexpr llvm::StringLiteral effectID = "__vv_effect_id";
-static bool matchesBatchMemoryPolicy(Operation *op,
-                                     const BatchFacts::Access &source) {
-  if (!isa<triton::LoadOp, triton::StoreOp>(op))
-    return false;
-  const auto memory = batchMemoryAccess(op);
-  return memory.write == source.write &&
-         memory.isVolatile == source.isVolatile &&
-         memory.cache == source.cache && memory.evict == source.evict;
-}
-LogicalResult BatchRewrite::verifyEffects(ArrayRef<Operation *> effects) {
-  if (effects.size() != plan->facts().accesses().size())
-    return failure();
-  for (auto [id, op] : llvm::enumerate(effects)) {
-    if (!op || !matchesBatchMemoryPolicy(op, plan->facts().access(id)))
-      return failure();
-    if (!plan->isMatrix())
-      op->setAttr(effectID, Builder(op->getContext()).getI64IntegerAttr(id));
-  }
-  return success();
-}
-
 std::string BatchRewrite::computationJSON(bool mapped) const {
   std::string result;
   llvm::raw_string_ostream out(result);
@@ -137,33 +115,6 @@ BatchRewrite::Result BatchRewrite::publish(BatchSchedule emitted) {
         transform.order != 0 || transform.persistentCoverage ||
         transform.gridStrideAbiVerified)
       return fail("invalid finalized batch grid transform");
-  }
-  if (!request.cv) {
-    // Source memory policy is authoritative even after the original IR is gone.
-    const auto &facts = plan->facts();
-    SmallVector<size_t> counts(facts.accesses().size());
-    auto matched = function.walk([&](Operation *op) -> WalkResult {
-      if (!isa<triton::LoadOp, triton::StoreOp>(op))
-        return WalkResult::advance();
-      auto id = dyn_cast_or_null<IntegerAttr>(op->removeAttr(effectID));
-      if (!id || id.getInt() < 0 ||
-          static_cast<size_t>(id.getInt()) >= counts.size() ||
-          !matchesBatchMemoryPolicy(op, facts.access(id.getInt())))
-        return WalkResult::interrupt();
-      ++counts[id.getInt()];
-      return WalkResult::advance();
-    });
-    if (matched.wasInterrupted())
-      return fail("invalid finalized VV effect correspondence");
-    for (auto [id, count] : llvm::enumerate(counts)) {
-      bool grouped =
-          plan->preservesGrid() &&
-          llvm::is_contained(facts.access(id).loopIDs, plan->groupedLoop()->id);
-      if (grouped ? (count != static_cast<size_t>(plan->factor()) &&
-                     count != static_cast<size_t>(plan->factor() + 1))
-                  : count != 1)
-        return fail("invalid finalized VV effect multiplicity");
-    }
   }
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");

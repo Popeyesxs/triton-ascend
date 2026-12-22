@@ -17,12 +17,58 @@ void BatchRewrite::markAggregations() {
     op->setAttr(vvAggregationId, builder.getI64IntegerAttr(*id));
 }
 
+static constexpr llvm::StringLiteral effectID = "__vv_effect_id";
+static bool matchesBatchMemoryPolicy(Operation *op,
+                                     const BatchFacts::Access &source) {
+  if (!isa<triton::LoadOp, triton::StoreOp>(op))
+    return false;
+  const auto memory = batchMemoryAccess(op);
+  return memory.write == source.write &&
+         memory.isVolatile == source.isVolatile &&
+         memory.cache == source.cache && memory.evict == source.evict;
+}
+LogicalResult BatchRewrite::verifyEffects(ArrayRef<Operation *> effects) {
+  if (effects.size() != plan->facts().accesses().size())
+    return failure();
+  for (auto [id, op] : llvm::enumerate(effects)) {
+    if (!op || !matchesBatchMemoryPolicy(op, plan->facts().access(id)))
+      return failure();
+    if (!plan->isMatrix())
+      op->setAttr(effectID, Builder(op->getContext()).getI64IntegerAttr(id));
+  }
+  return success();
+}
+
 // Consume correspondence markers in the same postorder traversal that
 // verifies lane op closure. Sequential groups instead use the SCF unroller.
-LogicalResult BatchRewrite::verifyEmission(bool maskedBatch) {
+LogicalResult BatchRewrite::verifyEmission(bool maskedBatch, Value group) {
   const bool sequential = plan->preservesGrid();
+  const bool views =
+      !sequential && !request.semanticOnly &&
+      (request.cv || llvm::any_of(plan->layouts(), [](const auto &slot) {
+         return slot.geometry->action != BatchLayoutPlan::Keep;
+       }));
+  const auto &facts = plan->facts();
+  SmallVector<unsigned> counts(request.cv ? 0 : facts.accesses().size());
+  auto checkEffect = [&](Operation *op) -> WalkResult {
+    if (!isa<triton::LoadOp, triton::StoreOp>(op))
+      return WalkResult::advance();
+    auto id = dyn_cast_or_null<IntegerAttr>(op->removeAttr(effectID));
+    if (!id || id.getInt() < 0 || size_t(id.getInt()) >= counts.size() ||
+        !matchesBatchMemoryPolicy(op, facts.access(id.getInt())))
+      return op->emitError("invalid finalized VV effect correspondence");
+    ++counts[id.getInt()];
+    return WalkResult::advance();
+  };
+  // Mark only the last IR generation. For views the semantic operations
+  // must first pass attribute validation and their clones inherit the IDs.
+  if (!sequential && !views &&
+      failed(verifyEffects(workspace.semanticAccesses)))
+    return function.emitError("missing or invalid planned memory effect");
   unsigned generated = 0;
   auto checked = module.walk([&](Operation *op) -> WalkResult {
+    if (!views && !request.cv && checkEffect(op).wasInterrupted())
+      return WalkResult::interrupt();
     bool aggregation = !request.cv && isa<triton::ReduceOp, triton::ScanOp>(op);
     auto id =
         aggregation
@@ -64,10 +110,23 @@ LogicalResult BatchRewrite::verifyEmission(bool maskedBatch) {
   });
   if (checked.wasInterrupted())
     return failure();
-  if (!sequential && failed(verifyEffects(workspace.semanticAccesses)))
-    return function.emitError("missing or invalid planned memory effect");
+  outcomes.resize(plan->layouts().size());
+  if (views) {
+    if (failed(verifyEffects(workspace.semanticAccesses)))
+      return function.emitError("missing or invalid planned memory effect");
+    if (failed(rewriteViews(outcomes, group)) ||
+        (!request.cv && function.walk(checkEffect).wasInterrupted()))
+      return failure();
+  }
   if (request.cv)
     return success();
+  for (auto [id, count] : llvm::enumerate(counts)) {
+    bool grouped = sequential && llvm::is_contained(facts.access(id).loopIDs,
+                                                    plan->groupedLoop()->id);
+    if (grouped ? (count != plan->factor() && count != plan->factor() + 1)
+                : count != 1)
+      return function.emitError("invalid finalized VV effect multiplicity");
+  }
   for (const auto &a : *aggregations)
     if (a.targets.empty() || (!sequential && a.targets.size() != 1))
       return function.emitError("missing VV aggregation correspondence"),
