@@ -44,6 +44,7 @@ private:
   BatchRewriteWorkspace workspace;
   std::shared_ptr<const BatchPlan> plan;
   SmallVector<BatchAccessLayout, 0> sourceLayouts;
+  SmallVector<BatchLayoutResult, 0> outcomes;
   BatchEffects pendingEffects;
   struct Aggregation {
     RankedTensorType type;
@@ -105,8 +106,7 @@ private:
   LogicalResult rewriteViews(MutableArrayRef<BatchLayoutResult> results,
                              Value group);
   Result finalizeLanes(Value group, bool maskedBatch);
-  Result publish(BatchSchedule emitted,
-                 ArrayRef<BatchLayoutResult> layouts = {});
+  Result publish(BatchSchedule emitted);
 };
 } // namespace mlir::triton::cfg
 #endif

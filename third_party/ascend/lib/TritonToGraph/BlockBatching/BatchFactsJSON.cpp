@@ -150,7 +150,7 @@ void writeMatrix(BatchFields &proof, Stream &s,
 
 } // namespace
 
-void BatchGuardWriter::encodeGuard(
+bool BatchGuardWriter::encodeGuard(
     BatchRewriteReport &report, const BatchMatrixContract &matrix,
     std::optional<ArrayRef<BatchLayoutResult>> verified) const {
   assert((candidate || !verified) && "cannot publish a pending proof");
@@ -247,11 +247,12 @@ void BatchGuardWriter::encodeGuard(
   g.objectEnd();
   if (!proof.remaining) {
     report.guardJSON = effects ? "" : "null";
-    return;
+    return false;
   }
   report.guardJSON = std::move(guard);
   if (verified || !layouts.empty())
     report.layoutJSON = std::move(layout);
+  return true;
 }
 
 std::string batchEffectsText(const BatchFacts &facts) {

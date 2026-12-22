@@ -27,7 +27,7 @@ class BatchGuardWriter {
                             const BatchEffects *effects = nullptr, int axis = 0,
                             int64_t factor = 0)
       : facts(facts), effects(effects), axis(axis), factor(factor) {}
-  void
+  bool
   encodeGuard(BatchRewriteReport &report, const BatchMatrixContract &matrix,
               std::optional<ArrayRef<BatchLayoutResult>> verified = {}) const;
 };

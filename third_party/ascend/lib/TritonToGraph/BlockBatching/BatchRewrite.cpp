@@ -214,26 +214,32 @@ BatchRewrite::Result BatchRewrite::rewriteInSandbox(ModuleOp source,
     result->vvLowering = plan && plan->preservesGrid()
                              ? "sequential_iterations_v1"
                              : "vector_lanes_v1";
-  const bool rewritten = result->status == "REWRITTEN";
+  const bool verified = result->status == "VERIFIED";
   if (aggregations)
-    result->computationJSON = computationJSON(rewritten && !request.cv);
-  if (!rewritten) {
-    if (plan)
-      BatchGuardWriter(*plan).encodeGuard(*result, matrix);
-    else if (workspace.facts) {
-      if (effectsPlanned && !pendingEffects.validFor(*workspace.facts))
-        return failure();
-      BatchGuardWriter(*workspace.facts,
-                       effectsPlanned ? &pendingEffects : nullptr, axis,
-                       request.factor)
-          .encodeGuard(*result, {});
-    }
-  } else if (result->guardJSON.empty()) {
+    result->computationJSON = computationJSON(verified && !request.cv);
+  if (!workspace.facts)
+    return result;
+  if (!plan && effectsPlanned && !pendingEffects.validFor(*workspace.facts))
+    return failure();
+  BatchGuardWriter writer =
+      plan ? BatchGuardWriter(*plan)
+           : BatchGuardWriter(*workspace.facts,
+                              effectsPlanned ? &pendingEffects : nullptr, axis,
+                              request.factor);
+  bool encoded = writer.encodeGuard(*result, matrix,
+                                    verified ? std::optional(ArrayRef(outcomes))
+                                             : std::nullopt);
+  if (!verified)
+    return result;
+  if (!encoded) {
     result->status = "REJECTED";
     applyBatchDiagnostic(*result,
                          snapshotBatchDiagnostic(module, "analysis",
                                                  "ANALYSIS_BUDGET_EXCEEDED"));
-  } else if (commit) {
+    return result;
+  }
+  result->status = "REWRITTEN";
+  if (commit) {
     source->setAttrs(module->getAttrs());
     retired.takeBody(source.getBodyRegion());
     source.getBodyRegion().takeBody(module.getBodyRegion());
@@ -723,12 +729,12 @@ BatchRewrite::Result BatchRewrite::finalizeLanes(Value group,
     return module.emitError("block batching generated invalid TTIR"), failure();
   if (failed(verifyEmission(maskedBatch)))
     return failure();
-  SmallVector<BatchLayoutResult, 0> layoutResults(plan->layouts().size());
-  if (!request.semanticOnly && failed(rewriteViews(layoutResults, group)))
+  outcomes.resize(plan->layouts().size());
+  if (!request.semanticOnly && failed(rewriteViews(outcomes, group)))
     return failure();
   workspace.invalidateGenerated();
 
-  return publish(BatchSchedule::ProgramLanes, layoutResults);
+  return publish(BatchSchedule::ProgramLanes);
 }
 
 FailureOr<BatchRewriteReport> rewriteBlockBatching(ModuleOp module,

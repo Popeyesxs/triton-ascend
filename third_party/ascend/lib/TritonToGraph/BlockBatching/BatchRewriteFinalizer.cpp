@@ -87,18 +87,16 @@ std::string BatchRewrite::computationJSON(bool mapped) const {
 
 // Finalization checks the candidate in its own sandbox. Do not accept a
 // separately supplied module, schedule contract or effect table.
-BatchRewrite::Result
-BatchRewrite::publish(BatchSchedule emitted,
-                      ArrayRef<BatchLayoutResult> layouts) {
+BatchRewrite::Result BatchRewrite::publish(BatchSchedule emitted) {
   auto fail = [&](StringRef reason) -> Result {
     return module.emitError(reason), failure();
   };
   if (!plan || plan->schedule() != emitted || plan->isMatrix() != request.cv ||
       (!request.cv && !matrix.empty()))
     return fail("invalid finalized batch strategy");
-  if (layouts.size() != plan->layouts().size())
+  if (outcomes.size() != plan->layouts().size())
     return fail("incomplete finalized batch layouts");
-  for (auto [planned, result] : llvm::zip_equal(plan->layouts(), layouts))
+  for (auto [planned, result] : llvm::zip_equal(plan->layouts(), outcomes))
     if (result.projection &&
         (!result.refusal.empty() ||
          planned.geometry->action == BatchLayoutPlan::Keep ||
@@ -162,9 +160,8 @@ BatchRewrite::publish(BatchSchedule emitted,
     report.operations.try_emplace("scf.for");
     report.operations.try_emplace("scf.if");
   }
-  BatchGuardWriter(*plan).encodeGuard(report, matrix, layouts);
-  report.status = "REWRITTEN";
-  report.reason.clear();
+  // Only the sandbox can publish after the encoding budget has been checked.
+  report.status = "VERIFIED";
   return std::move(report);
 }
 } // namespace mlir::triton::cfg
