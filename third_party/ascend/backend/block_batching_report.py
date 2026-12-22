@@ -13,24 +13,23 @@ VALIDATION_POLICY = "ta_only_v1"
 CV_VALIDATION_POLICY = "ta_cv_integer_rank_two_v23"
 
 CV_MASKED_BATCH_LOWERINGS = ("rank3_masked_batch_v1", "rank3_uniform_control_batch_v1")
-CV_SPATIAL_LOWERINGS = (
-    "m_concat_matmul",
-    "n_concat_matmul",
-    "m_concat_matmul_uniform_control",
-    "n_concat_matmul_uniform_control",
-)
-
-# Both launch-policy selection and final validation must use the same set.
-# These lowerings retain the hidden ORIGINAL grid while AutoBlockify iterates
-# over the transformed grid. Eligibility still requires MIX, no blacklist,
-# no persistent cap, and the owned v3 grid/effect contract below.
-CV_AUTO_BLOCKIFY_LOWERINGS = (
-    "batched_matmul",
-    *CV_MASKED_BATCH_LOWERINGS,
-    *CV_SPATIAL_LOWERINGS,
-    "static_uniform_control_lanes_v1",
-    "static_integer_lanes_v1",
-)
+_SPATIAL = ("m_concat_matmul", "n_concat_matmul")
+_SPATIAL_CONTROL = tuple(name + "_uniform_control" for name in _SPATIAL)
+CV_SPATIAL_LOWERINGS = _SPATIAL + _SPATIAL_CONTROL
+_STATIC = ("static_uniform_control_lanes_v1", "static_integer_lanes_v1")
+_FULL_TILE_LOWERINGS = ("rank3_full_tile_batch_v1", "rank3_full_tile_batch_v2")
+_BATCH = ("batched_matmul", *CV_MASKED_BATCH_LOWERINGS)
+_CV_LOWERINGS = {
+    "independent_batch_v1": (*_BATCH, *_STATIC, "static_masked_lanes_v1", *_FULL_TILE_LOWERINGS),
+    "spatial_concat_v1": CV_SPATIAL_LOWERINGS,
+}
+_UNIFORM = {
+    "static_uniform_control_lanes_v1": ("original_program_clone", 2),
+    "rank3_uniform_control_batch_v1": ("independent_batch", 3),
+    **dict.fromkeys(_SPATIAL_CONTROL, ("spatial_concatenation", 2)),
+}
+# AutoBlockify iterates over the transformed grid with hidden original extents.
+CV_AUTO_BLOCKIFY_LOWERINGS = (*_BATCH, *CV_SPATIAL_LOWERINGS, *_STATIC)
 
 
 def _has_dot(mod):
@@ -106,83 +105,68 @@ def _skip_vv_checks(report):
             or report.get("lane_width", 1) <= 1)
 
 
-def _row_rank(access):
-    shape = access.get("original_shape")
-    if not isinstance(shape, list) or any(type(d) is not int or d <= 0 for d in shape):
-        return None
-    # Distinguish scalar accesses from one-element rows.
-    return max(1, sum(d != 1 for d in shape)) if shape else 0
-
-
-def _independent_rows(rows, operations):
-    """Source proof only. The memory lowering and runtime guard are checked separately."""
-    return bool(rows) and not (operations.get("scf.for") or operations.get("scf.if")) and all(
-        rank == 1 and a.get("control_flow_independent") is True and a.get("proof_scope") == "existing_guard_no_wrap"
-        and not a.get("requires_layout_guard") and not a.get("symbolic_layout", a.get("symbolic_stride"))
-        and a.get("action") == "Keep" and a.get("rewritten") is False and a.get("reason") == "ALREADY_STRUCTURED"
-        and a.get("mask_class") == "independent_axes" for a, rank in rows)
-
-
-def vv_layout_refusal(report, *, current=False):
-    """Conservative structural matching for independent row pointwise bodies.
-
-    Proven top-level rows may use the structured backend path. Incomplete
-    layout evidence, shared accesses and control-flow bodies retain the
-    existing refusal. No kernel names or measured timings enter this policy.
-    """
-    if _skip_vv_checks(report):
-        return None
-    # An unsupported symbolic bridge leaves coupled lane/local tail masks.
-    # Structured lowering can implement their store as a full-tile read/select/
-    # write, touching bytes owned by another program even when the source mask
-    # proves disjoint writes. Require the layout proof before backend lowering.
-    layout = report.get("layout", {})
-    accesses = layout.get("accesses", [])
+def _layout_policy(report, current=False):
+    """Classify source rows once per observation of the mutable public report."""
+    layout, guard = report.get("layout", {}), report.get("guard", {})
+    accesses, checks = layout.get("accesses", []), guard.get("layout_checks", [])
+    mismatch = "CANDIDATE_LAYOUT_MISMATCH"
     if current:
-        guard = report["guard"]
         grouped = report.get("vv_lowering") == "sequential_iterations_v1"
-        checks = guard.get("layout_checks", [])
         if (not _matches_int(layout, "planner_version", 3) or not isinstance(layout.get("accesses"), list)
                 or not isinstance(checks, list) or grouped != ("loop_schedule" in guard)
                 or not isinstance(guard.get("accesses"), list)
                 or len(accesses) != (0 if grouped else len(guard["accesses"])) or (not grouped and not accesses)):
-            raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
-        pos = 0
-        for i, a in enumerate(accesses):
+            return False, mismatch
+    operations = report.get("operations", {})
+    control = operations.get("scf.for") or operations.get("scf.if")
+    structured = bool(accesses) and not control
+    pointwise = (operations.get("tt.load") and operations.get("tt.store")
+                 and not any(operations.get(k) for k in ("tt.reduce", "tt.scan", "tt.dot")))
+    modern = layout.get("planner_version", 2) >= 3
+    independent = unsupported = invalid = False
+    pos = 0
+    for i, a in enumerate(accesses):
+        if current:
             if (type(a) is not dict or not _matches_int(a, "access_id", i) or type(a.get("rewritten")) is not bool
                     or not _matches_int(a, "selected_grid_axis", guard["axis"])):
-                raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
+                return False, mismatch
             if a["rewritten"]:
                 if pos >= len(checks) or type(checks[pos]) is not dict or not _matches_int(checks[pos], "access_id", i):
-                    raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
+                    return False, mismatch
                 pos += 1
-        if pos != len(checks):
-            raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
-    if layout.get("planner_version", 2) >= 3:
-        if any(a.get("symbolic_bridge") not in ("not_required", "proven") for a in accesses):
-            return "VV_SYMBOLIC_LAYOUT_NOT_PROVEN"
-    elif any(a.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED" for a in accesses):
-        return "VV_SYMBOLIC_LAYOUT_NOT_PROVEN"
-    rows = [(a, _row_rank(a)) for a in accesses]
-    if any(rank is None for _, rank in rows):
-        raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", kind="InvalidArtifact", stage="ttir")
-    operations = report.get("operations", {})
-    if _independent_rows(rows, operations):
-        return None
-    if (not operations.get("tt.load") or not operations.get("tt.store")
-            or any(operations.get(name) for name in ("tt.reduce", "tt.scan", "tt.dot"))):
-        return None
-    if (any(operations.get(name) for name in ("scf.for", "scf.if"))
-            and not all(access.get("control_flow_independent") is True for access in accesses)):
-        return None
+        unsupported |= (a.get("symbolic_bridge") not in ("not_required", "proven") if modern
+                        else a.get("reason") == "SYMBOLIC_LAYOUT_BRIDGE_UNSUPPORTED")
+        shape = a.get("original_shape")
+        if not isinstance(shape, list) or any(type(d) is not int or d <= 0 for d in shape):
+            invalid = True
+            continue
+        # A scalar can be shared, but cannot establish an independent row.
+        row = sum(d != 1 for d in shape) <= 1
+        own = row and bool(shape) and a.get("mask_class") == "independent_axes"
+        independent |= own
+        keep = row and a.get("action") == "Keep" and a.get("rewritten") is False
+        free = a.get("control_flow_independent") is True
+        pointwise = pointwise and keep and (free or not control) and (own or a.get("mask_class") == "shared")
+        structured = (structured and own and keep and free and a.get("proof_scope") == "existing_guard_no_wrap"
+                      and not a.get("requires_layout_guard") and not a.get("symbolic_layout", a.get("symbolic_stride"))
+                      and a.get("reason") == "ALREADY_STRUCTURED")
+    if current and pos != len(checks):
+        return False, mismatch
+    # An unproved bridge may turn a masked store into a full-tile write.
+    if unsupported:
+        return structured and not invalid, "VV_SYMBOLIC_LAYOUT_NOT_PROVEN"
+    if invalid:
+        return False, mismatch
+    return structured, "VV_POINTWISE_MEMORY_VIEW_REQUIRED" if pointwise and independent and not structured else None
 
-    independent = any(access.get("mask_class") == "independent_axes" for access in accesses)
-    if independent and all(
-            access.get("action") == "Keep" and access.get("rewritten") is False and (
-                (access.get("mask_class") == "independent_axes" and rank == 1) or
-                (access.get("mask_class") == "shared" and rank in (0, 1))) for access, rank in rows):
-        return "VV_POINTWISE_MEMORY_VIEW_REQUIRED"
-    return None
+
+def vv_layout_refusal(report, *, current=False):
+    if _skip_vv_checks(report):
+        return None
+    _, reason = _layout_policy(report, current)
+    if reason == "CANDIDATE_LAYOUT_MISMATCH":
+        raise BatchCompileError(reason, kind="InvalidArtifact", stage="ttir")
+    return reason
 
 
 def vv_computation_refusal(report):
@@ -205,8 +189,7 @@ def vv_computation_refusal(report):
     counts = {kind: 0 for kind in expected}
     target_ids = set()
     for source_id, aggregation in enumerate(computation["aggregations"]):
-        if (not isinstance(aggregation, dict) or type(aggregation.get("id")) is not int
-                or aggregation["id"] != source_id):
+        if not isinstance(aggregation, dict) or not _matches_int(aggregation, "id", source_id):
             return "VV_COMPUTATION_DOMAIN_NOT_PROVEN"
         kind = aggregation.get("kind")
         if kind not in expected or aggregation.get("domain") != expected[kind]:
@@ -225,8 +208,8 @@ def vv_computation_refusal(report):
             target_id = target.get("id")
             if (type(prefix) is not bool or (schedule == "sequential_iterations" and prefix)
                     or type(target_id) is not int or target_id < 0 or target_id in target_ids
-                    or type(target.get("axis")) is not int or type(aggregation.get("lifted_axis")) is not int
-                    or target.get("axis") != axis + int(prefix) or aggregation.get("lifted_axis") != target.get("axis")
+                    or not _matches_int(target, "axis", axis + prefix)
+                    or not _matches_int(aggregation, "lifted_axis", target["axis"])
                     or target.get("shape") != ([report["lane_width"]] + shape if prefix else shape)
                     or any(type(d) is not int for d in target["shape"])):
                 return "VV_COMPUTATION_DOMAIN_NOT_PROVEN"
@@ -270,13 +253,9 @@ def memory_compile_options(metadata, compiler_path, supports_inlining):
     """
     report = metadata.get("block_batching", {})
     lowering = report.get("memory_lowering", {})
-    layout = report.get("layout", {})
-    observation = layout.get("lowering_observation", {})
-    rows = [(a, _row_rank(a)) for a in layout.get("accesses", [])]
-    row_copy = (_independent_rows(rows, report.get("operations", {})) and observation.get("stage") == "ttadapter"
-                and observation.get("scope") == "module" and observation.get("indirect_load_ops") == 0
-                and observation.get("indirect_store_ops") == 0 and type(observation.get("memref_copy_ops")) is int
-                and observation["memref_copy_ops"] > 0)
+    observation = report.get("layout", {}).get("lowering_observation", {})
+    row_copy = (_layout_policy(report)[0] and vv_memory_lowering_refusal(report) is None
+                and type(observation.get("memref_copy_ops")) is int and observation["memref_copy_ops"] > 0)
     if (metadata.get("block_batching_factor", 1) <= 1 or report.get("owner") != "block_batching"
             or report.get("cv_mode") != "disabled" or not (lowering.get("dynamic_contiguous_copy") is True or row_copy)
             or not metadata["target"].arch.startswith("Ascend950") or metadata.get("mix_mode") != "aiv"
@@ -343,15 +322,6 @@ def _validate_batch_grid(metadata, cv):
                                 stage="validate")
 
 
-_FULL_TILE_LOWERINGS = ("rank3_full_tile_batch_v1", "rank3_full_tile_batch_v2")
-_CV_LOWERINGS = {
-    "independent_batch_v1": ("batched_matmul", "static_masked_lanes_v1", "static_uniform_control_lanes_v1",
-                             "static_integer_lanes_v1", *CV_MASKED_BATCH_LOWERINGS, *_FULL_TILE_LOWERINGS),
-    "spatial_concat_v1":
-    CV_SPATIAL_LOWERINGS,
-}
-
-
 def _validate_lowering(report, cv):
     if cv:
         if (report.get("cv_lowering") not in _CV_LOWERINGS[report["cv_mode"]]
@@ -364,22 +334,17 @@ def _validate_lowering(report, cv):
 
 def _validate_cv_contract(metadata):
     report = metadata["block_batching"]
-    if report.get("cv_lowering") == "static_integer_lanes_v1":
+    lowering, guard = report["cv_lowering"], report["guard"]
+    if lowering == "static_integer_lanes_v1":
         expected = dict(version=1, input_bits=8, accumulator_bits=32, lane_semantics="original_program_clone",
                         dot_rank=2)
-        proof = report.get("guard", {}).get("cv_integer_contract")
+        proof = guard.get("cv_integer_contract")
         if type(proof) is not dict or proof != expected or any(
                 type(proof.get(k)) is not int for k in ('version', 'input_bits', 'accumulator_bits', 'dot_rank')):
             raise BatchCompileError("CV_INTEGER_LANE_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
-    uniform_contracts = {
-        "static_uniform_control_lanes_v1": ("original_program_clone", 2),
-        "m_concat_matmul_uniform_control": ("spatial_concatenation", 2),
-        "n_concat_matmul_uniform_control": ("spatial_concatenation", 2),
-        "rank3_uniform_control_batch_v1": ("independent_batch", 3),
-    }
-    if report.get("cv_lowering") in uniform_contracts:
-        semantics, rank = uniform_contracts[report["cv_lowering"]]
-        proof = report.get("guard", {}).get("cv_control_flow_contract", {})
+    if lowering in _UNIFORM:
+        semantics, rank = _UNIFORM[lowering]
+        proof = guard.get("cv_control_flow_contract", {})
         if (type(proof) is not dict or not _matches_int(proof, "version", 1) or proof.get("lane_semantics") != semantics
                 or proof.get("uniform_bounds") is not True or not _matches_int(proof, "dot_rank", rank)
                 or type(proof.get("for_count")) is not int or proof["for_count"] < 0
@@ -388,23 +353,22 @@ def _validate_cv_contract(metadata):
                 or any(not _matches_int(report["operations"], "scf." + op, proof[op + "_count"])
                        for op in ("for", "if"))):
             raise BatchCompileError("CV_UNIFORM_CONTROL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
-    if report.get("cv_lowering") in _FULL_TILE_LOWERINGS:
-        if (metadata.get("enable_hivm_batch_matmul") is not True
-                or report.get("guard", {}).get("require_full_masks") is not True):
+    if lowering in _FULL_TILE_LOWERINGS:
+        if metadata.get("enable_hivm_batch_matmul") is not True or guard.get("require_full_masks") is not True:
             raise BatchCompileError("CV_FULL_TILE_BATCH_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
-    if report.get("cv_lowering") in CV_MASKED_BATCH_LOWERINGS:
-        if (metadata.get("enable_hivm_batch_matmul") is not True or "require_full_masks" in report.get("guard", {})):
+    if lowering in CV_MASKED_BATCH_LOWERINGS:
+        if metadata.get("enable_hivm_batch_matmul") is not True or "require_full_masks" in guard:
             raise BatchCompileError("CV_MASKED_BATCH_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
         if (report.get("cv_memory_lowering") != "full_reduction_guard_v3"
-                or report.get("guard", {}).get("require_same_fractal_bounds") is not True):
+                or guard.get("require_same_fractal_bounds") is not True):
             raise BatchCompileError("CV_MASKED_BATCH_MEMORY_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
         from .block_batching_guard import cv_reduction_axes
-        if cv_reduction_axes(report["guard"]) is None:
+        if cv_reduction_axes(guard) is None:
             raise BatchCompileError("CV_MASKED_BATCH_DOT_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     if report.get("tail_policy") != "full_groups_only":
         raise BatchCompileError("CV_TAIL_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     _validate_batch_grid(metadata, cv=True)
-    if metadata["auto_blockify_enabled"] and (report.get("cv_lowering") not in CV_AUTO_BLOCKIFY_LOWERINGS
+    if metadata["auto_blockify_enabled"] and (lowering not in CV_AUTO_BLOCKIFY_LOWERINGS
                                               or metadata.get("mix_mode") != "mix"
                                               or metadata.get("has_auto_blockify_blacklist_op") is not False):
         return BatchDecline("CV_AUTO_BLOCKIFY_NOT_PROVEN", 'npubin')
