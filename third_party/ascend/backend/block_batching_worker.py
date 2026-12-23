@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -418,7 +419,13 @@ class _CandidateStages:
         token = _active_attempt.set(self)
         try:
             vars(knobs.cache)['dir'] = str(self.index_root)
-            return compile_single(self.source, target, options, _env_vars=env_vars)
+            # Newer Triton delegates cache and writer lifetimes to the caller.
+            # Inspect once per worker attempt. Retrying after TypeError could
+            # run a failed compilation and its callbacks twice.
+            if 'build_stack' not in inspect.signature(compile_single).parameters:
+                return compile_single(self.source, target, options, _env_vars=env_vars)
+            with ExitStack() as build_stack:
+                return compile_single(self.source, target, options, _env_vars=env_vars, build_stack=build_stack)
         except MLIRCompilationError as error:
             if error.__cause__ is self.stop and self.decline is not None:
                 return self.decline

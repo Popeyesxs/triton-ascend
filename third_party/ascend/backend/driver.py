@@ -108,6 +108,13 @@ class NPUUtils(object):
     def load_binary(self, name, kernel, shared, device, mix_mode):
         return self._load_mod().load_kernel_binary(name, kernel, shared, device, mix_mode)
 
+    @staticmethod
+    def unload_module(module):
+        # Newer CompiledKernel finalizers call this hook. CANN registrations
+        # retain their process lifetime because captured graphs can still
+        # reference the function after its Python kernel has been collected.
+        pass
+
     def _get_npu_device_limit_form_env(self) -> tuple[int, int]:
         """Read and validate the NPU_DEVICE_LIMIT env var, return the capped AICore and AIVector counts.
 

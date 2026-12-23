@@ -1200,11 +1200,10 @@ static std::optional<RecurrenceMatch> parseRecurrence(const LoopFact &loop,
 
 // ---- [2.5] The tiles ----
 //
-// One K tile and one V tile per iteration, in one of two spellings:
+// One K tile and one V tile per iteration:
 //   make_tensor_ptr  the token axis is an offset of the view, boundary-checked
 //   addptr           two nested tt.addptr's, explicit mask and other = 0
-// The additive form may arrive in either (production nsa_bwd_dq uses the
-// first).
+//   descriptor       lowered masked loads with a transposed K operand
 
 // Finds the single mptr offset that scales the block index and records the
 // block size it implies; blockSize is only compared once it is known.
@@ -1461,6 +1460,114 @@ static std::optional<TilesMatch> parseAddPtrTiles(scf::ForOp loop,
   return TilesMatch{fact, fact.kTile.blockStart, fact.vTile.blockStart};
 }
 
+// The descriptor pass guards each coordinate with 0 <= offset < extent.
+// Both tests must use the exact offset added to the address.
+static Value descriptorExtent(Value mask, Value offset) {
+  auto bounds = mask.getDefiningOp<arith::AndIOp>();
+  if (!bounds)
+    return {};
+  auto lower = bounds.getLhs().getDefiningOp<arith::CmpIOp>();
+  auto upper = bounds.getRhs().getDefiningOp<arith::CmpIOp>();
+  if (!lower || lower.getPredicate() != arith::CmpIPredicate::sge ||
+      lower.getLhs() != offset || !isZeroSplatConstant(lower.getRhs()) ||
+      !upper || upper.getPredicate() != arith::CmpIPredicate::slt ||
+      upper.getLhs() != offset)
+    return {};
+  return upper.getRhs();
+}
+
+// K and V are both loaded in [tokens, channels] order. Only the token
+// coordinate may depend on the selected block. The new scan reads every
+// tile, including the ones that the original gather skipped.
+struct DescriptorRows {
+  Value tokens;
+  Value bound;
+};
+
+static DescriptorRows descriptorRows(triton::LoadOp load, scf::ForOp loop) {
+  if (!hasLoadShape(load, LoadShape::MaskedZeroOther))
+    return {};
+  auto ptr = load.getPtr().getDefiningOp<triton::AddPtrOp>();
+  auto mask = load.getMask().getDefiningOp<arith::AndIOp>();
+  if (!ptr || !mask)
+    return {};
+  auto base = ptr.getPtr().getDefiningOp<triton::SplatOp>();
+  auto offset = ptr.getOffset().getDefiningOp<arith::AddIOp>();
+  if (!base || !isLoopInvariantValue(base.getSrc(), loop) || !offset)
+    return {};
+  Value rows = peelSingleBroadcast(offset.getLhs());
+  Value rowMask = peelSingleBroadcast(mask.getLhs());
+  Value cols = peelSingleBroadcast(offset.getRhs());
+  Value colMask = peelSingleBroadcast(mask.getRhs());
+  if (!rows || !rowMask || !cols || !colMask)
+    return {};
+  auto stride = rows.getDefiningOp<arith::MulIOp>();
+  if (!stride || getSplatIntTensorValue(stride.getRhs()).value_or(0) <= 0 ||
+      reachesLoad(cols))
+    return {};
+  Value tokens = stride.getLhs();
+  Value rowExtent = descriptorExtent(rowMask, tokens);
+  Value colExtent = descriptorExtent(colMask, cols);
+  if (!rowExtent || !colExtent ||
+      getSplatIntTensorValue(colExtent).value_or(0) <= 0)
+    return {};
+  auto bound = rowExtent.getDefiningOp<triton::SplatOp>();
+  if (!bound || !isLoopInvariantValue(stripIntegerCasts(bound.getSrc()), loop))
+    return {};
+  auto tile = cast<RankedTensorType>(load.getType());
+  auto column = cast<RankedTensorType>(tokens.getType());
+  if (tile.getRank() != 2 || column.getRank() != 2 ||
+      column.getDimSize(0) != tile.getDimSize(0) || column.getDimSize(1) != 1 ||
+      !column.getElementType().isInteger(64))
+    return {};
+  return {tokens, bound.getSrc()};
+}
+
+static std::optional<TilesMatch>
+parseDescriptorTiles(scf::ForOp loop, Value rawIndex, triton::TransOp transpose,
+                     triton::LoadOp kLoad, triton::LoadOp vLoad) {
+  DescriptorRows k = descriptorRows(kLoad, loop);
+  DescriptorRows v = descriptorRows(vLoad, loop);
+  if (!k.tokens || k.tokens != v.tokens || k.bound != v.bound ||
+      transpose.getOrder() != ArrayRef<int32_t>({1, 0}))
+    return std::nullopt;
+  // The descriptor pass uses expand_dims or an equivalent singleton reshape.
+  Operation *expand = k.tokens.getDefiningOp();
+  if (!isa_and_nonnull<triton::ExpandDimsOp, triton::ReshapeOp>(expand) ||
+      expand->hasAttr("allow_reorder"))
+    return std::nullopt;
+  auto range = matchTokenRange(expand->getOperand(0));
+  if (!range || scanTileWidth(range->extent, false) != range->extent)
+    return std::nullopt; // Only replay the original, non-widened tile.
+  auto ext = range->start.getDefiningOp<arith::ExtSIOp>();
+  if (!ext || !ext.getIn().getType().isInteger(32) ||
+      matchIdxTimesBS(ext.getIn(), rawIndex) != range->extent)
+    return std::nullopt;
+  DescriptorTiles fact{kLoad, vLoad, range->extent, ext.getIn(), {}};
+  // Close the slice over the original addresses and masks, stopping only at
+  // the token start and loop invariants. Never import another load, a carried
+  // value or the gather index into the replacement scan.
+  llvm::DenseSet<Value> needed{transpose.getResult(), vLoad.getResult()};
+  for (Operation &op : llvm::reverse(*kLoad->getBlock())) {
+    if (op.getNumResults() != 1 || !needed.erase(op.getResult(0)))
+      continue;
+    if (&op != kLoad && &op != vLoad && &op != transpose &&
+        !isa<triton::SplatOp, triton::MakeRangeOp, triton::ExpandDimsOp,
+             triton::ReshapeOp, triton::BroadcastOp, triton::AddPtrOp,
+             arith::ExtSIOp, arith::ExtUIOp, arith::AddIOp, arith::MulIOp,
+             arith::CmpIOp, arith::AndIOp, arith::ConstantOp>(op))
+      return std::nullopt;
+    fact.slice.push_back(&op);
+    for (Value operand : op.getOperands())
+      if (operand != fact.tokenStart && !isDefinedOutsideLoop(operand, loop))
+        needed.insert(operand);
+  }
+  if (!needed.empty())
+    return std::nullopt;
+  std::reverse(fact.slice.begin(), fact.slice.end());
+  return TilesMatch{fact, fact.tokenStart, fact.tokenStart};
+}
+
 static std::optional<TilesMatch> parseTiles(const LoopFact &loop,
                                             const RowFact &row,
                                             const RecurrenceMatch &recurrence) {
@@ -1472,13 +1579,20 @@ static std::optional<TilesMatch> parseTiles(const LoopFact &loop,
   triton::DotOp valueDot = valueDotOf(recurrence.fact);
   triton::LoadOp kLoad = scoreDot.getB().getDefiningOp<triton::LoadOp>();
   triton::LoadOp vLoad = valueDot.getB().getDefiningOp<triton::LoadOp>();
+  auto transpose = scoreDot.getB().getDefiningOp<triton::TransOp>();
+  if (transpose && !additive)
+    kLoad = transpose.getSrc().getDefiningOp<triton::LoadOp>();
   if (!kLoad || !vLoad || kLoad == vLoad)
     return std::nullopt;
   if (kLoad->getParentRegion() != &branch.getThenRegion() ||
       vLoad->getParentRegion() != &branch.getThenRegion())
     return std::nullopt;
   std::optional<TilesMatch> tiles;
-  if (additive)
+  if (transpose && !additive) {
+    tiles = parseDescriptorTiles(forOp, row.rawIndex, transpose, kLoad, vLoad);
+    if (!tiles)
+      return std::nullopt;
+  } else if (additive)
     tiles = parseAddPtrTiles(forOp, row.rawIndex, kLoad, vLoad);
   if (!tiles)
     tiles = parseMptrTiles(forOp, row.rawIndex, kLoad, vLoad);
@@ -1488,7 +1602,7 @@ static std::optional<TilesMatch> parseTiles(const LoopFact &loop,
   // it unconditionally, so every lane past the baseline's BS-wide window exists
   // only because the view masks it. The additive template keeps BN == BS and
   // re-reads the baseline's own addresses, so only the widened form needs this.
-  if (!additive) {
+  if (!additive && !std::holds_alternative<DescriptorTiles>(tiles->fact)) {
     MptrTiles *mptr = std::get_if<MptrTiles>(&tiles->fact);
     if (!mptr || !isZeroPaddedTokenBoundary(*mptr))
       return std::nullopt;
@@ -1554,9 +1668,9 @@ static bool isScoreTile(Type type, RankedTensorType accType,
 
 // Everything inside the gather loop must be either rebuilt or safely deletable,
 // so no unrecognized op may carry effects: a store, atomic, call or device-side
-// tt.assert would be silently dropped. tt.trans is only rebuilt by the additive
-// template, so it stays unrecognized for the online-softmax form.
-static bool hasSupportedVocabulary(scf::ForOp loop, bool additive) {
+// tt.assert would be silently dropped.
+static bool hasSupportedVocabulary(scf::ForOp loop, bool additive,
+                                   const DescriptorTiles *descriptor) {
   bool supported = true;
   loop->walk([&](Operation *op) {
     if (isa<scf::ForOp, scf::IfOp, scf::YieldOp>(op))
@@ -1567,6 +1681,8 @@ static bool hasSupportedVocabulary(scf::ForOp loop, bool additive) {
             triton::ReduceReturnOp>(op))
       return;
     if (additive && isa<triton::TransOp>(op))
+      return;
+    if (descriptor && llvm::is_contained(descriptor->slice, op))
       return;
     StringRef ns = op->getName().getDialectNamespace();
     if (ns == "arith" || ns == "math")
@@ -1646,7 +1762,8 @@ static bool validateScan(const LoopFact &loop, const RowFact &row,
     return false;
 
   // [3.6] The loop body's vocabulary.
-  if (!hasSupportedVocabulary(forOp, additive))
+  if (!hasSupportedVocabulary(forOp, additive,
+                              std::get_if<DescriptorTiles>(&tileFact)))
     return false;
 
   // The online-softmax template reuses the carried state's types verbatim

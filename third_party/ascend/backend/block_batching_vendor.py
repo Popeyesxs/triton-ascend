@@ -30,11 +30,22 @@ _A5_UB_DIAGNOSTIC = re.compile(
     r'(?:\[INFO\] libbisheng-llc\.so not found at /[^\r\n;]+/libbisheng-llc\.so; '
     r'falling back to external `bisheng` process\.\n)?'
     r"(?:warning: warning: --enable-preload=true overrides --enablecv-pipeline-mode; forcing 'Skew'\.\n)+"
-    r'loc\("(?P<file>[^"\r\n]+/kernel(?:\.ttadapter)?\.mlir)":\d+:\d+\): error: Failed to run buildFinalHIVMPipelines pipeline\n+'
+    r'loc\("(?P<file>[^"\r\n]+/(?:kernel(?:\.ttadapter)?\.mlir|[^"/\r\n]+\.py))":\d+:\d+\): '
+    r'error: Failed to run buildFinalHIVMPipelines pipeline\n+'
     r'loc\("(?P=file)":\d+:\d+\): error: ub overflow, requires (?P<required>\d{1,20}) bits while '
     r'(?P<available>\d{1,20}) bits available! \(possible reason: tiling basic block is too large '
     r'or block number is more than what user expect due to multi-buffer feature is enabled and some ops '
     r'need extra local buffer\.\)\n\[ERROR\] Failed to run BiShengIR regbase pipeline')
+
+# Debug builds interleave complete PlanMemory dumps with the preload warnings.
+# Only discard that pass's IR. A truncated module, another pass failure or an
+# interleaved diagnostic must still fail the whole-transcript check.
+_A5_PLAN_MEMORY_DUMP = re.compile(
+    r'^// -----// IR Dump After PlanMemory Failed \(hivm-plan-memory\) //----- //\n'
+    r'(?:#\w+ = affine_map<[^\n]+>\n)*'
+    r'module attributes \{[^\n]*\} \{\n'
+    r'(?:  +(?![^\n]*(?i:\berror\b|\bfatal\b))(?:%|\}|return\b|[a-z]\w*\.\w+)[^\n]*\n)+'
+    r'\}\n+', re.MULTILINE)
 
 _A3_UB_DIAGNOSTIC = re.compile(
     r'(?:'
@@ -123,7 +134,8 @@ def classify_vendor_failure(error, report, options, *, cv_resources):
     error.stage = 'npubin'
     kind = resource_kind(error.returncode, error.stdout, error.stderr)
     if kind is None and error.returncode == 1 and not _text(error.stdout).strip():
-        match = _A5_UB_DIAGNOSTIC.fullmatch(_text(error.stderr).strip())
+        stderr = _A5_PLAN_MEMORY_DUMP.sub('', _text(error.stderr).strip())
+        match = _A5_UB_DIAGNOSTIC.fullmatch(stderr)
         if match and int(match['required']) > int(match['available']):
             kind = 'ub'
     if kind is None and error.returncode == 1:

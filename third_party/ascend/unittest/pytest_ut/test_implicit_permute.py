@@ -24,11 +24,6 @@ import triton
 import triton.language as tl
 import test_common
 
-pytestmark = pytest.mark.skip(
-    reason=
-    "1221 sync leftover: A5 hangs on block_batching_worker._cache_lock flock during artifact publish when TRITON_DEBUG is off"
-)
-
 types_all = [
     (torch.float32, 'float32'),
 ]
@@ -313,10 +308,10 @@ def addptr_implicit_perm_load_store_4d(
 
 
 # ----------------------------------------------------------
-# Triton kernel: make_tensor_ptr with implicit permute kernels
+# Tensor descriptors use physical order with the contiguous x dimension last.
 # ----------------------------------------------------------
 @triton.jit
-def make_tensor_ptr_implicit_perm_load_2d(
+def descriptor_implicit_perm_load_2d(
     ptr,
     out,
     ynumel,
@@ -336,22 +331,15 @@ def make_tensor_ptr_implicit_perm_load_2d(
     ymask = y < ynumel
     mask = xmask & ymask
 
-    tptr = tl.make_block_ptr(
-        base=ptr,
-        shape=(xnumel, ynumel),
-        strides=(STRIDE_X, STRIDE_Y),
-        offsets=(x0, y0),
-        block_shape=(XBLOCK, YBLOCK),
-        order=(0, 1),
-    )
-
-    val = tl.load(tptr)
+    tl.static_assert(STRIDE_X == 1)
+    desc = tl.make_tensor_descriptor(ptr, [ynumel, xnumel], [STRIDE_Y, 1], [YBLOCK, XBLOCK])
+    val = tl.trans(desc.load([y0, x0]))
     out_offset = x * OUT_STRIDE_X + y * OUT_STRIDE_Y
     tl.store(out + out_offset, val, mask=mask)
 
 
 @triton.jit
-def make_tensor_ptr_implicit_perm_store_2d(
+def descriptor_implicit_perm_store_2d(
     ptr,
     out,
     ynumel,
@@ -374,21 +362,15 @@ def make_tensor_ptr_implicit_perm_store_2d(
     in_offset = x * IN_STRIDE_X + y * IN_STRIDE_Y
     val = tl.load(ptr + in_offset, mask=mask)
 
-    tptr = tl.make_block_ptr(
-        base=out,
-        shape=(xnumel, ynumel),
-        strides=(STRIDE_X, STRIDE_Y),
-        offsets=(x0, y0),
-        block_shape=(XBLOCK, YBLOCK),
-        order=(0, 1),
-    )
-    tl.store(tptr, val, boundary_check=(0, 1))
+    tl.static_assert(STRIDE_X == 1)
+    desc = tl.make_tensor_descriptor(out, [ynumel, xnumel], [STRIDE_Y, 1], [YBLOCK, XBLOCK])
+    desc.store([y0, x0], tl.trans(val))
 
 
 @triton.jit
-def make_tensor_ptr_implicit_perm_load_store_2d_static_stride(ptr, out, ynumel, xnumel, STRIDE_Y: tl.constexpr,
-                                                              STRIDE_X: tl.constexpr, YBLOCK: tl.constexpr,
-                                                              XBLOCK: tl.constexpr):
+def descriptor_implicit_perm_load_store_2d_static_stride(ptr, out, ynumel, xnumel, STRIDE_Y: tl.constexpr,
+                                                         STRIDE_X: tl.constexpr, YBLOCK: tl.constexpr,
+                                                         XBLOCK: tl.constexpr):
     y0 = tl.program_id(1) * YBLOCK
     x0 = tl.program_id(0) * XBLOCK
     y = y0 + tl.arange(0, YBLOCK)[None, :]  # [1, YBLOCK]
@@ -397,21 +379,14 @@ def make_tensor_ptr_implicit_perm_load_store_2d_static_stride(ptr, out, ynumel, 
     ymask = y < ynumel
     mask = xmask & ymask
 
-    tptr = tl.make_block_ptr(
-        base=ptr,
-        shape=(xnumel, ynumel),
-        strides=(STRIDE_X, STRIDE_Y),
-        offsets=(x0, y0),
-        block_shape=(XBLOCK, YBLOCK),
-        order=(0, 1),
-    )
-
-    val = tl.load(tptr)
+    tl.static_assert(STRIDE_X == 1)
+    desc = tl.make_tensor_descriptor(ptr, [ynumel, xnumel], [STRIDE_Y, 1], [YBLOCK, XBLOCK])
+    val = tl.trans(desc.load([y0, x0]))
     tl.store(out + (x * STRIDE_X + STRIDE_Y * y), val, mask=mask)
 
 
 @triton.jit
-def make_tensor_ptr_implicit_perm_load_store_3d_static_stride(
+def descriptor_implicit_perm_load_store_3d_static_stride(
     ptr,
     out,
     znumel,
@@ -438,21 +413,14 @@ def make_tensor_ptr_implicit_perm_load_store_3d_static_stride(
 
     mask = (x < xnumel) & (y < ynumel) & (z < znumel)
 
-    tptr = tl.make_block_ptr(
-        base=ptr,
-        shape=(xnumel, ynumel, znumel),
-        strides=(STRIDE_X, STRIDE_Y, STRIDE_Z),
-        offsets=(x0, y0, z0),
-        block_shape=(XBLOCK, YBLOCK, ZBLOCK),
-        order=(0, 1, 2),
-    )
-
-    val = tl.load(tptr)
+    tl.static_assert(STRIDE_X == 1)
+    desc = tl.make_tensor_descriptor(ptr, [znumel, ynumel, xnumel], [STRIDE_Z, STRIDE_Y, 1], [ZBLOCK, YBLOCK, XBLOCK])
+    val = tl.permute(desc.load([z0, y0, x0]), (2, 1, 0))
     tl.store(out + (x * STRIDE_X + y * STRIDE_Y + z * STRIDE_Z), val, mask=mask)
 
 
 @triton.jit
-def make_tensor_ptr_implicit_perm_load_store_3d(
+def descriptor_implicit_perm_load_store_3d(
     ptr,
     out,
     znumel,
@@ -479,21 +447,14 @@ def make_tensor_ptr_implicit_perm_load_store_3d(
 
     mask = (x < xnumel) & (y < ynumel) & (z < znumel)
 
-    tptr = tl.make_block_ptr(
-        base=ptr,
-        shape=(xnumel, ynumel, znumel),
-        strides=(STRIDE_X, STRIDE_Y, STRIDE_Z),
-        offsets=(x0, y0, z0),
-        block_shape=(XBLOCK, YBLOCK, ZBLOCK),
-        order=(0, 1, 2),
-    )
-
-    val = tl.load(tptr)
+    tl.static_assert(STRIDE_X == 1)
+    desc = tl.make_tensor_descriptor(ptr, [znumel, ynumel, xnumel], [STRIDE_Z, STRIDE_Y, 1], [ZBLOCK, YBLOCK, XBLOCK])
+    val = tl.permute(desc.load([z0, y0, x0]), (2, 1, 0))
     tl.store(out + (x * STRIDE_X + y * STRIDE_Y + z * STRIDE_Z), val, mask=mask)
 
 
 @triton.jit
-def make_tensor_ptr_implicit_perm_load_3d_static_stride(
+def descriptor_implicit_perm_load_3d_static_stride(
     ptr,
     out,
     znumel,  # logical z (== X)
@@ -524,50 +485,35 @@ def make_tensor_ptr_implicit_perm_load_3d_static_stride(
 
     mask = (x < xnumel) & (y < ynumel) & (z < znumel)
 
-    # load: implicit permute view
-    tptr = tl.make_block_ptr(
-        base=ptr,
-        shape=(xnumel, ynumel, znumel),
-        strides=(STRIDE_X, STRIDE_Y, STRIDE_Z),
-        offsets=(x0, y0, z0),
-        block_shape=(XBLOCK, YBLOCK, ZBLOCK),
-        order=(0, 1, 2),
-    )
-    val = tl.load(tptr)
+    tl.static_assert(STRIDE_X == 1)
+    desc = tl.make_tensor_descriptor(ptr, [znumel, ynumel, xnumel], [STRIDE_Z, STRIDE_Y, 1], [ZBLOCK, YBLOCK, XBLOCK])
+    val = tl.permute(desc.load([z0, y0, x0]), (2, 1, 0))
 
-    # store: row-major output (no implicit permute)
     out_offset = x * OUT_STRIDE0 + y * OUT_STRIDE1 + z * OUT_STRIDE2
     tl.store(out + out_offset, val, mask=mask)
 
 
 # ----------------------------------------------------------
-# Triton kernel: advance with implicit permute kernels
+# Read two adjacent tiles per program by advancing the descriptor offset.
 # ----------------------------------------------------------
 @triton.jit
-def advance_implicit_perm_load_store_2d_static_stride(ptr, out, ynumel, xnumel, STRIDE_Y: tl.constexpr,
-                                                      STRIDE_X: tl.constexpr, YBLOCK: tl.constexpr,
-                                                      XBLOCK: tl.constexpr):
+def descriptor_offset_implicit_perm_load_store_2d_static_stride(ptr, out, ynumel, xnumel, STRIDE_Y: tl.constexpr,
+                                                                STRIDE_X: tl.constexpr, YBLOCK: tl.constexpr,
+                                                                XBLOCK: tl.constexpr):
+    tl.static_assert(STRIDE_X == 1)
+    desc = tl.make_tensor_descriptor(ptr, [ynumel, xnumel], [STRIDE_Y, 1], [YBLOCK, XBLOCK])
     y0 = tl.program_id(1) * YBLOCK
-    x0 = tl.program_id(0) * XBLOCK
     y = y0 + tl.arange(0, YBLOCK)[None, :]
-    x = x0 + tl.arange(0, XBLOCK)[:, None]
-    mask = (x < xnumel) & (y < ynumel)
-
-    tptr = tl.make_block_ptr(
-        base=ptr,
-        shape=(xnumel, ynumel),
-        strides=(STRIDE_X, STRIDE_Y),
-        offsets=(0, 0),
-        block_shape=(XBLOCK, YBLOCK),
-        order=(0, 1),
-    )
-    tptr2 = tl.advance(tptr, (x0, y0))
-    val = tl.load(tptr2)
-    tl.store(out + (x * STRIDE_X + y * STRIDE_Y), val, mask=mask)
+    x0 = tl.program_id(0) * (2 * XBLOCK)
+    for _ in tl.static_range(2):
+        x = x0 + tl.arange(0, XBLOCK)[:, None]
+        val = tl.trans(desc.load([y0, x0]))
+        tl.store(out + x * STRIDE_X + y * STRIDE_Y, val, mask=(x < xnumel) & (y < ynumel))
+        x0 += XBLOCK
 
 
 @triton.jit
-def advance_implicit_perm_load_store_3d_static_stride(
+def descriptor_offset_implicit_perm_load_store_3d_static_stride(
     ptr,
     out,
     znumel,
@@ -580,31 +526,19 @@ def advance_implicit_perm_load_store_3d_static_stride(
     YBLOCK: tl.constexpr,
     XBLOCK: tl.constexpr,
 ):
-    pid_x = tl.program_id(0)
-    pid_y = tl.program_id(1)
-    pid_z = tl.program_id(2)
-
-    x0 = pid_x * XBLOCK
-    y0 = pid_y * YBLOCK
-    z0 = pid_z * ZBLOCK
-
-    x = x0 + tl.arange(0, XBLOCK)[:, None, None]
-    y = y0 + tl.arange(0, YBLOCK)[None, :, None]
+    tl.static_assert(STRIDE_X == 1)
+    desc = tl.make_tensor_descriptor(ptr, [znumel, ynumel, xnumel], [STRIDE_Z, STRIDE_Y, 1], [ZBLOCK, YBLOCK, XBLOCK])
+    z0 = tl.program_id(2) * ZBLOCK
+    y0 = tl.program_id(1) * YBLOCK
     z = z0 + tl.arange(0, ZBLOCK)[None, None, :]
-
-    mask = (x < xnumel) & (y < ynumel) & (z < znumel)
-
-    tptr0 = tl.make_block_ptr(
-        base=ptr,
-        shape=(xnumel, ynumel, znumel),
-        strides=(STRIDE_X, STRIDE_Y, STRIDE_Z),
-        offsets=(0, 0, 0),
-        block_shape=(XBLOCK, YBLOCK, ZBLOCK),
-        order=(0, 1, 2),
-    )
-    tptr = tl.advance(tptr0, (x0, y0, z0))
-    val = tl.load(tptr)
-    tl.store(out + (x * STRIDE_X + y * STRIDE_Y + z * STRIDE_Z), val, mask=mask)
+    y = y0 + tl.arange(0, YBLOCK)[None, :, None]
+    x0 = tl.program_id(0) * (2 * XBLOCK)
+    for _ in tl.static_range(2):
+        x = x0 + tl.arange(0, XBLOCK)[:, None, None]
+        val = tl.permute(desc.load([z0, y0, x0]), (2, 1, 0))
+        mask = (x < xnumel) & (y < ynumel) & (z < znumel)
+        tl.store(out + (x * STRIDE_X + y * STRIDE_Y + z * STRIDE_Z), val, mask=mask)
+        x0 += XBLOCK
 
 
 # ----------------------------------------------------------
@@ -1062,13 +996,12 @@ def test_addptr_implicit_perm_load_store_4d(X, Y, Z, W, XBLOCK, YBLOCK, ZBLOCK, 
 # ----------------------------------------------------------
 @pytest.mark.parametrize("X, Y, XBLOCK, YBLOCK", case_2d)
 @pytest.mark.parametrize("dtype, sigtype", types_all)
-@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
-def test_make_tensor_ptr_implicit_perm_load_2d(X, Y, XBLOCK, YBLOCK, dtype, sigtype):
+def test_descriptor_implicit_perm_load_2d(X, Y, XBLOCK, YBLOCK, dtype, sigtype):
     """
     Test goal:
       - Real memory layout: A[X, Y], row-major (stride = (Y, 1))
       - Kernel view (logical): shape = (Y, X), stride = (1, Y) (implicit transpose)
-      - Load via make_block_ptr with implicit permute stride
+      - Load through a descriptor and transpose to logical order
       - Store with row-major output stride
       - Output shape: [Y, X] row-major
       - Result: out == A.T
@@ -1089,7 +1022,7 @@ def test_make_tensor_ptr_implicit_perm_load_2d(X, Y, XBLOCK, YBLOCK, dtype, sigt
 
     grid = (ceil_div(xnumel, XBLOCK), ceil_div(ynumel, YBLOCK), 1)
 
-    make_tensor_ptr_implicit_perm_load_2d[grid](
+    descriptor_implicit_perm_load_2d[grid](
         A,
         out,
         ynumel,
@@ -1108,13 +1041,12 @@ def test_make_tensor_ptr_implicit_perm_load_2d(X, Y, XBLOCK, YBLOCK, dtype, sigt
 
 @pytest.mark.parametrize("X, Y, XBLOCK, YBLOCK", case_2d)
 @pytest.mark.parametrize("dtype, sigtype", types_all)
-@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
-def test_make_tensor_ptr_implicit_perm_store_2d(X, Y, XBLOCK, YBLOCK, dtype, sigtype):
+def test_descriptor_implicit_perm_store_2d(X, Y, XBLOCK, YBLOCK, dtype, sigtype):
     """
     Test goal:
       - Real memory layout: A[X, Y], row-major (stride = (Y, 1))
       - Load uses row-major semantics only
-      - Store via make_block_ptr with implicit transpose semantics only
+      - Transpose the tile into physical order for the descriptor store
       - Output shape: [Y, X] row-major
       - Result: out == A.T
     """
@@ -1135,7 +1067,7 @@ def test_make_tensor_ptr_implicit_perm_store_2d(X, Y, XBLOCK, YBLOCK, dtype, sig
 
     grid = (ceil_div(xnumel, XBLOCK), ceil_div(ynumel, YBLOCK), 1)
 
-    make_tensor_ptr_implicit_perm_store_2d[grid](
+    descriptor_implicit_perm_store_2d[grid](
         A,
         out,
         ynumel,
@@ -1154,10 +1086,9 @@ def test_make_tensor_ptr_implicit_perm_store_2d(X, Y, XBLOCK, YBLOCK, dtype, sig
 
 @pytest.mark.parametrize("X, Y, XBLOCK, YBLOCK", case_2d)
 @pytest.mark.parametrize("dtype, sigtype", types_all)
-@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
-def test_make_tensor_ptr_implicit_perm_load_store_2d_static_stride(X, Y, XBLOCK, YBLOCK, dtype, sigtype):
+def test_descriptor_implicit_perm_load_store_2d_static_stride(X, Y, XBLOCK, YBLOCK, dtype, sigtype):
     """
-    Test goal matches addptr_2d_static_stride, but uses tl.make_block_ptr + tl.load(tptr).
+    Load through a descriptor using static strides.
     Real layout: A[X,Y] row-major stride=(Y,1)
     Kernel view: A^T[Y,X] stride=(1,Y)
     Store is by explicit linear offset with same logical stride.
@@ -1172,7 +1103,7 @@ def test_make_tensor_ptr_implicit_perm_load_store_2d_static_stride(X, Y, XBLOCK,
     STRIDE_Y = Y
 
     grid = (ceil_div(xnumel, XBLOCK), ceil_div(ynumel, YBLOCK), 1)
-    make_tensor_ptr_implicit_perm_load_store_2d_static_stride[grid](
+    descriptor_implicit_perm_load_store_2d_static_stride[grid](
         A,
         out,
         ynumel,
@@ -1188,8 +1119,7 @@ def test_make_tensor_ptr_implicit_perm_load_store_2d_static_stride(X, Y, XBLOCK,
 
 @pytest.mark.parametrize("X, Y, Z, XBLOCK, YBLOCK, ZBLOCK", case_3d)
 @pytest.mark.parametrize("dtype, sigtype", types_all)
-@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
-def test_make_tensor_ptr_implicit_perm_load_store_3d_static_stride(X, Y, Z, XBLOCK, YBLOCK, ZBLOCK, dtype, sigtype):
+def test_descriptor_implicit_perm_load_store_3d_static_stride(X, Y, Z, XBLOCK, YBLOCK, ZBLOCK, dtype, sigtype):
     """
     Real layout: A[X,Y,Z] row-major stride=(Y*Z, Z, 1)
     Kernel view (logical): shape=(Z,Y,X), strides=(1, Z, Y*Z)
@@ -1211,7 +1141,7 @@ def test_make_tensor_ptr_implicit_perm_load_store_3d_static_stride(X, Y, Z, XBLO
         ceil_div(znumel, ZBLOCK),
     )
 
-    make_tensor_ptr_implicit_perm_load_store_3d_static_stride[grid](
+    descriptor_implicit_perm_load_store_3d_static_stride[grid](
         A,
         out,
         znumel,
@@ -1230,8 +1160,7 @@ def test_make_tensor_ptr_implicit_perm_load_store_3d_static_stride(X, Y, Z, XBLO
 
 @pytest.mark.parametrize("X, Y, Z, XBLOCK, YBLOCK, ZBLOCK", case_3d)
 @pytest.mark.parametrize("dtype, sigtype", types_all)
-@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
-def test_make_tensor_ptr_implicit_perm_load_store_3d(X, Y, Z, XBLOCK, YBLOCK, ZBLOCK, dtype, sigtype):
+def test_descriptor_implicit_perm_load_store_3d(X, Y, Z, XBLOCK, YBLOCK, ZBLOCK, dtype, sigtype):
     """
     Same as static stride but STRIDE_* passed at runtime.
     """
@@ -1252,7 +1181,7 @@ def test_make_tensor_ptr_implicit_perm_load_store_3d(X, Y, Z, XBLOCK, YBLOCK, ZB
         ceil_div(znumel, ZBLOCK),
     )
 
-    make_tensor_ptr_implicit_perm_load_store_3d[grid](
+    descriptor_implicit_perm_load_store_3d[grid](
         A,
         out,
         znumel,
@@ -1271,8 +1200,7 @@ def test_make_tensor_ptr_implicit_perm_load_store_3d(X, Y, Z, XBLOCK, YBLOCK, ZB
 
 @pytest.mark.parametrize("X, Y, Z, XBLOCK, YBLOCK, ZBLOCK", case_3d)
 @pytest.mark.parametrize("dtype, sigtype", types_all)
-@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
-def test_make_tensor_ptr_implicit_perm_load_3d_static_stride(X, Y, Z, XBLOCK, YBLOCK, ZBLOCK, dtype, sigtype):
+def test_descriptor_implicit_perm_load_3d_static_stride(X, Y, Z, XBLOCK, YBLOCK, ZBLOCK, dtype, sigtype):
     A = test_common.generate_tensor(shape=(X, Y, Z), dtype=sigtype).npu()
     _assert_row_major_3d(A, X, Y, Z)
 
@@ -1299,7 +1227,7 @@ def test_make_tensor_ptr_implicit_perm_load_3d_static_stride(X, Y, Z, XBLOCK, YB
         ceil_div(znumel, ZBLOCK),
     )
 
-    make_tensor_ptr_implicit_perm_load_3d_static_stride[grid](
+    descriptor_implicit_perm_load_3d_static_stride[grid](
         A,
         out,
         znumel,
@@ -1322,14 +1250,13 @@ def test_make_tensor_ptr_implicit_perm_load_3d_static_stride(X, Y, Z, XBLOCK, YB
 
 
 # ----------------------------------------------------------
-# pytest case: advance kernels
+# Descriptor offset tests
 # ----------------------------------------------------------
 @pytest.mark.parametrize("X, Y, XBLOCK, YBLOCK", case_2d)
 @pytest.mark.parametrize("dtype, sigtype", types_all)
-@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
-def test_advance_implicit_perm_load_store_2d_static_stride(X, Y, XBLOCK, YBLOCK, dtype, sigtype):
+def test_descriptor_offset_implicit_perm_load_store_2d_static_stride(X, Y, XBLOCK, YBLOCK, dtype, sigtype):
     """
-    Same goal as addptr_2d_static_stride, but uses tl.make_block_ptr + tl.advance.
+    Reuse the descriptor at two consecutive x offsets in each program.
     """
     A = test_common.generate_tensor(shape=(X, Y), dtype=sigtype).npu()
     _assert_row_major_2d(A, X, Y)
@@ -1340,8 +1267,8 @@ def test_advance_implicit_perm_load_store_2d_static_stride(X, Y, XBLOCK, YBLOCK,
     STRIDE_X = 1
     STRIDE_Y = Y
 
-    grid = (ceil_div(xnumel, XBLOCK), ceil_div(ynumel, YBLOCK), 1)
-    advance_implicit_perm_load_store_2d_static_stride[grid](
+    grid = (ceil_div(xnumel, 2 * XBLOCK), ceil_div(ynumel, YBLOCK), 1)
+    descriptor_offset_implicit_perm_load_store_2d_static_stride[grid](
         A,
         out,
         ynumel,
@@ -1357,8 +1284,7 @@ def test_advance_implicit_perm_load_store_2d_static_stride(X, Y, XBLOCK, YBLOCK,
 
 @pytest.mark.parametrize("X, Y, Z, XBLOCK, YBLOCK, ZBLOCK", case_3d)
 @pytest.mark.parametrize("dtype, sigtype", types_all)
-@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
-def test_advance_implicit_perm_load_store_3d_static_stride(X, Y, Z, XBLOCK, YBLOCK, ZBLOCK, dtype, sigtype):
+def test_descriptor_offset_implicit_perm_load_store_3d_static_stride(X, Y, Z, XBLOCK, YBLOCK, ZBLOCK, dtype, sigtype):
     """
     Real layout: A[X,Y,Z] row-major stride=(Y*Z, Z, 1)
     Kernel view (logical): shape=(Z,Y,X), strides=(1, Z, Y*Z)
@@ -1375,12 +1301,12 @@ def test_advance_implicit_perm_load_store_3d_static_stride(X, Y, Z, XBLOCK, YBLO
     STRIDE_Z = Y * Z
 
     grid = (
-        ceil_div(xnumel, XBLOCK),
+        ceil_div(xnumel, 2 * XBLOCK),
         ceil_div(ynumel, YBLOCK),
         ceil_div(znumel, ZBLOCK),
     )
 
-    advance_implicit_perm_load_store_3d_static_stride[grid](
+    descriptor_offset_implicit_perm_load_store_3d_static_stride[grid](
         A,
         out,
         znumel,
@@ -1407,11 +1333,11 @@ if __name__ == "__main__":
     test_addptr_implicit_perm_load_store_4d_static_stride(*case_4d[0], *types_all[0])
     test_addptr_implicit_perm_load_store_4d(*case_4d[0], *types_all[0])
 
-    test_make_tensor_ptr_implicit_perm_load_2d(*case_2d[0], *types_all[0])
-    test_make_tensor_ptr_implicit_perm_store_2d(*case_2d[0], *types_all[0])
-    test_make_tensor_ptr_implicit_perm_load_3d_static_stride(*case_3d[0], *types_all[0])
-    test_make_tensor_ptr_implicit_perm_load_store_2d_static_stride(*case_2d[0], *types_all[0])
-    test_make_tensor_ptr_implicit_perm_load_store_3d_static_stride(*case_3d[0], *types_all[0])
-    test_make_tensor_ptr_implicit_perm_load_store_3d(*case_3d[0], *types_all[0])
-    test_advance_implicit_perm_load_store_2d_static_stride(*case_2d[0], *types_all[0])
-    test_advance_implicit_perm_load_store_3d_static_stride(*case_3d[0], *types_all[0])
+    test_descriptor_implicit_perm_load_2d(*case_2d[0], *types_all[0])
+    test_descriptor_implicit_perm_store_2d(*case_2d[0], *types_all[0])
+    test_descriptor_implicit_perm_load_3d_static_stride(*case_3d[0], *types_all[0])
+    test_descriptor_implicit_perm_load_store_2d_static_stride(*case_2d[0], *types_all[0])
+    test_descriptor_implicit_perm_load_store_3d_static_stride(*case_3d[0], *types_all[0])
+    test_descriptor_implicit_perm_load_store_3d(*case_3d[0], *types_all[0])
+    test_descriptor_offset_implicit_perm_load_store_2d_static_stride(*case_2d[0], *types_all[0])
+    test_descriptor_offset_implicit_perm_load_store_3d_static_stride(*case_3d[0], *types_all[0])

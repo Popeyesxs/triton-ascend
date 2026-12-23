@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "BlockAuto/Analysis.h"
+#include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "TritonToGraph/ResourceCostModel.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Analysis/DataFlow/IntegerRangeAnalysis.h"
@@ -397,6 +398,7 @@ public:
 // Specialize only the analysis clone. The executable keeps its runtime ABI.
 static OwningOpRef<ModuleOp> specializeTtir(ModuleOp module, const O &input) {
   OwningOpRef<ModuleOp> copy(cast<ModuleOp>(module->clone()));
+  mlir::triton::cfg::eraseBatchAutoOverflowChecks(*copy);
   A arguments;
   if (auto *values = input.getArray("scalar_arguments"))
     arguments = A(*values);
@@ -589,7 +591,8 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
       return WalkResult::advance();
     if (op->hasTrait<OpTrait::IsTerminator>())
       return WalkResult::skip();
-    if (name == "tt.call" || name == "tt.dot_scaled" || name == "scf.while")
+    if (name == "tt.call" || name == "tt.dot_scaled" || name == "scf.while" ||
+        name == "tt.assert")
       throw UnsupportedCostOperation(name);
     double iterations = ttirIterations(op, solver, work.boundedLoops);
     auto record = [&](double throughput, double latency) {
@@ -880,6 +883,7 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
       grid[axis] = (integer(grid[axis]) - 1) / factor + 1;
     }
     int64_t blocks = product(grid);
+    output["blocks"] = blocks;
     StringRef arch = input.getString("arch").value_or("");
     // Keep target admission in step with supports_target in block_batching.py.
     check(arch.starts_with("Ascend950") || arch.starts_with("Ascend910_95") ||
@@ -919,7 +923,6 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
     score *= 1 + std::pow(std::max(0.0, pressure - 0.5), 2);
     update(output, O{{"status", "TTIR_COST_ESTIMATED"},
                      {"score", score},
-                     {"blocks", blocks},
                      {"waves", waves},
                      {"cores", cores},
                      {"vector_work", work.vector},

@@ -2234,6 +2234,7 @@ namespace {
 FailureOr<BatchRewriteReport>
 rewriteInSandbox(ModuleOp module, BatchRequest request, bool commit) {
   OwningOpRef<ModuleOp> sandbox(module.clone());
+  eraseBatchAutoOverflowChecks(*sandbox);
   BatchRewriteWorkspace workspace;
   auto result = rewriteImpl(sandbox.get(), request, workspace);
   if (!request.cv && succeeded(result) && result->status != "REWRITTEN" &&

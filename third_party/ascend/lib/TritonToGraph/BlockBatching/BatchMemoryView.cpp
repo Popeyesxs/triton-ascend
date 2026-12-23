@@ -119,12 +119,19 @@ std::string layoutRuntimeGuard(const BatchLayoutPlan &plan,
                                            batchExprJSON(byteOffset)}}}))
       .str();
 }
-// Upper bounds must remain scalar. Rebuild only exact signed arithmetic
-// already covered by the original guard, never an unmodeled predicate.
+
+// Descriptor lowering zero-extends dynamic i32 shapes on newer Triton.
+// Keep the extension explicit, including for values with the sign bit set.
+bool isUnsignedExtent(BatchExprRef e) {
+  return e->kind == K::ExtUI && e->bits == 64 && e->extent == 32 && e->lhs &&
+         e->lhs->kind == K::Argument && e->lhs->bits == 32;
+}
+// Upper bounds must remain scalar and preserve the original guard arithmetic.
 bool supportedUpper(BatchExprRef e) {
   if (!e)
     return false;
-  if (e->kind == K::Constant || e->kind == K::Argument || e->kind == K::Grid)
+  if (e->kind == K::Constant || e->kind == K::Argument || e->kind == K::Grid ||
+      isUnsignedExtent(e))
     return true;
   if (e->kind == K::ExtSI)
     return supportedUpper(e->lhs);
@@ -136,6 +143,8 @@ bool supportedUpper(BatchExprRef e) {
 bool supportedPredicate(BatchExprRef e, int axis, ArrayRef<int64_t> fused) {
   if (!e)
     return false;
+  if (isUnsignedExtent(e))
+    return true;
   if (e->kind == K::Unknown || e->kind == K::Induction || e->kind == K::ExtUI ||
       e->kind == K::Trunc || e->kind == K::ULT)
     return false;
@@ -204,6 +213,15 @@ Value BatchMemoryRewriter::upper(BatchExprRef e) {
   }
   case K::Induction:
     return wide(inductionVars.lookup(e->value));
+  case K::ExtUI: {
+    if (!isUnsignedExtent(e) || e->lhs->value < 0 ||
+        static_cast<uint64_t>(e->lhs->value) >= originalArgs)
+      return {};
+    Value arg = function.getArgument(e->lhs->value);
+    if (!arg.getType().isInteger(32))
+      return {};
+    return r.create<arith::ExtUIOp>(loc, r.getI64Type(), arg);
+  }
   case K::ExtSI:
     return upper(e->lhs);
   case K::Add:
@@ -305,7 +323,8 @@ Value BatchMemoryRewriter::expression(BatchExprRef e) {
   // path and dereference a null e->lhs.
   if (e->kind == K::Constant || e->kind == K::Argument || e->kind == K::Grid ||
       e->kind == K::Program || e->kind == K::Induction ||
-      e->kind == K::ProgramQuotient || e->kind == K::ProgramRemainder)
+      e->kind == K::ProgramQuotient || e->kind == K::ProgramRemainder ||
+      isUnsignedExtent(e))
     return upper(e);
   if (e->kind == K::ExtSI)
     return expression(e->lhs);

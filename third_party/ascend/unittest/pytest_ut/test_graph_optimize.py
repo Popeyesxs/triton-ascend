@@ -822,17 +822,20 @@ def make_wrapped_tile_ttir(options, block_k=8, block_n=16, bound=None, rule_mask
     return str(module)
 
 
-def test_convert_modulo_to_mask_linearizes_wrapped_tile():
+@pytest.mark.parametrize("debug", [False, True])
+def test_convert_modulo_to_mask_linearizes_wrapped_tile(debug):
     """The wrap gives way to a linear offset plus a boundary mask on the load.
 
     The point of the rewrite is the address form: TritonToStructured can turn a
     linear masked access into one contiguous transfer, while it has no way to
     keep a wrapped address contiguous.
     """
-    options = NPUOptions(arch="Ascend910B1", enable_graph_optimize=True)
+    options = NPUOptions(arch="Ascend910B1", enable_graph_optimize=True, debug=debug)
 
     ttir = make_wrapped_tile_ttir(options)
 
+    if debug:
+        assert "tt.auto_overflow_assert" in ttir
     assert "arith.remsi" not in ttir
     assert "arith.cmpi slt" in ttir
     # The load carries a mask and a zero fill it did not have before.
@@ -847,6 +850,19 @@ def test_convert_modulo_to_mask_is_gated_by_its_rule_bit():
     ttir = make_wrapped_tile_ttir(options, rule_mask=255)
 
     assert "arith.remsi" in ttir
+
+
+def test_convert_modulo_to_mask_preserves_user_assertion(tmp_path):
+    options = NPUOptions(arch="Ascend910B1", enable_graph_optimize=False, debug=True)
+    source = make_wrapped_tile_ttir(options)
+    assert "tt.auto_overflow_assert" in source
+    assert "arith.remsi" not in _render_graph_optimize(tmp_path, source, DEFAULT_GRAPH_OPTIMIZATION_RULE_MASK)
+    # The same widened arithmetic is observable if it feeds a user assertion.
+    source = source.replace(" {tt.auto_overflow_assert}", "")
+    assert "tt.auto_overflow_assert" not in source
+    result = _render_graph_optimize(tmp_path, source, DEFAULT_GRAPH_OPTIMIZATION_RULE_MASK)
+    assert "tt.assert" in result
+    assert "arith.remsi" in result
 
 
 def test_convert_modulo_to_mask_leaves_compile_time_bounds_alone():
@@ -880,10 +896,6 @@ def test_convert_modulo_to_mask_applies_without_simt_route():
         assert "arith.remsi" not in ttir
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: convert_modulo_to_mask leaves arith.remsi in TTIR; rule-a fixture parse fails on pointer type restriction"
-)
 def test_convert_modulo_to_mask_numerical_equivalence(monkeypatch, tmp_path):
     """The lanes the store keeps must read exactly what the wrap gave them.
 
@@ -950,21 +962,10 @@ RULE_A_CASES_DIR = Path(__file__).resolve().parent.parent / "Conversion" / "Gene
 RULE_A_CASES = RULE_A_CASES_DIR / "nsa_selected_block_scan.mlir"
 
 
-def _rule_a_positive_module(tmp_path):
-    """The lit file holds the positive module first, then `// -----` and a
-    negative one; only the positive module is parsed here."""
-    source = RULE_A_CASES.read_text().split("\n// -----")[0]
-    path = tmp_path / "rule-a-positive.mlir"
-    path.write_text(source)
-    return path, source
-
-
-def _render_graph_optimize(fixture, mask):
-    context = ir.context()
-    ir.load_dialects(context)
-    ascend_ir.load_dialects(context)
-    module = ir.parse_mlir_module(str(fixture), context)
-    pm = ir.pass_manager(context)
+def _render_graph_optimize(tmp_path, source, mask):
+    from block_batching_test_utils import parse
+    module = parse(tmp_path, source, filename="graph-optimize.mlir")
+    pm = ir.pass_manager(module.context)
     ascend.passes.ttir.add_graph_optimize(pm, rule_mask=mask)
     pm.run(module, "")
     return str(module)
@@ -1002,10 +1003,6 @@ def test_add_graph_optimize_accepts_selected_block_scan(tmp_path):
     assert_reparseable(module, tmp_path, "selected-block-scan-mask")
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: convert_modulo_to_mask leaves arith.remsi in TTIR; rule-a fixture parse fails on pointer type restriction"
-)
 def test_rule_a_bit_alone_is_noop(tmp_path):
     """The scan rule is registered only when both rule bits are set.
 
@@ -1020,7 +1017,7 @@ def test_rule_a_bit_alone_is_noop(tmp_path):
     so moving or renaming the kernel has to update both places -- the pytest
     reads it directly instead of duplicating it.
     """
-    fixture, source = _rule_a_positive_module(tmp_path)
+    source = RULE_A_CASES.read_text().split("\n// -----")[0]
     # The pattern Rule A matches: an i64 gather-table load inside the scan loop.
     assert "!tt.ptr<i64>" in source
     assert "scf.for" in source
@@ -1029,7 +1026,25 @@ def test_rule_a_bit_alone_is_noop(tmp_path):
     assert baseline == DEFAULT_GRAPH_OPTIMIZATION_RULE_MASK
     a_only = baseline | SELECTED_BLOCK_SCAN_RULE_BIT
     b_only = baseline | QUERY_ROW_BATCHING_RULE_BIT
-    control = _render_graph_optimize(fixture, baseline)
-    assert _render_graph_optimize(fixture, a_only) == control
-    assert _render_graph_optimize(fixture, b_only) == control
-    assert _render_graph_optimize(fixture, a_only | QUERY_ROW_BATCHING_RULE_BIT) != control
+    control = _render_graph_optimize(tmp_path, source, baseline)
+    assert _render_graph_optimize(tmp_path, source, a_only) == control
+    assert _render_graph_optimize(tmp_path, source, b_only) == control
+    combined = _render_graph_optimize(tmp_path, source, a_only | QUERY_ROW_BATCHING_RULE_BIT)
+    assert "hacc.program_grid_transforms" not in control
+    assert "hacc.program_grid_transforms" in combined
+    assert "scf.if" not in combined
+
+
+@pytest.mark.parametrize("original, replacement",
+                         [("%48[%42, %c0_i32]", "%48[%42, %42]"),  # channel depends on the gather index
+                          ("%49[%42, %25]", "%49[%c0_i32, %25]"),  # V uses a different token start
+                          ("%10, [%arg8, %c128_i32]", "%10, [%c64_i32, %c128_i32]"),  # different K/V bounds
+                          ])
+def test_selected_block_scan_rejects_mismatched_descriptors(tmp_path, original, replacement):
+    source = RULE_A_CASES.read_text().split("\n// -----")[0]
+    assert source.count(original) == 1
+    source = source.replace(original, replacement)
+    control = _render_graph_optimize(tmp_path, source, 0)
+    combined = _render_graph_optimize(tmp_path, source, SELECTED_BLOCK_SCAN_RULE_BIT | QUERY_ROW_BATCHING_RULE_BIT)
+    assert "scf.if" in control
+    assert combined == control

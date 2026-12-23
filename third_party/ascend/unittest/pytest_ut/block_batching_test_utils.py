@@ -1,6 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Shared fixtures for host contracts, native IR and device correctness."""
 import importlib
+import re
+import shutil
+import subprocess
 import sys
 import types
 import pytest
@@ -25,6 +28,19 @@ worker_module = importlib.import_module(PACKAGE + ".block_batching_worker")
 batching = importlib.import_module(PACKAGE + ".block_batching")
 
 check_guard = guard_module.check_guard
+
+
+def packaged_source(staging, relative, marker):
+    """Read an Ascend entry from a built tree or apply its distribution patch locally."""
+    root = Path(__file__).resolve().parents[4]
+    path = staging / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(root / relative, path)
+    if marker not in path.read_text():
+        version = (root / 'version.txt').read_text().strip()
+        patch = root / 'third_party/ascend/patch' / f'triton-ascend-{version}.patch'
+        subprocess.run(['git', 'apply', '--include=' + relative, str(patch)], cwd=staging, check=True)
+    return path
 
 
 def arg(index, bits=64):
@@ -140,19 +156,53 @@ def assign_npu():
 # Native IR builders
 
 
-def parse(tmp_path, text):
+def _descriptor_syntax(text, context):
+    # The type printer used to wrap the descriptor block in tensor<...>.
+    # Ask this build's IR builder, since the Python API exists in both forms.
+    from triton._C.libtriton import ir
+    import triton.language as tl
+    builder = ir.builder(context)
+    block = tl.block_type(tl.float32, [4, 4]).to_ir(builder)
+    if str(builder.create_tensor_descriptor_type(block, False)).startswith('!tt.tensordesc<tensor<'):
+        return re.sub(r'(!tt\.tensordesc|tt\.make_tensor_descriptor .*?, )<(\d+x\d+xb?f\d+)>', r'\1<tensor<\2>>', text)
+    return text
+
+
+def parse(tmp_path, text, *, filename='batch.ttir'):
     from triton._C.libtriton import ascend, ir
     context = ir.context()
     ir.load_dialects(context)
     ascend.ir.load_dialects(context)
-    path = tmp_path / 'batch.ttir'
-    path.write_text(text)
+    descriptors = 'tt.make_tensor_descriptor' in text
+    path = tmp_path / filename
+    path.write_text(_descriptor_syntax(text, context) if descriptors else text)
     module = ir.parse_mlir_module(str(path), context)
     module.context = context
+    if descriptors:
+        # Run the frontend passes that precede block batching and graph optimization.
+        from triton._C.libtriton import passes
+        pm = ir.pass_manager(context)
+        passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
+        passes.ttir.add_combine(pm)
+        passes.common.add_canonicalizer(pm)
+        passes.ttir.add_reorder_broadcast(pm)
+        passes.common.add_cse(pm)
+        passes.common.add_licm(pm)
+        pm.run(module, 'block_batching_normalize')
     return module
 
 
-def pointwise(axis):
+def pointwise(axis, *, assertion=None):
+    check = ''
+    if assertion is not None:
+        marker = {'automatic': ' {tt.auto_overflow_assert}', 'user': ''}[assertion]
+        check = f'''    %wide = arith.extsi %p : i32 to i64
+    %four = arith.constant 4 : i64
+    %product = arith.muli %wide, %four : i64
+    %limit = arith.constant 2147483647 : i64
+    %ok = arith.cmpi sle, %product, %limit : i64
+    tt.assert %ok, "int32 overflow detected for operation mul"{marker} : i1
+'''
     return '''module {
   tt.func public @arbitrary_name(%x: !tt.ptr<f32>, %y: !tt.ptr<f32>, %n: i32) {
     %p = tt.get_program_id AXIS : i32
@@ -160,6 +210,7 @@ def pointwise(axis):
     %gf = arith.sitofp %g : i32 to f32
     %gv = tt.splat %gf : f32 -> tensor<4xf32>
     %b = arith.constant 4 : i32
+    OVERFLOW_CHECK
     %base = arith.muli %p, %b : i32
     %range = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
     %basev = tt.splat %base : i32 -> tensor<4xi32>
@@ -176,7 +227,7 @@ def pointwise(axis):
     tt.store %ya, %result, %mask : tensor<4x!tt.ptr<f32>>
     tt.return
   }
-}'''.replace('AXIS', 'xyz'[axis])
+}'''.replace('AXIS', 'xyz'[axis]).replace('    OVERFLOW_CHECK\n', check)
 
 
 def analyze(tmp_path, text, factor=3, axis=0):
@@ -420,29 +471,39 @@ def constant_recurrence(lower, upper, step, bits):
 }}'''
 
 
-def tiled_scan_ir():
-    return '''module {
-  tt.func public @tiled_scan(%x: !tt.ptr<f32>, %y: !tt.ptr<f32>, %n: i32) {
+def tiled_scan_ir(shape='4x4', axis=0):
+    # A one-column logical scan still needs a 16-byte contiguous descriptor.
+    # Transpose a physical 1x4 tile on both sides of that scan.
+    physical = '1x4' if shape == '4x1' else shape
+    load = f'%v = tt.descriptor_load %px[%r, %c] : !tt.tensordesc<{physical}xf32> -> tensor<{physical}xf32>'
+    store = f'tt.descriptor_store %py[%r, %c], %out : !tt.tensordesc<{physical}xf32>, tensor<{physical}xf32>'
+    if shape == '4x1':
+        load = load.replace('%v =', '%tile =') + '''
+    %v = tt.trans %tile {order = array<i32: 1, 0>} : tensor<1x4xf32> -> tensor<4x1xf32>'''
+        store = '''%result = tt.trans %out {order = array<i32: 1, 0>} : tensor<4x1xf32> -> tensor<1x4xf32>
+    ''' + store.replace('%out', '%result')
+    return f'''module {{
+  tt.func public @tiled_scan(%x: !tt.ptr<f32>, %y: !tt.ptr<f32>, %n: i32) {{
     %column = tt.get_program_id x : i32
     %row = tt.get_program_id y : i32
     %c4 = arith.constant 4 : i32
+    %cols = arith.constant 8 : i32
     %c8 = arith.constant 8 : i64
     %c1 = arith.constant 1 : i64
-    %rows = arith.extsi %n : i32 to i64
     %r = arith.muli %row, %c4 : i32
     %c = arith.muli %column, %c4 : i32
-    %px = tt.make_tensor_ptr %x, [%rows, %c8], [%c8, %c1], [%r, %c] {order = array<i32: 1, 0>} : <tensor<4x4xf32>>
-    %py = tt.make_tensor_ptr %y, [%rows, %c8], [%c8, %c1], [%r, %c] {order = array<i32: 1, 0>} : <tensor<4x4xf32>>
-    %v = tt.load %px {boundaryCheck = array<i32: 0, 1>, padding = 1 : i32} : !tt.ptr<tensor<4x4xf32>>
-    %out = "tt.scan"(%v) <{axis = 0 : i32, reverse = true}> ({
+    %px = tt.make_tensor_descriptor %x, [%n, %cols], [%c8, %c1] : <f32>, <{physical}xf32>
+    %py = tt.make_tensor_descriptor %y, [%n, %cols], [%c8, %c1] : <f32>, <{physical}xf32>
+    {load}
+    %out = "tt.scan"(%v) <{{axis = {axis} : i32, reverse = true}}> ({{
       ^bb0(%a: f32, %b: f32):
         %sum = arith.addf %a, %b : f32
         tt.scan.return %sum : f32
-    }) : (tensor<4x4xf32>) -> tensor<4x4xf32>
-    tt.store %py, %out {boundaryCheck = array<i32: 0, 1>} : !tt.ptr<tensor<4x4xf32>>
+    }}) : (tensor<{shape}xf32>) -> tensor<{shape}xf32>
+    {store}
     tt.return
-  }
-}'''
+  }}
+}}'''
 
 
 # Device admission

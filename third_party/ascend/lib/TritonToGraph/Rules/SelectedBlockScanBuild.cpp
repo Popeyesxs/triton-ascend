@@ -37,6 +37,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
@@ -783,12 +784,16 @@ bool buildSelectedBlockScan(IRRewriter &rewriter, ScanCandidate &candidate) {
   Value bK, bV;
   MptrTiles *mptr = std::get_if<MptrTiles>(&candidate.tiles);
   if (mptr) {
-    // The online-softmax form always reads through make_tensor_ptr; the
-    // additive form does too when the baseline spelled the tiles that way
-    // (production nsa_bwd_dq), and only the addptr spelling needs the rebuilt
-    // two-level chain below.
     buildMakeTensorPtrTile(rewriter, loc, *mptr, BN, tokenStart, prologue, bK,
                            bV);
+  } else if (auto *tiles = std::get_if<DescriptorTiles>(&candidate.tiles)) {
+    // Preserve the exact descriptor strides, casts, masks and padding.
+    IRMapping mapping;
+    mapping.map(tiles->tokenStart, tokenStart);
+    for (Operation *op : tiles->slice)
+      rewriter.clone(*op, mapping);
+    bK = mapping.lookup(scoreDotOf(candidate.recurrence).getB());
+    bV = mapping.lookup(valueDotOf(candidate.recurrence).getB());
   }
 
   ScanWeights weights = buildScanWeights(

@@ -170,6 +170,32 @@ bool crossesNestedCarriedFor(ArrayRef<Operation *> carriedForChain,
   });
 }
 
+// In debug mode the frontend also widens an offset to check its arithmetic.
+// Only ignore that use when every path ends at an automatic overflow check.
+// A cast shared by a store, a load or a user assertion is observable.
+bool feedsOnlyAutoOverflowChecks(arith::ExtSIOp cast) {
+  SmallVector<Operation *> pending{cast};
+  SmallPtrSet<Operation *, 16> seen;
+  while (!pending.empty()) {
+    Operation *op = pending.pop_back_val();
+    if (!seen.insert(op).second)
+      continue;
+    if (op->use_empty())
+      return false;
+    for (Operation *user : op->getUsers()) {
+      if (isa<triton::AssertOp>(user) &&
+          user->hasAttrOfType<UnitAttr>("tt.auto_overflow_assert"))
+        continue;
+      if (!isa<triton::BroadcastOp, triton::ExpandDimsOp, arith::MulIOp,
+               arith::AddIOp, arith::SubIOp, arith::CmpIOp, arith::AndIOp>(
+              user))
+        return false;
+      pending.push_back(user);
+    }
+  }
+  return true;
+}
+
 // Walks forward from the modulo result and collects the loads it addresses.
 // Returns false as soon as the value reaches anything else, which is what makes
 // dropping the wrap unobservable: no other consumer can see the widened index.
@@ -186,6 +212,11 @@ bool collectAddressedLoads(Value value, SmallPtrSetImpl<Value> &visited,
   for (OpOperand &use : value.getUses()) {
     Operation *user = use.getOwner();
 
+    if (auto cast = dyn_cast<arith::ExtSIOp>(user)) {
+      if (!feedsOnlyAutoOverflowChecks(cast))
+        return false;
+      continue;
+    }
     if (auto load = dyn_cast<triton::LoadOp>(user)) {
       // Reject a value that is the `other` operand rather than the address:
       // rewriting it would change the loaded data itself.

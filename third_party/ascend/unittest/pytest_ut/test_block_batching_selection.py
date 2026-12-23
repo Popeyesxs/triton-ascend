@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """TTIR scoring, isolated selection and bounded backend compilation; CPU-only."""
 from block_batching_test_utils import assign_npu  # noqa: F401 - CPU-only fixture
-from block_batching_test_utils import parse
+from block_batching_test_utils import parse, pointwise
 import importlib
 import json
 import hashlib
@@ -19,7 +19,6 @@ from triton._C.libtriton import ascend, ir
 from triton.backends.ascend import block_batching as batching
 from triton.backends.ascend.compiler import AscendBackend
 from triton.backends.compiler import GPUTarget
-import pytest
 
 
 def test_data_only_scalar_through_generator_arithmetic(tmp_path):
@@ -42,27 +41,26 @@ def test_data_only_scalar_through_generator_arithmetic(tmp_path):
     assert list(ascend.block_data_only_arguments(module, 3)) == []
 
 
-@pytest.mark.skip(
-    reason="1221 sync leftover: TTIR fixture parse fails, pointer types must point to integer or floating-point types")
 def test_address_mask_and_control_scalars_keep_their_values(tmp_path):
     module = parse(
         tmp_path, '''module {
       tt.func public @mixed(%direct: i32, %data: i32, %out: !tt.ptr<i32>,
-                            %indirect: i32, %bound: i32, %count: index, %branch: i1,
-                            %slot: !tt.ptr<!tt.ptr<i32>>, %escaped: i32) {
-        %c0 = arith.constant 0 : index
-        %c1 = arith.constant 1 : index
+                            %indirect: i32, %bound: i32, %count: i32, %branch: i1,
+                            %slot: !tt.ptr<i64>, %escaped: i32) {
+        %c0 = arith.constant 0 : i32
+        %c1 = arith.constant 1 : i32
         %p = tt.addptr %out, %direct : !tt.ptr<i32>, i32
         %offset = arith.addi %indirect, %indirect : i32
         %q = tt.addptr %p, %offset : !tt.ptr<i32>, i32
         %mask = arith.cmpi slt, %direct, %bound : i32
-        scf.for %i = %c0 to %count step %c1 {
+        scf.for %i = %c0 to %count step %c1 : i32 {
           scf.if %branch {
             tt.store %q, %direct : !tt.ptr<i32>
           }
         }
         %stored_ptr = tt.addptr %p, %escaped : !tt.ptr<i32>, i32
-        tt.store %slot, %stored_ptr : !tt.ptr<!tt.ptr<i32>>
+        %address = tt.ptr_to_int %stored_ptr : !tt.ptr<i32> -> i64
+        tt.store %slot, %address : !tt.ptr<i64>
         tt.store %p, %data, %mask : !tt.ptr<i32>
         tt.return
       }
@@ -88,6 +86,14 @@ class TestTtirAnalysis(unittest.TestCase):
         result = json.loads(ascend.score_block_ttir(module, json.dumps(request)))
         self.assertEqual(str(module), original)
         return result
+
+    def test_generated_overflow_checks_do_not_distort_scores(self):
+        plain = self.score(pointwise(0))
+        self.assertEqual(plain["status"], "TTIR_COST_ESTIMATED")
+        self.assertEqual(self.score(pointwise(0, assertion='automatic')), plain)
+        user = self.score(pointwise(0, assertion='user'))
+        self.assertEqual(user["status"], "TTIR_MODEL_UNSUPPORTED")
+        self.assertEqual(user["blocks"], 256)
 
     def test_dynamic_loop_declines_instead_of_assuming_one_iteration(self):
         result = self.score('''module {

@@ -2,13 +2,37 @@
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 #include <limits>
 
 namespace mlir::triton::cfg {
+void eraseBatchAutoOverflowChecks(ModuleOp module) {
+  // Ascend drops these generated checks during lowering. Remove only their
+  // dead arithmetic so scoring and rewriting see the same inputs. A user
+  // assertion remains an effect and must still prevent batching.
+  llvm::SmallSetVector<Operation *, 16> producers;
+  auto erase = [&](Operation *op) {
+    for (Value operand : op->getOperands())
+      if (Operation *producer = operand.getDefiningOp())
+        producers.insert(producer);
+    op->erase();
+  };
+  module.walk([&](triton::AssertOp check) {
+    if (check->hasAttrOfType<UnitAttr>("tt.auto_overflow_assert"))
+      erase(check);
+  });
+  while (!producers.empty()) {
+    Operation *op = producers.pop_back_val();
+    if (op->use_empty() && !op->getNumRegions() && isPure(op))
+      erase(op);
+  }
+}
+
 std::string describeBatchComputation(Operation *root) {
   llvm::json::Array aggregations;
   llvm::DenseMap<Operation *, int64_t> ids;

@@ -625,10 +625,10 @@ def test_concurrent_publishers_preserve_flat_group_identity(tmp_path):
 
 
 @pytest.mark.parametrize('committed', [True, False])
-@pytest.mark.skip(reason="1221 sync leftover: published __grp__kernel.json child_paths is a list, test expects a dict")
 def test_publication_interruption_preserves_a_complete_flat_group(tmp_path, monkeypatch, committed):
     import json
-    cache = SimpleNamespace(cache_dir=str(tmp_path / 'standard-key'))
+    from triton.runtime.cache import FileCacheManager
+    cache = FileCacheManager(str(tmp_path / 'standard-key'))
     previous, group, manifest = _stage_group(cache, 'variant', 'old')
     worker._publish_artifacts(cache, previous, group, manifest)
     stage, group, manifest = _stage_group(cache, 'variant', 'new')
@@ -654,7 +654,9 @@ def test_publication_interruption_preserves_a_complete_flat_group(tmp_path, monk
         assert json.loads(Path(group['kernel.json']).read_text())['generation'] == ('new' if committed else 'old')
         if committed:
             assert Path(group['kernel.npubin']).stat().st_ino == inode
-        assert json.loads((directory / '__grp__kernel.json').read_text())['child_paths'] == group
+        # Both the path-map and relative-name index formats must resolve the
+        # complete group at its final location after an interrupted rename.
+        assert cache.get_group('kernel.json') == group
 
 
 def test_directory_recovery_after_writer_disappears(tmp_path):
@@ -670,9 +672,7 @@ def test_directory_recovery_after_writer_disappears(tmp_path):
         assert not previous.exists()
 
 
-@pytest.mark.skip(reason="1221 sync leftover: published __grp__kernel.json child_paths is a list, test expects a dict")
 def test_flat_candidate_cache_hit_force_compile_and_corruption(decline_compiler, monkeypatch):
-    import json
     from contextlib import ExitStack
     from triton import knobs
     compiler, _ = decline_compiler
@@ -698,7 +698,7 @@ def test_flat_candidate_cache_hit_force_compile_and_corruption(decline_compiler,
             if record is not None:
                 group = worker._publish_artifacts(cache, record['stage'], group, record['manifest'])
             assert all(Path(p).parent == Path(cache.cache_dir) for p in group.values())
-            assert json.loads(Path(cache.get_file('__grp__kernel.json')).read_text())['child_paths'] == group
+            assert cache.get_group('kernel.json') == group
     assert len(calls) == 2
     knobs.compilation.always_compile = False
     with ExitStack() as pending:
@@ -735,6 +735,44 @@ def test_baseline_writer_publishes_standard_paths_and_cleans_failure(tmp_path, m
         raise RuntimeError('compile failed')
     assert not Path(failed.cache_dir).exists()
     assert Path(result.metadata_group['kernel.npubin']).read_bytes() == result.kernel
+
+
+def test_frozen_baseline_releases_read_lock_before_publication(tmp_path, monkeypatch):
+    import fcntl
+    import triton
+    from triton.backends.ascend.block_batching_source import FrozenSource
+    from triton.backends.ascend.compiler import AscendBackend
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler.compiler import ASTSource
+
+    # Exercise the packaged compiler, including its second lookup under the
+    # builder lock. Turn a second flock on the same key into an immediate error.
+    flock = fcntl.flock
+    monkeypatch.setattr(fcntl, 'flock', lambda fd, op: flock(fd, op | fcntl.LOCK_NB))
+    path = tmp_path / 'input.ttir'
+    path.write_text('module {}')
+    source = ASTSource(SimpleNamespace(__name__='kernel'), {})
+    frozen = FrozenSource(source, path, 'baseline', worker._file_digest(path))
+    target = GPUTarget('npu', 'Ascend950', 32)
+    hits = []
+
+    def lower(module, metadata):
+        metadata.update(name='kernel', kernel_name='kernel', tensor_kinds=[])
+        return b'\x7fELFbaseline'
+
+    def stages(self, stages, options, language):
+        stages.update(ttir=lambda module, metadata: module, npubin=lower)
+
+    monkeypatch.setattr(AscendBackend, 'add_stages', stages)
+    with triton.knobs.cache.scope(), triton.knobs.compilation.scope():
+        triton.knobs.cache.dir = str(tmp_path)
+        triton.knobs.compilation.listener = lambda **info: hits.append(info['cache_hit'])
+        for force in (False, False, True, False):
+            triton.knobs.compilation.always_compile = force
+            result = triton.compile(frozen, target=target, options={'block_batching_factor': 1})
+            assert result.kernel == b'\x7fELFbaseline'
+            assert Path(result.metadata_group['kernel.npubin']).read_bytes() == result.kernel
+    assert hits == [False, True, False, True]
 
 
 def test_analysis_binding_alias_and_isolated_report_listener(monkeypatch):
@@ -809,9 +847,10 @@ worker._native_report = terminate
     assert (err.value.kind, err.value.stage) == ('Signal', 'analyze')
 
 
+@pytest.mark.parametrize('with_stack', [False, True], ids=['legacy', 'build_stack'])
 @pytest.mark.parametrize('outcome', ['success', 'decline', 'unknown', 'wrong_stage'])
 @pytest.mark.parametrize('pipeline', ['simd', 'simt', 'tla'])
-def test_worker_private_group_and_stage_outcome(tmp_path, monkeypatch, compile_errors, outcome, pipeline):
+def test_worker_private_group_and_stage_outcome(tmp_path, monkeypatch, compile_errors, outcome, pipeline, with_stack):
     triton = ModuleType('triton')
     knobs = SimpleNamespace(cache=SimpleNamespace(dir=str(tmp_path / 'ordinary'), dump_dir=str(tmp_path / 'dump')))
     triton.knobs = knobs
@@ -824,7 +863,7 @@ def test_worker_private_group_and_stage_outcome(tmp_path, monkeypatch, compile_e
                               is_pure_simt=pipeline == 'simt', compile_on_910_95=True)
     events = []
 
-    def compile_single(src, compiled_target, opts, *, _env_vars):
+    def legacy_compile(src, compiled_target, opts, *, _env_vars):
         assert src is source and compiled_target is target and _env_vars is env
         index = Path(knobs.cache.dir) / 'compiler-key'
         index.mkdir()
@@ -860,6 +899,11 @@ def test_worker_private_group_and_stage_outcome(tmp_path, monkeypatch, compile_e
         events.append('child listener')
         return result
 
+    def managed_compile(src, compiled_target, opts, *, _env_vars, build_stack):
+        build_stack.callback(events.append, 'cleanup')
+        return legacy_compile(src, compiled_target, opts, _env_vars=_env_vars)
+
+    compile_single = managed_compile if with_stack else legacy_compile
     if outcome in ('unknown', 'wrong_stage'):
         with pytest.raises(compile_errors.MLIRCompilationError) as error:
             stages.compile(compile_single, target, options, env)
@@ -867,7 +911,10 @@ def test_worker_private_group_and_stage_outcome(tmp_path, monkeypatch, compile_e
     else:
         result = stages.compile(compile_single, target, options, env)
         assert result == ('lowered' if outcome == 'success' else worker.BatchDecline('NO_PROGRAM_AXIS', 'ttir'))
-    assert events == (['child listener'] if outcome == 'success' else [])
+    expected = ['child listener'] if outcome == 'success' else []
+    if with_stack:
+        expected.append('cleanup')
+    assert events == expected
     assert bool(list(stages.index_root.rglob('__grp__*'))) == (outcome == 'success')
     assert not list(Path(writer.cache_dir).glob('__grp__*'))
     assert not (tmp_path / 'ordinary').exists()
@@ -901,6 +948,19 @@ A5_EXTERNAL_COMPILER = A5_LAYOUT.replace(
     b"warning: warning:",
     b'[INFO] libbisheng-llc.so not found at /usr/local/Ascend/cann-9.1.0/tools/bisheng_compiler/bin/../lib/libbisheng-llc.so; '
     b'falling back to external `bisheng` process.\nwarning: warning:', 1).replace(b'2097152', b'2097408')
+
+A5_PLAN_MEMORY = b'''// -----// IR Dump After PlanMemory Failed (hivm-plan-memory) //----- //
+#map = affine_map<()[s0] -> (s0 * 16384)>
+module attributes {hacc.target = "Ascend950"} {
+  func.func @dot() {
+    %c128 = arith.constant 128 : index
+    return
+  }
+}
+
+'''
+A5_DEBUG = A5_EXTERNAL_COMPILER.replace(b'kernel.mlir', b'kernel.py')
+A5_DEBUG = A5_DEBUG.replace(b"forcing 'Skew'.\n", b"forcing 'Skew'.\n" + A5_PLAN_MEMORY, 2)
 
 A3_LAYOUT = b'''[NOTE] Ub overflow detected; automatically set enable-code-motion to false and retrying compilation.
 [NOTE] Ub overflow detected; automatically set enable-auto-multi-buffer to false and retrying compilation.
@@ -998,6 +1058,13 @@ def test_a5_vv_layout_budget_exhaustion(filename, diagnostic):
     assert refusal.diagnostic == diagnostic.decode()
 
 
+def test_a5_debug_plan_memory_overflow_preserves_diagnostic():
+    err = subprocess.CalledProcessError(1, ['vendor'], stderr=A5_DEBUG)
+    refusal = vendor.classify_vendor_failure(err, dict(cv_mode='spatial_concat_v1'), OPTIONS, cv_resources=True)
+    assert refusal.reason == 'CV_TARGET_RESOURCE_REJECTED'
+    assert refusal.diagnostic == A5_DEBUG.decode()
+
+
 @pytest.mark.parametrize('rc, stdout, stderr', [
     (-11, b'', A5_LAYOUT),
     (134, b'', A5_LAYOUT),
@@ -1013,6 +1080,12 @@ def test_a5_vv_layout_budget_exhaustion(filename, diagnostic):
     (1, b'', A5_EXTERNAL_COMPILER + b'\nLLVM ERROR: verifier failed'),
     (1, b'', A5_EXTERNAL_COMPILER.replace(b'2097408', b'2031616')),
     (2, b'', A5_EXTERNAL_COMPILER),
+    (1, b'', A5_DEBUG.replace(b'PlanMemory Failed', b'OtherPass Failed')),
+    (1, b'', A5_DEBUG.replace(b'    return', b'    error: verifier failed\n    return')),
+    (1, b'', A5_DEBUG.replace(b'return\n', b'return LLVM ERROR: verifier failed\n')),
+    (1, b'', A5_DEBUG.replace(b'\n}\n', b'\n')),
+    (1, b'', A5_DEBUG.replace(b'kernel.py":2', b'other.py":2')),
+    (1, b'LLVM ERROR: verifier failed', A5_DEBUG),
 ])
 def test_a5_mixed_or_unproven_failure_is_internal(rc, stdout, stderr):
     err = subprocess.CalledProcessError(rc, ['vendor'], output=stdout, stderr=stderr)

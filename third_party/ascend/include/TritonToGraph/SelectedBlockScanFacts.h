@@ -63,6 +63,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LogicalResult.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -191,9 +192,19 @@ struct AddPtrTiles {
   int64_t blockSize = 0; // BS, the idx multiplier
 };
 
-using TilesFact = std::variant<MptrTiles, AddPtrTiles>;
+// Tensor descriptor lowering builds explicit bounds checks and loads both
+// tiles in [tokens, channels] order. Replay the checked slice at a new start.
+struct DescriptorTiles {
+  triton::LoadOp kLoad;
+  triton::LoadOp vLoad;
+  int64_t blockSize = 0;
+  Value tokenStart;
+  SmallVector<Operation *> slice;
+};
 
-// ---- Accessors over the two variants. The rewriter's two spelling emitters
+using TilesFact = std::variant<MptrTiles, AddPtrTiles, DescriptorTiles>;
+
+// ---- Accessors over the variants. The rewriter's spelling emitters
 // ---- take their variant directly (each needs several fields, and dispatching
 // ---- once is clearer than dispatching per field); these are for the callers
 // ---- that need one field without caring which spelling produced it: the

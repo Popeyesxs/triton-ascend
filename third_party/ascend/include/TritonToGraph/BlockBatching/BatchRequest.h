@@ -52,6 +52,8 @@ struct BatchRewriteReport : BatchAnalysisReport {
   int selectedAxis = -1;
   int64_t laneWidth = 1;
 };
+// On private TTIR copies, match Ascend lowering of frontend overflow checks.
+void eraseBatchAutoOverflowChecks(ModuleOp module);
 // Describe original aggregation domains before the rewrite erases them.
 std::string describeBatchComputation(Operation *root);
 // Private sandbox provenance, installed only after source validation and
